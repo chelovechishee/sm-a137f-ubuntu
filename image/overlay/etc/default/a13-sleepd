@@ -1,0 +1,117 @@
+# a13-sleepd (a13-sleepd.service): system sleep as on a phone.
+#   A13_SLEEP               on, or off: the phone then sleeps only when asked
+#   A13_SLEEP_OFF_DELAY     seconds with the screen off before the first sleep
+#   A13_SLEEP_RESUME_GRACE  seconds awake after a wake nobody claims (the
+#                           RTC for another timer, the power key, unknown)
+#   A13_SLEEP_MODEM_GRACE   seconds awake after a wake by the modem (a call
+#                           into a fresh registration came after 8 s; for a
+#                           call or an SMS a13-ril then holds the phone)
+#   A13_SLEEP_MODEM_FS_GRACE seconds awake after a wake by the modem for its
+#                           file system (ccci_fs: its NVRAM, 15 of 24 modem
+#                           wakes on 12-11). The kernel holds each request 1 s
+#                           and a13-mdinit's answer reaches the modem within
+#                           its write(); no sleep begins while a13-mdinit has
+#                           a request in hand (up to A13_SLEEP_MODEM_GRACE s
+#                           after the wake). 5: calls came 0.4-3 s after such
+#                           a wake and then ring without another resume
+#   A13_SLEEP_SSH_IDLE      an ssh connection with data within this many
+#                           seconds (of time awake) keeps the phone awake
+#                           (0: ssh keeps nothing)
+#   A13_SLEEP_ON_AC         1: sleep on the charger and the PC's USB too
+#   A13_SLEEP_ALARM_GUARD   no sleep this many seconds before a Clocks alarm
+#   A13_SLEEP_ALARM_EARLY   the RTC wakes the phone this long before it (for
+#                           a Clocks alarm at least a13-alarm-wake's lead
+#                           + 15 s: Clocks is started then, see below)
+# (alarms: GNOME Clocks' and the assistant's timers. Clocks' alarms come
+# from the plan of the user service a13-alarm-wake, which also starts
+# Clocks in the background before each one (A13_ALARM_LEAD, 45 s); a
+# running Clocks timer holds a session inhibitor itself)
+A13_SLEEP=on
+A13_SLEEP_OFF_DELAY=15
+A13_SLEEP_RESUME_GRACE=8
+A13_SLEEP_MODEM_GRACE=30
+A13_SLEEP_MODEM_FS_GRACE=5
+A13_SLEEP_SSH_IDLE=60
+A13_SLEEP_ON_AC=0
+A13_SLEEP_ALARM_GUARD=120
+A13_SLEEP_ALARM_EARLY=60
+#   A13_SLEEP_WIFI          keep: Wi-Fi stays connected over the sleep and wakes
+#                           the phone (WoWLAN "any"); off: the kernel removes it
+#   A13_SLEEP_WIFI_PS       1: 802.11 power save while the screen is off (also
+#                           sets mt7615e mt6768_ps before the Wi-Fi device is made)
+#   A13_SLEEP_WIFI_PS_ASLEEP 1 (default): power save on over the sleep too;
+#                           0: off over the sleep. Measured 12-12 on one
+#                           phone, Wi-Fi connected: ~85-92 mA asleep on
+#                           average (~2 % of the battery an hour) with it on,
+#                           130-190 mA with it off
+#   A13_SLEEP_WIFI_GRACE    seconds awake after a wake by Wi-Fi (most are one
+#                           frame the kernel answers itself; 12-10: a frame
+#                           every ~24 s all night, 10 s awake for each)
+#   A13_SLEEP_WIFI_RM_GRACE seconds awake after a wake by an 802.11k radio
+#                           measurement request of the access point (action
+#                           frame category 5, as mt7615e names it in the kernel
+#                           log): 0, nothing waits for it; 12-11: 134 of ~204
+#                           frame wakes, in bursts
+#   After any wake, packets going on over Wi-Fi keep the phone awake:
+#   A13_SLEEP_WIFI_BUSY_PKTS packets (both ways) within a second count as
+#                           going on; A13_SLEEP_WIFI_SETTLE s after the wake
+#                           do not count (the waking frame's answer and
+#                           timesyncd's NTP exchange, which every resume
+#                           brings); each time awake A13_SLEEP_WIFI_BUSY s
+#                           more, up to A13_SLEEP_WIFI_MAX s after the wake
+#   A13_SLEEP_WIFI_MAX      longest stay while packets keep coming
+#   A13_SLEEP_WIFI_RECONNECT Wi-Fi connected before the sleep, lost at the
+#                           wake: awake while it connects again, up to this
+#                           many s after the wake (then WIFI_BUSY more)
+#   A13_SLEEP_SHORT_GRACE   seconds awake after a cable plugged or pulled
+#   A13_SLEEP_SYNC_MIN      an RTC wake every N minutes (0: none)
+#   A13_SLEEP_SYNC_HOLD     seconds awake for it
+#   A13_SLEEP_LIFT_GRACE    seconds awake at most after a wake by the
+#                           accelerometer: a13-lift's verdict "no lift"
+#                           (/run/a13-lift/verdict, ~0.2 s) ends it sooner;
+#                           this holds when none comes (default 4)
+#   A13_SLEEP_WIFI_DTIM     asleep, the firmware listens every Nth DTIM only
+#                           (mt7615e mt6768_sleep_dtim; 0: every one)
+#   A13_SLEEP_WIFI_ARP      1: asleep, the firmware answers ARP for us itself
+#                           (mt7615e mt6768_sleep_arp). On by default: the home
+#                           router asks every client for its MAC every 12-30 s,
+#                           answered or not (seen on the PC 12-07: 12 requests
+#                           for the phone in 3 min), and one of them ended
+#                           nearly every sleep within ~10 s (stage A)
+#   A13_SLEEP_WIFI_WAKE     what wakes the phone asleep (mt7615e
+#                           mt6768_sleep_wake): 1 frames to us, 2 the
+#                           firmware's events that matter, 4 ARP/NS for us.
+#                           7 keeps the ARP wake in case the firmware still
+#                           hands the requests up; 3 if it does (then only
+#                           the firmware answers them; IPv6 NS wakes no more)
+#   A13_SLEEP_WIFI_FWOWN    1: asleep, the device's ownership is given to the
+#                           Wi-Fi firmware between the driver's looks at what
+#                           came in (mt7615e mt6768_sleep_fwown, testing), so
+#                           its MCU and bus may sleep; it asks for it about
+#                           once a second with power save on
+#                           (A13_SLEEP_WIFI_PS_ASLEEP=1). Off by default
+#                           until a night on the phone says it holds
+# mt6768_sleep_rx (Y: multicast dropped) stays the driver's default;
+# Bluetooth stays on over the sleep (btmtkconnsys bt_sleep).
+A13_SLEEP_WIFI=keep
+A13_SLEEP_WIFI_PS=1
+A13_SLEEP_WIFI_PS_ASLEEP=1
+A13_SLEEP_WIFI_GRACE=3
+A13_SLEEP_WIFI_RM_GRACE=0
+A13_SLEEP_WIFI_SETTLE=1
+A13_SLEEP_WIFI_BUSY=10
+A13_SLEEP_WIFI_BUSY_PKTS=3
+A13_SLEEP_WIFI_MAX=60
+A13_SLEEP_WIFI_RECONNECT=30
+A13_SLEEP_SHORT_GRACE=3
+A13_SLEEP_SYNC_MIN=30
+A13_SLEEP_SYNC_HOLD=15
+A13_SLEEP_WIFI_DTIM=0
+A13_SLEEP_WIFI_ARP=1
+A13_SLEEP_WIFI_WAKE=7
+A13_SLEEP_WIFI_FWOWN=0
+#   A13_SLEEP_MODEM_QUIET   the modem's indications (Samsung IPC group and
+#                           index, hex, at most 16) that never wake the phone:
+#                           written to /sys/kernel/ccci/ipc_quiet at the start
+#                           (never 02xx calls, 04xx SMS, 05xx the SIM)
+A13_SLEEP_MODEM_QUIET="0701 0706 0d19 0f36 0805 0803 0819 083c 0b0a 0b0d 0d0c 2701 2602 0a05 0c06 090a"

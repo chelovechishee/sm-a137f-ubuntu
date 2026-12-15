@@ -1,0 +1,13 @@
+# The plan of Clocks' alarms (a13-alarm-wake, with the session of the
+# phone's one user, uid 1000) is copied to /run whenever it is written:
+# a13-poweroff-alarm's shutdown hook reads the copy, after the session
+# and its /run/user are gone.
+[Unit]
+Description=Clocks' alarms power the phone on: follow their plan
+
+[Path]
+PathChanged=/run/user/1000/a13-alarm-wake.json
+Unit=a13-poweroff-alarm.service
+
+[Install]
+WantedBy=multi-user.target

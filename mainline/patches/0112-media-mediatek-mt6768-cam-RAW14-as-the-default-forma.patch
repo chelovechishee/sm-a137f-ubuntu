@@ -1,0 +1,105 @@
+From acac47ac4ffabef699fe41bafc848d84c2318656 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 20:30:00 +0000
+Subject: [PATCH 112/131] media: mediatek: mt6768-cam: RAW14 as the default
+ format
+
+Started in the vendor's order (0111), CAMSV runs from the test-pattern
+generator in one packer mode only: 14 bits (PAK 3), at about 500 frames
+a second with no error. With the vendor's settings for RAW8 (FMT_SEL 0,
+PAK 0, 1280-byte lines) and RAW10 (FMT_SEL 1, PAK 1, 1600-byte lines)
+the TG stops at the first line (TG_INTER_ST: data waiting, the packer
+not ready), the DMA overruns on every line and writes nothing, and the
+DMA's error status reads 0x8280. Why is not known yet: every CAMSV
+write matches the vendor's.
+
+The 14-bit mode writes the pixels as a little-endian bit stream, 7 bytes
+for every 4 pixels, not in the MIPI CSI-2 order (V4L2_PIX_FMT_SGRBG14P):
+the generator's colour bars decode cleanly only that way. Add it as
+V4L2_PIX_FMT_MTISP_SGRBG14 ('MBgE', as MTISP_SGRBG10 'MBgA') with
+MEDIA_BUS_FMT_SGRBG14_1X14, TG format RAW14 (FMT_SEL 4) and packer mode
+3, and make it the default: a 1280-pixel line is 2240 bytes, XSIZE 2239,
+the stride 2240. RAW8 and RAW10 stay, with the vendor's settings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 20 ++++++++++++++-----
+ drivers/media/v4l2-core/v4l2-ioctl.c          |  1 +
+ include/uapi/linux/videodev2.h                |  2 ++
+ 3 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 2f5a4303a..9f4dfa057 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -8,10 +8,12 @@
+  * the mux, CAMSV's timing generator (TG), its packer, its DMA, its interrupt
+  * and the buffer handling before any sensor is involved.
+  *
+- * CAMSV's packer writes RAW8 as bytes and RAW10 as a little-endian bit
+- * stream (V4L2_PIX_FMT_MTISP_SGRBG10), not in the MIPI order. The TG
+- * format and the packer's mode must agree: a wider mode makes each line
+- * longer than the DMA's line size, and the DMA then overruns on every line.
++ * CAMSV's packer writes pixels as a little-endian bit stream, not in the
++ * MIPI order: RAW14 as V4L2_PIX_FMT_MTISP_SGRBG14, RAW10 as
++ * V4L2_PIX_FMT_MTISP_SGRBG10, RAW8 as bytes. From the test-pattern
++ * generator only the 14-bit mode has run so far: with the vendor's
++ * settings for 8 and 10 bits the TG stalls at the first line and the DMA
++ * writes nothing (why is not known yet), so RAW14 is the default.
+  *
+  * All the blocks sit in the CAM power domain behind the camsys gates. A
+  * register access with the domain or a gate off stalls the bus, so every
+@@ -268,7 +270,7 @@ MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control
+ #define MTK_CAM_DEF_W			1280
+ #define MTK_CAM_DEF_H			720
+ #define MTK_CAM_STRIDE_ALIGN		16
+-/* a packed 10-bit line ends on a whole 16-bit bus word */
++/* a packed 10- or 14-bit line ends on a whole 16-bit bus word */
+ #define MTK_CAM_W_ALIGN			8
+ 
+ /* as the vendor's own test harness: pattern 12, 40 blank pixels, 4 lines */
+@@ -297,8 +299,16 @@ struct mtk_cam_format {
+ 	u8 tg_fmt;
+ };
+ 
++/* the first is the default */
+ static const struct mtk_cam_format mtk_cam_formats[] = {
+ 	{
++		/* 4 pixels in 7 bytes, the packer's bit stream */
++		.fourcc = V4L2_PIX_FMT_MTISP_SGRBG14,
++		.code = MEDIA_BUS_FMT_SGRBG14_1X14,
++		.bpp = 14,
++		.pak_mode = CAMSV_PAK_14BIT,
++		.tg_fmt = CAMSV_FMT_TG_RAW14,
++	}, {
+ 		.fourcc = V4L2_PIX_FMT_SGRBG8,
+ 		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
+ 		.bpp = 8,
+diff --git a/drivers/media/v4l2-core/v4l2-ioctl.c b/drivers/media/v4l2-core/v4l2-ioctl.c
+index 32d6e7b59..3db6f8be5 100644
+--- a/drivers/media/v4l2-core/v4l2-ioctl.c
++++ b/drivers/media/v4l2-core/v4l2-ioctl.c
+@@ -1404,6 +1404,7 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
+ 	case V4L2_PIX_FMT_IPU3_SGRBG10: descr = "10-bit bayer GRBG IPU3 Packed"; break;
+ 	case V4L2_PIX_FMT_IPU3_SRGGB10: descr = "10-bit bayer RGGB IPU3 Packed"; break;
+ 	case V4L2_PIX_FMT_MTISP_SGRBG10: descr = "10-bit Bayer GRBG MTISP Packed"; break;
++	case V4L2_PIX_FMT_MTISP_SGRBG14: descr = "14-bit Bayer GRBG MTISP Packed"; break;
+ 	case V4L2_PIX_FMT_SBGGR10ALAW8:	descr = "8-bit Bayer BGBG/GRGR (A-law)"; break;
+ 	case V4L2_PIX_FMT_SGBRG10ALAW8:	descr = "8-bit Bayer GBGB/RGRG (A-law)"; break;
+ 	case V4L2_PIX_FMT_SGRBG10ALAW8:	descr = "8-bit Bayer GRGR/BGBG (A-law)"; break;
+diff --git a/include/uapi/linux/videodev2.h b/include/uapi/linux/videodev2.h
+index f5d9203c7..38090f90b 100644
+--- a/include/uapi/linux/videodev2.h
++++ b/include/uapi/linux/videodev2.h
+@@ -831,6 +831,8 @@ struct v4l2_pix_format {
+ 
+ /* 10bit raw packed as a little-endian bit stream, 5 bytes for every 4 pixels (MediaTek ISP) */
+ #define V4L2_PIX_FMT_MTISP_SGRBG10	v4l2_fourcc('M', 'B', 'g', 'A') /* MTISP packed GRBG */
++/* 14bit raw packed as a little-endian bit stream, 7 bytes for every 4 pixels (MediaTek ISP) */
++#define V4L2_PIX_FMT_MTISP_SGRBG14	v4l2_fourcc('M', 'B', 'g', 'E') /* MTISP packed GRBG */
+ 
+ /* Raspberry Pi PiSP compressed formats. */
+ #define V4L2_PIX_FMT_PISP_COMP1_RGGB	v4l2_fourcc('P', 'C', '1', 'R') /* PiSP 8-bit mode 1 compressed RGGB bayer */
+-- 
+2.53.0
+

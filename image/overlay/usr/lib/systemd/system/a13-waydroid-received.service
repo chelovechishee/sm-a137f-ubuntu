@@ -1,0 +1,20 @@
+# The photos WhatsApp (in Waydroid) received, as the person's folder
+# Pictures/WhatsApp: a read-only, idmapped view of Android's "WhatsApp Images"
+# on the host's disk, hidden from Shotwell's library, with a bookmark in
+# Files (a13-waydroid-photos received). Kept from boot on and not tied to
+# Waydroid: the view needs nothing of Android running, and it follows
+# Android's folder (inotify, no polling) when it is made or replaced.
+[Unit]
+Description=WhatsApp's received photos as a read-only folder
+ConditionPathExists=/usr/bin/waydroid
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/a13-waydroid-photos received
+ExecStopPost=/usr/sbin/a13-waydroid-photos received-off
+Nice=10
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

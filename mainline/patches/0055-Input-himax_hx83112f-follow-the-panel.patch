@@ -1,0 +1,171 @@
+From f3005f1f424faf06fd1ba40188dde3dbb2e1d207 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:36 +0000
+Subject: [PATCH 55/84] Input: himax_hx83112f: follow the panel
+
+The HX83112F also drives the panel: when the display driver resets it or
+powers it down, the touch firmware is lost. With a "panel" in the device
+tree, the driver follows that panel (drm_panel_follower) and loads the
+firmware again after each power-on, its interrupt off meanwhile. The
+panel's driver may come later (a module) or not at all, the display as
+the bootloader left it: until then the touchscreen runs on its own and
+looks for the panel every 2 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/Kconfig          |  1 +
+ drivers/input/touchscreen/himax_hx83112f.c | 88 ++++++++++++++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index e85d4c7af..e7fa61964 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1417,6 +1417,7 @@ config TOUCHSCREEN_HIMAX_HX83112B
+ config TOUCHSCREEN_HIMAX_HX83112F
+ 	tristate "Himax HX83112F touchscreen (SPI)"
+ 	depends on SPI
++	depends on DRM || !DRM
+ 	select CRC32
+ 	select FW_LOADER
+ 	help
+diff --git a/drivers/input/touchscreen/himax_hx83112f.c b/drivers/input/touchscreen/himax_hx83112f.c
+index 08aa8be98..0a03e9230 100644
+--- a/drivers/input/touchscreen/himax_hx83112f.c
++++ b/drivers/input/touchscreen/himax_hx83112f.c
+@@ -14,6 +14,13 @@
+  * data window and an access direction make an AHB master of them, which
+  * reads and writes the chip's memory and registers. Reports come from a
+  * separate event register.
++ *
++ * The chip also drives the panel: when the display driver resets it or
++ * powers it down, the firmware is lost. With a "panel" in the device
++ * tree, the driver follows that panel and loads the firmware again each
++ * time it is powered on. The panel may only appear later (its driver a
++ * module) or not at all, the display staying as the bootloader left it:
++ * until then the touchscreen runs on its own and keeps looking.
+  */
+ 
+ #include <linux/bits.h>
+@@ -33,6 +40,8 @@
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ 
++#include <drm/drm_panel.h>
++
+ #define HX_SPI_WRITE		0xf2
+ #define HX_SPI_READ		0xf3
+ 
+@@ -96,6 +105,10 @@ struct hx_ts {
+ 	const char *fw_name;
+ 	struct delayed_work fw_work;
+ 	int fw_tries;
++	bool running;	/* the firmware runs, the interrupt is on */
++	struct drm_panel_follower follower;
++	struct delayed_work follow_work;
++	bool following;
+ 	u8 *tx;		/* DMA-safe buffers */
+ 	u8 *rx;
+ };
+@@ -536,6 +549,12 @@ static void hx_fw_work(struct work_struct *work)
+ 	const struct firmware *fw;
+ 	int ret;
+ 
++	/* a (re)load: the old firmware is gone or about to be */
++	if (ts->running) {
++		disable_irq(ts->spi->irq);
++		ts->running = false;
++	}
++
+ 	ret = firmware_request_nowarn(&fw, ts->fw_name, dev);
+ 	if (ret) {
+ 		if (++ts->fw_tries < 60)
+@@ -553,9 +572,69 @@ static void hx_fw_work(struct work_struct *work)
+ 	}
+ 
+ 	dev_info(dev, "running %s\n", ts->fw_name);
++	ts->running = true;
+ 	enable_irq(ts->spi->irq);
+ }
+ 
++static int hx_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct hx_ts *ts = container_of(follower, struct hx_ts, follower);
++
++	/* not here: the panel's driver waits for its followers */
++	ts->fw_tries = 0;
++	mod_delayed_work(system_percpu_wq, &ts->fw_work, 0);
++
++	return 0;
++}
++
++static int hx_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct hx_ts *ts = container_of(follower, struct hx_ts, follower);
++
++	cancel_delayed_work_sync(&ts->fw_work);
++	if (ts->running) {
++		disable_irq(ts->spi->irq);
++		ts->running = false;
++	}
++
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs hx_follower_funcs = {
++	.panel_prepared = hx_panel_prepared,
++	.panel_unpreparing = hx_panel_unpreparing,
++};
++
++/* the panel's driver may come at any time, or never */
++static void hx_follow_work(struct work_struct *work)
++{
++	struct hx_ts *ts = container_of(work, struct hx_ts, follow_work.work);
++	struct device *dev = &ts->spi->dev;
++	int ret;
++
++	ret = drm_panel_add_follower(dev, &ts->follower);
++	if (ret == -EPROBE_DEFER) {
++		schedule_delayed_work(&ts->follow_work, 2 * HZ);
++		return;
++	}
++	if (ret) {
++		dev_err(dev, "cannot follow the panel: %d\n", ret);
++		return;
++	}
++
++	ts->following = true;
++	dev_info(dev, "following the panel\n");
++}
++
++static void hx_unfollow(void *data)
++{
++	struct hx_ts *ts = data;
++
++	cancel_delayed_work_sync(&ts->follow_work);
++	if (ts->following)
++		drm_panel_remove_follower(&ts->follower);
++}
++
+ static int hx_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+@@ -618,6 +697,15 @@ static int hx_probe(struct spi_device *spi)
+ 		return ret;
+ 	schedule_delayed_work(&ts->fw_work, 0);
+ 
++	if (drm_is_panel_follower(dev)) {
++		ts->follower.funcs = &hx_follower_funcs;
++		INIT_DELAYED_WORK(&ts->follow_work, hx_follow_work);
++		ret = devm_add_action_or_reset(dev, hx_unfollow, ts);
++		if (ret)
++			return ret;
++		schedule_delayed_work(&ts->follow_work, 0);
++	}
++
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

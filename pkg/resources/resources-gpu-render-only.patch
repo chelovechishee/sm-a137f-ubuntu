@@ -1,0 +1,72 @@
+Description: GPU: list only the DRM cards that can render
+ On Arm SoCs the display controller is a DRM card of its own (Exynos DECON,
+ mediatek-drm) next to the GPU; Resources showed it as a GPU with nothing
+ to show. A card that is not on PCI and has no render node is left out.
+Author: SM-T510 and SM-A137F ports
+Forwarded: no
+Last-Update: 2026-12-14
+---
+ src/utils/gpu/mod.rs | 39 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/src/utils/gpu/mod.rs b/src/utils/gpu/mod.rs
+index 521fed6..9849ceb 100644
+--- a/src/utils/gpu/mod.rs
++++ b/src/utils/gpu/mod.rs
+@@ -217,6 +217,17 @@ impl std::ops::Deref for Gpu {
+     }
+ }
+ 
++/// Whether the device of a DRM card (`/sys/class/drm/cardN/device`) also has a render node (`drm/renderD*`)
++fn has_render_node(sysfs_device_path: &Path) -> bool {
++    std::fs::read_dir(sysfs_device_path.join("drm"))
++        .map(|entries| {
++            entries
++                .flatten()
++                .any(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
++        })
++        .unwrap_or(false)
++}
++
+ impl Gpu {
+     /// Returns a `Vec` of all GPUs currently found in the system.
+     ///
+@@ -294,6 +305,12 @@ impl Gpu {
+             bail!("blocklisted driver");
+         }
+ 
++        // On SoCs the display controller is a DRM card of its own next to the GPU (e.g. exynos-drm or mediatek-drm
++        // next to panfrost). It cannot render, so it has no render node: such a card is not a GPU.
++        if !uevent_contents.contains_key("PCI_ID") && !has_render_node(&sysfs_device_path) {
++            bail!("{path:?} ({driver}) has no render node, not a GPU");
++        }
++
+         let (gpu, gpu_category) = if vid == VID_AMD || driver == "amdgpu" {
+             (
+                 Gpu::Amd(AmdGpu::new(
+@@ -375,3 +392,25 @@ impl Gpu {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod test {
++    use super::has_render_node;
++    use std::fs;
++
++    #[test]
++    fn render_node() {
++        let root = std::env::temp_dir().join(format!("resources-test-render-{}", std::process::id()));
++        let gpu = root.join("11500000.gpu");
++        let decon = root.join("14860000.display-controller");
++        fs::create_dir_all(gpu.join("drm/card1")).unwrap();
++        fs::create_dir_all(gpu.join("drm/renderD128")).unwrap();
++        fs::create_dir_all(decon.join("drm/card0")).unwrap();
++
++        assert!(has_render_node(&gpu));
++        assert!(!has_render_node(&decon));
++        assert!(!has_render_node(&root.join("missing")));
++
++        fs::remove_dir_all(root).unwrap();
++    }
++}

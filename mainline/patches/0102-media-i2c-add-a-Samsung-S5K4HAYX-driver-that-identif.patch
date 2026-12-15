@@ -1,0 +1,252 @@
+From 2776867cb4263d3b32bf8693c816a90da08e3a7e Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 13:32:21 +0000
+Subject: [PATCH 102/131] media: i2c: add a Samsung S5K4HAYX driver that
+ identifies the sensor
+
+The S5K4HAYX is the Galaxy A13's 8 MP front camera. Start its driver
+with the power sequence and the identification: reset held, the analog,
+core and I/O supplies, the clock, 1 ms, out of reset, 5 ms, as Samsung's
+kernel powers it, then the chip ID (0x48ab at 0x0000) and the revision.
+The sensor is powered down again after the probe and switched through
+runtime PM from then on.
+
+This proves the supplies, the clock, the reset line and the bus before
+the receiver exists; the modes and the V4L2 subdevice come with it.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/mt6768/camera_project/aav_v13ve/camera_hw/imgsensor_cfg_table.c
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/common/v1/s5k4hayx_mipi_raw/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/Kconfig    |  10 ++
+ drivers/media/i2c/Makefile   |   1 +
+ drivers/media/i2c/s5k4hayx.c | 184 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 195 insertions(+)
+ create mode 100644 drivers/media/i2c/s5k4hayx.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5c52007f9..18d57b378 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -804,6 +804,16 @@ config VIDEO_S5K3M5
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called s5k3m5.
+ 
++config VIDEO_S5K4HAYX
++	tristate "Samsung S5K4HAYX sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a driver for the Samsung S5K4HAYX, an 8 MP raw camera
++	  sensor. So far it only identifies the sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called s5k4hayx.
++
+ config VIDEO_S5K5BAF
+ 	tristate "Samsung S5K5BAF sensor support"
+ 	help
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index d04bd5724..216fa4fff 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -130,6 +130,7 @@ obj-$(CONFIG_VIDEO_RDACM21) += rdacm21.o
+ obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
+ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
+ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
++obj-$(CONFIG_VIDEO_S5K4HAYX) += s5k4hayx.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
+ obj-$(CONFIG_VIDEO_S5KJN1) += s5kjn1.o
+diff --git a/drivers/media/i2c/s5k4hayx.c b/drivers/media/i2c/s5k4hayx.c
+new file mode 100644
+index 000000000..524a9f55c
+--- /dev/null
++++ b/drivers/media/i2c/s5k4hayx.c
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung S5K4HAYX: an 8 MP (3264x2448) raw Bayer sensor with a 4-lane
++ * MIPI CSI-2 link, the Galaxy A13's front camera.
++ *
++ * So far the driver only powers the sensor up, reads its identity and
++ * powers it down again: this proves the supplies, the clock, the reset
++ * line and the bus before the receiver and the modes are written.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-common.h>
++
++#define S5K4HAYX_REG_CHIP_ID		CCI_REG16(0x0000)
++#define S5K4HAYX_CHIP_ID		0x48ab
++#define S5K4HAYX_REG_REVISION		CCI_REG8(0x0002)
++
++static const char * const s5k4hayx_supply_names[] = {
++	"avdd",		/* analog, 2.8 V */
++	"dvdd",		/* core, 1.2 V */
++	"dovdd",	/* I/O, 1.8 V */
++};
++
++struct s5k4hayx {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(s5k4hayx_supply_names)];
++};
++
++/*
++ * Samsung's order: reset held, the three supplies, the clock, 1 ms, then
++ * out of reset; the sensor answers 5 ms later.
++ */
++static int s5k4hayx_power_on(struct device *dev)
++{
++	struct s5k4hayx *sensor = dev_get_drvdata(dev);
++	int ret;
++
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(sensor->supplies),
++				    sensor->supplies);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(sensor->mclk);
++	if (ret) {
++		regulator_bulk_disable(ARRAY_SIZE(sensor->supplies),
++				       sensor->supplies);
++		return ret;
++	}
++
++	usleep_range(1000, 1500);
++	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
++	usleep_range(5000, 6000);
++
++	return 0;
++}
++
++static int s5k4hayx_power_off(struct device *dev)
++{
++	struct s5k4hayx *sensor = dev_get_drvdata(dev);
++
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++	clk_disable_unprepare(sensor->mclk);
++	regulator_bulk_disable(ARRAY_SIZE(sensor->supplies), sensor->supplies);
++
++	return 0;
++}
++
++static int s5k4hayx_identify(struct s5k4hayx *sensor)
++{
++	u64 id = 0, rev = 0;
++	int ret = 0;
++
++	cci_read(sensor->regmap, S5K4HAYX_REG_CHIP_ID, &id, &ret);
++	cci_read(sensor->regmap, S5K4HAYX_REG_REVISION, &rev, &ret);
++	if (ret)
++		return dev_err_probe(sensor->dev, ret, "cannot read the chip's ID\n");
++
++	if (id != S5K4HAYX_CHIP_ID)
++		return dev_err_probe(sensor->dev, -ENODEV,
++				     "chip ID %#06llx, not %#06x\n",
++				     id, S5K4HAYX_CHIP_ID);
++
++	dev_info(sensor->dev, "S5K4HAYX, ID %#06llx, revision %#04llx, MCLK %lu Hz\n",
++		 id, rev, clk_get_rate(sensor->mclk));
++
++	return 0;
++}
++
++static int s5k4hayx_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct s5k4hayx *sensor;
++	unsigned long rate;
++	int i, ret;
++
++	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	sensor->dev = dev;
++	dev_set_drvdata(dev, sensor);
++
++	sensor->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(sensor->regmap))
++		return dev_err_probe(dev, PTR_ERR(sensor->regmap),
++				     "cannot set up regmap\n");
++
++	sensor->mclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(sensor->mclk))
++		return dev_err_probe(dev, PTR_ERR(sensor->mclk),
++				     "cannot get MCLK\n");
++
++	/* Samsung runs it from 26 MHz; its PLL takes 6 to 27 MHz */
++	rate = clk_get_rate(sensor->mclk);
++	if (rate < 6 * HZ_PER_MHZ || rate > 27 * HZ_PER_MHZ)
++		return dev_err_probe(dev, -EINVAL, "MCLK %lu Hz out of range\n",
++				     rate);
++
++	sensor->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio),
++				     "cannot get the reset GPIO\n");
++
++	for (i = 0; i < ARRAY_SIZE(s5k4hayx_supply_names); i++)
++		sensor->supplies[i].supply = s5k4hayx_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(sensor->supplies),
++				      sensor->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot get the supplies\n");
++
++	ret = s5k4hayx_power_on(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot power up\n");
++
++	ret = s5k4hayx_identify(sensor);
++	s5k4hayx_power_off(dev);
++	if (ret)
++		return ret;
++
++	pm_runtime_set_suspended(dev);
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(s5k4hayx_pm_ops, s5k4hayx_power_off,
++				 s5k4hayx_power_on, NULL);
++
++static const struct of_device_id s5k4hayx_of_match[] = {
++	{ .compatible = "samsung,s5k4hayx" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, s5k4hayx_of_match);
++
++static struct i2c_driver s5k4hayx_driver = {
++	.driver = {
++		.name = "s5k4hayx",
++		.pm = pm_ptr(&s5k4hayx_pm_ops),
++		.of_match_table = s5k4hayx_of_match,
++	},
++	.probe = s5k4hayx_probe,
++};
++module_i2c_driver(s5k4hayx_driver);
++
++MODULE_DESCRIPTION("Samsung S5K4HAYX image sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

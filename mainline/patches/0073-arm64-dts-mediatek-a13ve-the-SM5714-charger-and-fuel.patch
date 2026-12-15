@@ -1,0 +1,98 @@
+From 5dd512147e878cc85550a098c1e9d4c1b15a1a82 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 73/84] arm64: dts: mediatek: a13ve: the SM5714 charger and
+ fuel gauge
+
+The battery (5000 mAh, 3.86 V nominal) and the SM5714 on I2C3: its
+charger at 0x49 and its fuel gauge at 0x71, sharing the chip's interrupt
+line on EINT 7 (active low, LK's pull-up), which wakes the phone. The
+gauge supplies the battery's temperature as a thermal sensor.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/a13ve_eur_open_w00_r00.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 53 +++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 23681a755..8a436d098 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -37,6 +37,19 @@ aliases {
+ 		i2c6 = &i2c6;
+ 	};
+ 
++	/*
++	 * The battery (5000 mAh at 3.86 V nominal): for the fuel gauge's
++	 * charge and energy, and the charger's safety timer
++	 */
++	battery: battery {
++		compatible = "simple-battery";
++		device-chemistry = "lithium-ion";
++		charge-full-design-microamp-hours = <5000000>;
++		energy-full-design-microwatt-hours = <19300000>;
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4350000>;
++	};
++
+ 	chosen {
+ 		#address-cells = <2>;
+ 		#size-cells = <2>;
+@@ -143,6 +156,37 @@ &i2c0 {
+ 	status = "okay";
+ };
+ 
++/* the SM5714: charger, fuel gauge and USB switch */
++&i2c3 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c3_pins>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/*
++	 * The chip's interrupt line is EINT 7, active low, with LK's pull-up
++	 * on GPIO7 (no pinctrl needed), shared by the charger's and the
++	 * gauge's drivers. The charger opens only its VBUS interrupts and the
++	 * USB switch's detection and detach (the cable); the gauge, its
++	 * low-voltage alert. The line is a wakeup.
++	 */
++	charger: charger@49 {
++		compatible = "siliconmitus,sm5714-charger";
++		reg = <0x49>;
++		interrupts-extended = <&pio 7 IRQ_TYPE_LEVEL_LOW>;
++	};
++
++	fuel_gauge: fuel-gauge@71 {
++		compatible = "siliconmitus,sm5714-fuel-gauge";
++		reg = <0x71>;
++		interrupts-extended = <&pio 7 IRQ_TYPE_LEVEL_LOW>;
++		wakeup-source;
++		monitored-battery = <&battery>;
++		power-supplies = <&charger>;
++		#thermal-sensor-cells = <0>;
++	};
++};
++
+ &keypad {
+ 	keypad,num-rows = <1>;
+ 	keypad,num-columns = <2>;
+@@ -215,6 +259,15 @@ pins-bus {
+ 		};
+ 	};
+ 
++	i2c3_pins: i2c3-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO50__FUNC_SCL3>,
++				 <PINMUX_GPIO51__FUNC_SDA3>;
++			/* as LK leaves them */
++			bias-pull-up;
++		};
++	};
++
+ 	spi4_pins: spi4-pins {
+ 		pins-spi {
+ 			pinmux = <PINMUX_GPIO17__FUNC_SPI4_MI>,
+-- 
+2.53.0
+

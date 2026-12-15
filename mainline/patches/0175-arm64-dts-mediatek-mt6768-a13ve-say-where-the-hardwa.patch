@@ -1,0 +1,55 @@
+From ec93fbd1af156ab7e69a5782549b334a12a243e1 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:46:11 +0000
+Subject: [PATCH] arm64: dts: mediatek: mt6768, a13ve: say where the hardware
+ data come from
+
+The SM-A137F has no public documentation: the SoC's and the board's
+addresses, pins, supplies, operating points and tables in these two files
+were taken, as values, from Samsung's GPL-2.0 kernel source for this
+phone, some from its stock boot log, and some were measured on the phone.
+Each file's header says so now; the commit that adds a value names its
+source file in a Data-Source trailer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts | 6 ++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi              | 5 +++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index d4e1c718d..c29f81617 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -17,6 +17,12 @@
+  * Stage 0: the cores, the memory, the framebuffer. Stage 1: the clocks,
+  * the eMMC, the USB device port. Stage 2: the pins, the PMIC (MT6358)
+  * and the keys, the touchscreen. Stage 3: sound.
++ *
++ * The board's pins, supplies, addresses, tables and settings are facts
++ * from Samsung's GPL-2.0 kernel source for this phone (its a13ve device
++ * tree and drivers) or from this phone's stock boot log, except what
++ * was measured here; the commits that add them name the source in a
++ * Data-Source trailer.
+  */
+ 
+ /dts-v1/;
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 33721fd92..ba958ab9a 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -3,6 +3,11 @@
+  * MediaTek MT6768 (Helio G80/G85, MT6769V): the core only, as far as the
+  * bootloader leaves it running. 6x Cortex-A55 + 2x Cortex-A75, GICv3, the
+  * Arm generic timer at 13 MHz, PSCI 1.0 through the secure monitor.
++ *
++ * The SoC's addresses, interrupts, clocks, pins, power domains and
++ * operating points are hardware facts from MediaTek's device tree and
++ * drivers in Samsung's GPL-2.0 kernel source for the SM-A137F; the
++ * commits that add them name the file in a Data-Source trailer.
+  */
+ 
+ #include <dt-bindings/clock/mediatek,mt6768-clk.h>
+-- 
+2.53.0
+

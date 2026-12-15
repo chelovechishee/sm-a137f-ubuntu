@@ -1,0 +1,130 @@
+From e79fb5008a52cd5f4fab652967afc40e3b0b50a8 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 13:30:06 +0000
+Subject: [PATCH 096/131] clk: mediatek: mt6768: add the camera subsystem's
+ gates
+
+CAMSYS gates the clocks of SMI larb 3, of the ISP's first stage, of the
+sensor interface (SENINF), of the CAMSV DMA engines and of the CCU, all
+from topckgen's cam_sel; the bits are the MT6765's (set, clear and
+status at 4, 8 and 0). Its registers sit inside the CAM power domain
+and stall the bus while it is off, so the driver keeps the domain on
+through runtime PM, as the GPU's MFGCFG does.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/mediatek/Kconfig          |  9 ++++
+ drivers/clk/mediatek/Makefile         |  1 +
+ drivers/clk/mediatek/clk-mt6768-cam.c | 67 +++++++++++++++++++++++++++
+ 3 files changed, 77 insertions(+)
+ create mode 100644 drivers/clk/mediatek/clk-mt6768-cam.c
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index 301bb7527..0e7db9470 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -290,6 +290,15 @@ config COMMON_CLK_MT6768_AUDSYS
+ 	  This driver supports the gates of the MediaTek MT6768's audio
+ 	  subsystem, which live in the registers of its audio front end.
+ 
++config COMMON_CLK_MT6768_CAMSYS
++	bool "Clock driver for MediaTek MT6768 camsys"
++	depends on COMMON_CLK_MT6768
++	default COMMON_CLK_MT6768
++	help
++	  This driver supports the gates of the MediaTek MT6768's camera
++	  subsystem: SMI larb 3, the sensor interface, the CAMSV DMA
++	  engines, the ISP and the CCU.
++
+ config COMMON_CLK_MT6779
+ 	tristate "Clock driver for MediaTek MT6779"
+ 	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index d592abbff..afe218565 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_COMMON_CLK_MT6768) += clk-mt6768-apmixedsys.o clk-mt6768-topckgen.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_MCUSYS) += clk-mt6768-mcu.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_MFGCFG) += clk-mt6768-mfgcfg.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_AUDSYS) += clk-mt6768-aud.o
++obj-$(CONFIG_COMMON_CLK_MT6768_CAMSYS) += clk-mt6768-cam.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_MMSYS) += clk-mt6768-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6779) += clk-mt6779.o
+ obj-$(CONFIG_COMMON_CLK_MT6779_MMSYS) += clk-mt6779-mm.o
+diff --git a/drivers/clk/mediatek/clk-mt6768-cam.c b/drivers/clk/mediatek/clk-mt6768-cam.c
+new file mode 100644
+index 000000000..7103e58cf
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6768-cam.c
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6768 (Helio G80/G85) clocks: the camera subsystem's gates.
++ *
++ * CAMSYS gates the clocks of SMI larb 3 (the camera's DMA ports), of the
++ * ISP's first stage, of the sensor interface (SENINF), of the three
++ * CAMSV DMA engines and of the CCU, all fed by topckgen's cam_sel. The
++ * bits are the MT6765's. The registers sit inside the CAM power domain:
++ * read or written with the domain off, they stall the bus, so the driver
++ * keeps the domain on through runtime PM while it touches them.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++#include <dt-bindings/clock/mediatek,mt6768-clk.h>
++
++static const struct mtk_gate_regs cam_cg_regs = {
++	.set_ofs = 0x4,
++	.clr_ofs = 0x8,
++	.sta_ofs = 0x0,
++};
++
++#define GATE_CAM(_id, _name, _shift)					\
++	GATE_MTK(_id, _name, "cam_ck", &cam_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate cam_clks[] = {
++	GATE_CAM(CLK_CAM_LARB3, "cam_larb3", 0),
++	GATE_CAM(CLK_CAM_DFP_VAD, "cam_dfp_vad", 1),
++	GATE_CAM(CLK_CAM, "cam", 6),
++	GATE_CAM(CLK_CAMTG, "camtg", 7),
++	GATE_CAM(CLK_CAM_SENINF, "cam_seninf", 8),
++	GATE_CAM(CLK_CAMSV0, "camsv0", 9),
++	GATE_CAM(CLK_CAMSV1, "camsv1", 10),
++	GATE_CAM(CLK_CAMSV2, "camsv2", 11),
++	GATE_CAM(CLK_CAM_CCU, "cam_ccu", 12),
++};
++
++static const struct mtk_clk_desc cam_desc = {
++	.clks = cam_clks,
++	.num_clks = ARRAY_SIZE(cam_clks),
++	.need_runtime_pm = true,
++};
++
++static const struct of_device_id of_match_clk_mt6768_cam[] = {
++	{ .compatible = "mediatek,mt6768-camsys", .data = &cam_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6768_cam);
++
++static struct platform_driver clk_mt6768_cam_drv = {
++	.probe = mtk_clk_simple_probe,
++	.remove = mtk_clk_simple_remove,
++	.driver = {
++		.name = "clk-mt6768-cam",
++		.of_match_table = of_match_clk_mt6768_cam,
++	},
++};
++module_platform_driver(clk_mt6768_cam_drv);
++
++MODULE_DESCRIPTION("MediaTek MT6768 camera subsystem (CAMSYS) clock driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

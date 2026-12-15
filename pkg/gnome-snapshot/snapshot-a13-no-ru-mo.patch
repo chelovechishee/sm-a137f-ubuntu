@@ -1,0 +1,22 @@
+Description: no Russian .mo from the package
+ The phone's Russian for Snapshot is ours (image/locale/ru/snapshot.po of the
+ A13 port, compiled into /usr/share/locale/ru/LC_MESSAGES/snapshot.mo by the
+ image build), with our strings. Ubuntu's archive build strips the .mo files
+ into language packs; this rebuild would ship upstream's ru one at the same
+ path and overwrite ours on every install.
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+diff --git a/po/LINGUAS b/po/LINGUAS
+index 70b8320..7d47b4f 100644
+--- a/po/LINGUAS
++++ b/po/LINGUAS
+@@ -39,7 +39,6 @@ pl
+ pt
+ pt_BR
+ ro
+-ru
+ rw
+ sk
+ sl

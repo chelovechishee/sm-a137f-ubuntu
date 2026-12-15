@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# binderfs for Android apps (Waydroid), mounted on the host before
+# waydroid-container.service, with Waydroid's three nodes and their /dev links
+# already made: Waydroid then finds them and mounts no binderfs of its own
+# inside its private mount namespace (a13.conf), so the waydroid commands of
+# the person (app launch, app install) reach the same service manager.
+set -e
+mountpoint -q /dev/binderfs || { mkdir -p /dev/binderfs; mount -t binder binder /dev/binderfs; }
+python3 -I - <<'PY'
+import fcntl, struct
+from contextlib import suppress
+op = (3 << 30) | (264 << 16) | (98 << 8) | 1   # BINDER_CTL_ADD
+with open("/dev/binderfs/binder-control", "rb") as f:
+    for n in ("anbox-binder", "anbox-vndbinder", "anbox-hwbinder"):
+        with suppress(FileExistsError):
+            fcntl.ioctl(f.fileno(), op, struct.pack("256sII", n.encode(), 0, 0))
+PY
+for n in anbox-binder anbox-vndbinder anbox-hwbinder; do ln -sfn /dev/binderfs/$n /dev/$n; done

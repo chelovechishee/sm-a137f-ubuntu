@@ -1,0 +1,20 @@
+# a13-gnssd (usr/sbin/a13-gnssd): our own GNSS host. The policy
+# settings are a13-location's (/etc/default/a13-location: LINGER,
+# SCREEN_OFF_GRACE, SEARCH_LIMIT, PAUSE, RETRY, RETRY_MAX); a line here
+# with the same name wins. Its own settings (all optional):
+# the receiver
+#A13_GNSSD_DEVICE=/dev/stpgps
+# the DSP image, read from /vendor at run time and checked (SPEC 4.1)
+#A13_GNSSD_LIB=/vendor/lib/libmnl.so
+# the 106-byte boot-info template recorded on this phone (0600; no start
+# without it), and next to it TEMPLATE.meta with the lines
+# "region_sha256 <the image region it was recorded with>" and
+# "coclock <ioctl 11 then>"; a mismatch with now is refused
+#A13_GNSSD_TEMPLATE=/var/lib/a13-gnss/bootinfo
+# our own state (last fix, ephemerides, almanac, clock; 0600)
+#A13_GNSSD_STATE=/var/lib/a13-gnss/state
+# every frame both ways into this file (0600; it can give the position:
+# it stays on the phone); off when empty
+#A13_GNSSD_TRACE=
+# de-obfuscate the DSP's runtime data (1) or not (0), SPEC 3.3
+#A13_GNSSD_DEOBFUSCATE=1

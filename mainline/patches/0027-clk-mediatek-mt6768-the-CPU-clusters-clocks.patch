@@ -1,0 +1,318 @@
+From db444a626513b73d84f8132f11108a0500423b57 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:33 +0000
+Subject: [PATCH 27/84] clk: mediatek: mt6768: the CPU clusters' clocks
+
+Each of the three clock domains of MCUSYS (the little cluster, the big
+cluster, the CCI) takes its clock from a mux in bits 10:9 of its divider
+register: the 26 MHz crystal, the domain's own PLL, MAINPLL (1092 MHz)
+or UNIVPLL / 2 (624 MHz), the last two through topckgen's "ARMPLL
+divider" gates (0x104 bits 3-5). Those sources get clocks of their own in
+topckgen; the vendor table names them but has their factors commented
+out. cpufreq parks a cluster on MAINPLL while its PLL changes the rate;
+a switch that did not take would leave the CPUs on a relocking PLL, so
+every write is read back.
+
+The clusters' PLLs take their post dividers from tables, as MediaTek's
+CPU frequency tables for this SoC choose them: the big cluster undivided
+from 1621 MHz up and halved below, the little one undivided only at
+1800 MHz, halved from 1625 MHz down to 900 MHz and quartered below. The
+default choice (the smallest divider that keeps the VCO at 1.5 GHz or
+more) runs both VCOs lower than MediaTek ever does.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768.c
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/mediatek/Kconfig                 |   9 ++
+ drivers/clk/mediatek/Makefile                |   1 +
+ drivers/clk/mediatek/clk-mt6768-apmixedsys.c |  42 ++++-
+ drivers/clk/mediatek/clk-mt6768-mcu.c        | 161 +++++++++++++++++++
+ drivers/clk/mediatek/clk-mt6768-topckgen.c   |   8 +
+ 5 files changed, 216 insertions(+), 5 deletions(-)
+ create mode 100644 drivers/clk/mediatek/clk-mt6768-mcu.c
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index a53fd3020..301bb7527 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -256,6 +256,15 @@ config COMMON_CLK_MT6768
+ 	  This driver supports the MediaTek MT6768's basic clocks: the PLLs
+ 	  of apmixedsys, topckgen, and the gates of infracfg_ao and pericfg.
+ 
++config COMMON_CLK_MT6768_MCUSYS
++	bool "Clock driver for MediaTek MT6768 mcusys"
++	depends on COMMON_CLK_MT6768
++	default COMMON_CLK_MT6768
++	help
++	  This driver supports the MediaTek MT6768's MCUSYS muxes: the clock
++	  sources of its two CPU clusters and of its CCI, which CPU frequency
++	  scaling switches over while a cluster's PLL changes its rate.
++
+ config COMMON_CLK_MT6768_MFGCFG
+ 	bool "Clock driver for MediaTek MT6768 mfgcfg"
+ 	depends on COMMON_CLK_MT6768
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index f7dfba528..d592abbff 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -16,6 +16,7 @@ obj-$(CONFIG_COMMON_CLK_MT6765_MMSYS) += clk-mt6765-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_VCODECSYS) += clk-mt6765-vcodec.o
+ obj-$(CONFIG_COMMON_CLK_MT6768) += clk-mt6768-apmixedsys.o clk-mt6768-topckgen.o \
+ 				   clk-mt6768-infra_ao.o clk-mt6768-pericfg.o
++obj-$(CONFIG_COMMON_CLK_MT6768_MCUSYS) += clk-mt6768-mcu.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_MFGCFG) += clk-mt6768-mfgcfg.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_AUDSYS) += clk-mt6768-aud.o
+ obj-$(CONFIG_COMMON_CLK_MT6768_MMSYS) += clk-mt6768-mm.o
+diff --git a/drivers/clk/mediatek/clk-mt6768-apmixedsys.c b/drivers/clk/mediatek/clk-mt6768-apmixedsys.c
+index a485f00ce..a8b1222e5 100644
+--- a/drivers/clk/mediatek/clk-mt6768-apmixedsys.c
++++ b/drivers/clk/mediatek/clk-mt6768-apmixedsys.c
+@@ -21,9 +21,9 @@
+ #define MT6768_PLL_FMIN		(1500UL * MHZ)
+ #define CON0_MT6768_RST_BAR	BIT(23)
+ 
+-#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
+-	    _pcwibits, _pd_reg, _pd_shift, _tuner_reg, _tuner_en_reg,	\
+-	    _tuner_en_bit, _pcw_reg, _pcw_shift) {			\
++#define PLL_B(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
++	      _pcwibits, _pd_reg, _pd_shift, _tuner_reg, _tuner_en_reg,	\
++	      _tuner_en_bit, _pcw_reg, _pcw_shift, _div_table) {	\
+ 		.id = _id,						\
+ 		.name = _name,						\
+ 		.reg = _reg,						\
+@@ -42,11 +42,43 @@
+ 		.tuner_en_bit = _tuner_en_bit,				\
+ 		.pcw_reg = _pcw_reg,					\
+ 		.pcw_shift = _pcw_shift,				\
++		.div_table = _div_table,				\
+ 	}
+ 
++#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
++	    _pcwibits, _pd_reg, _pd_shift, _tuner_reg, _tuner_en_reg,	\
++	    _tuner_en_bit, _pcw_reg, _pcw_shift)			\
++	PLL_B(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
++	      _pcwibits, _pd_reg, _pd_shift, _tuner_reg, _tuner_en_reg,	\
++	      _tuner_en_bit, _pcw_reg, _pcw_shift, NULL)
++
++/*
++ * The CPU clusters' post dividers, as MediaTek's CPU frequency tables for
++ * this SoC choose them: the big cluster's PLL runs undivided from 1621 MHz
++ * up and halved below; the little cluster's undivided only at 1800 MHz,
++ * halved from 1625 MHz down to 900 MHz and quartered below. The default
++ * choice (the smallest divider that keeps the VCO at 1.5 GHz or more)
++ * would run both VCOs lower than MediaTek ever does.
++ */
++static const struct mtk_pll_div_table armpll_div_table[] = {
++	{ .div = 0, .freq = MT6768_PLL_FMAX },
++	{ .div = 1, .freq = 1600 * MHZ },
++	{ .div = 2, .freq = 800 * MHZ },
++	{ /* sentinel */ }
++};
++
++static const struct mtk_pll_div_table armpll_l_div_table[] = {
++	{ .div = 0, .freq = MT6768_PLL_FMAX },
++	{ .div = 1, .freq = 1625 * MHZ },
++	{ .div = 2, .freq = 850 * MHZ },
++	{ /* sentinel */ }
++};
++
+ static const struct mtk_pll_data plls[] = {
+-	PLL(CLK_APMIXED_ARMPLL, "armpll", 0x0208, 0x0214, 0, PLL_AO, 22, 8, 0x020C, 24, 0, 0, 0, 0x020C, 0),
+-	PLL(CLK_APMIXED_ARMPLL_L, "armpll_l", 0x0218, 0x0224, 0, PLL_AO, 22, 8, 0x021C, 24, 0, 0, 0, 0x021C, 0),
++	PLL_B(CLK_APMIXED_ARMPLL, "armpll", 0x0208, 0x0214, 0, PLL_AO, 22, 8, 0x020C, 24, 0, 0, 0, 0x020C, 0,
++	      armpll_div_table),
++	PLL_B(CLK_APMIXED_ARMPLL_L, "armpll_l", 0x0218, 0x0224, 0, PLL_AO, 22, 8, 0x021C, 24, 0, 0, 0, 0x021C, 0,
++	      armpll_l_div_table),
+ 	PLL(CLK_APMIXED_CCIPLL, "ccipll", 0x0228, 0x0234, 0, PLL_AO, 22, 8, 0x022C, 24, 0, 0, 0, 0x022C, 0),
+ 	PLL(CLK_APMIXED_UNIV2PLL, "univ2pll", 0x0238, 0x0244, 0, HAVE_RST_BAR, 22, 8, 0x023C, 24, 0, 0, 0, 0x023C, 0),
+ 	PLL(CLK_APMIXED_MFGPLL, "mfgpll", 0x0248, 0x0254, 0, 0, 22, 8, 0x024C, 24, 0, 0, 0, 0x024C, 0),
+diff --git a/drivers/clk/mediatek/clk-mt6768-mcu.c b/drivers/clk/mediatek/clk-mt6768-mcu.c
+new file mode 100644
+index 000000000..f74eec948
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6768-mcu.c
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6768 MCUSYS clocks: the sources of the CPU clusters and the CCI.
++ *
++ * Each of the three clock domains (the little cluster, the big cluster and
++ * the CCI) takes its clock from a mux in MCUSYS, bits 10:9 of its divider
++ * register: the 26 MHz crystal, the domain's own PLL, MAINPLL (1092 MHz,
++ * through topckgen's ARMPLL divider gate 1) or UNIVPLL / 2 (624 MHz, gate
++ * 2). The rest of those registers (a clock divider and more, set by the
++ * bootloader) is left as it is.
++ *
++ * cpufreq parks a cluster on MAINPLL while the cluster's PLL changes its
++ * rate. A switch that did not take would leave the CPUs on the PLL while it
++ * relocks, so every write is read back, and a switch that did not take
++ * fails.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#include <dt-bindings/clock/mediatek,mt6768-clk.h>
++
++#define MCU_MUX_SEL	GENMASK(10, 9)
++
++struct mt6768_mcu_mux {
++	struct clk_hw hw;
++	void __iomem *reg;
++	spinlock_t *lock;
++};
++
++struct mt6768_mcu_mux_desc {
++	unsigned int id;
++	const char *name;
++	u32 offset;
++	const char * const *parents;
++};
++
++static DEFINE_SPINLOCK(mt6768_mcu_lock);
++
++static inline struct mt6768_mcu_mux *to_mcu_mux(struct clk_hw *hw)
++{
++	return container_of(hw, struct mt6768_mcu_mux, hw);
++}
++
++static u8 mt6768_mcu_mux_get_parent(struct clk_hw *hw)
++{
++	struct mt6768_mcu_mux *mux = to_mcu_mux(hw);
++
++	return FIELD_GET(MCU_MUX_SEL, readl(mux->reg));
++}
++
++static int mt6768_mcu_mux_set_parent(struct clk_hw *hw, u8 index)
++{
++	struct mt6768_mcu_mux *mux = to_mcu_mux(hw);
++	unsigned long flags;
++	u32 val, back;
++
++	spin_lock_irqsave(mux->lock, flags);
++	val = readl(mux->reg);
++	val &= ~MCU_MUX_SEL;
++	val |= FIELD_PREP(MCU_MUX_SEL, index);
++	writel(val, mux->reg);
++	back = readl(mux->reg);
++	spin_unlock_irqrestore(mux->lock, flags);
++
++	if (FIELD_GET(MCU_MUX_SEL, back) != index) {
++		pr_err_ratelimited("%s: source %u did not take (0x%08x)\n",
++				   clk_hw_get_name(hw), index, back);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static const struct clk_ops mt6768_mcu_mux_ops = {
++	.get_parent = mt6768_mcu_mux_get_parent,
++	.set_parent = mt6768_mcu_mux_set_parent,
++	.determine_rate = clk_hw_determine_rate_no_reparent,
++};
++
++static const char * const mcu_mp0_parents[] = {
++	"clk26m", "armpll_l", "arm_div_pll1_en", "arm_div_pll2_en"
++};
++
++static const char * const mcu_mp1_parents[] = {
++	"clk26m", "armpll", "arm_div_pll1_en", "arm_div_pll2_en"
++};
++
++static const char * const mcu_bus_parents[] = {
++	"clk26m", "ccipll", "arm_div_pll1_en", "arm_div_pll2_en"
++};
++
++/* the little cluster (cpu0-5) is MP0, the big one (cpu6-7) MP1 */
++static const struct mt6768_mcu_mux_desc mcu_muxes[] = {
++	{ CLK_MCU_MP0_SEL, "mcu_mp0_sel", 0x2a0, mcu_mp0_parents },
++	{ CLK_MCU_MP1_SEL, "mcu_mp1_sel", 0x2a4, mcu_mp1_parents },
++	{ CLK_MCU_BUS_SEL, "mcu_bus_sel", 0x2e0, mcu_bus_parents },
++};
++
++static int clk_mt6768_mcu_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct clk_hw_onecell_data *data;
++	void __iomem *base;
++	unsigned int i;
++	int ret;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	data = devm_kzalloc(dev, struct_size(data, hws, CLK_MCU_NR_CLK),
++			    GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	data->num = CLK_MCU_NR_CLK;
++
++	for (i = 0; i < ARRAY_SIZE(mcu_muxes); i++) {
++		const struct mt6768_mcu_mux_desc *d = &mcu_muxes[i];
++		struct clk_init_data init = {
++			.name = d->name,
++			.ops = &mt6768_mcu_mux_ops,
++			.parent_names = d->parents,
++			.num_parents = 4,
++		};
++		struct mt6768_mcu_mux *mux;
++
++		mux = devm_kzalloc(dev, sizeof(*mux), GFP_KERNEL);
++		if (!mux)
++			return -ENOMEM;
++		mux->reg = base + d->offset;
++		mux->lock = &mt6768_mcu_lock;
++		mux->hw.init = &init;
++
++		ret = devm_clk_hw_register(dev, &mux->hw);
++		if (ret)
++			return dev_err_probe(dev, ret, "%s\n", d->name);
++		data->hws[d->id] = &mux->hw;
++	}
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
++}
++
++static const struct of_device_id of_match_clk_mt6768_mcu[] = {
++	{ .compatible = "mediatek,mt6768-mcusys" },
++	{ /* sentinel */ }
++};
++
++static struct platform_driver clk_mt6768_mcu_drv = {
++	.probe = clk_mt6768_mcu_probe,
++	.driver = {
++		.name = "clk-mt6768-mcu",
++		.of_match_table = of_match_clk_mt6768_mcu,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(clk_mt6768_mcu_drv);
+diff --git a/drivers/clk/mediatek/clk-mt6768-topckgen.c b/drivers/clk/mediatek/clk-mt6768-topckgen.c
+index 7270091b5..bee9d8641 100644
+--- a/drivers/clk/mediatek/clk-mt6768-topckgen.c
++++ b/drivers/clk/mediatek/clk-mt6768-topckgen.c
+@@ -103,6 +103,14 @@ static const struct mtk_fixed_factor top_divs[] = {
+ 	FACTOR(CLK_TOP_CAM, "cam_ck", "cam_sel", 1, 1),
+ 	FACTOR(CLK_TOP_F_BIST2FPC, "f_bist2fpc_ck", "univpll2_d2", 1, 1),
+ 	FACTOR(CLK_TOP_CLK13M, "clk13m", "clk_26m_ck", 1, 2),
++	/*
++	 * The "ARMPLL divider" sources behind the gates at 0x104 bits 3-5:
++	 * what the MCUSYS muxes can run the CPUs and the CCI from instead of
++	 * their own PLLs (MAINPLL, 1092 MHz, and UNIVPLL / 2, 624 MHz)
++	 */
++	FACTOR(CLK_TOP_ARMPLL_DIVIDER_PLL0, "arm_div_pll0", "syspll_d2", 1, 1),
++	FACTOR(CLK_TOP_ARMPLL_DIVIDER_PLL1, "arm_div_pll1", "syspll_ck", 1, 1),
++	FACTOR(CLK_TOP_ARMPLL_DIVIDER_PLL2, "arm_div_pll2", "univpll_d2", 1, 1),
+ };
+ 
+ static const char * const axi_parents[] = {
+-- 
+2.53.0
+

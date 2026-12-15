@@ -1,0 +1,246 @@
+From c537678042239b1c6347aad3ffd89382dedf325d Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Subject: [PATCH 127/131] media: mediatek: mt6768-cam: no scratch buffer,
+ cached buffers on request
+
+The stream start took a scratch buffer of a whole frame from CMA, for the
+frames that find no free buffer. At 4080x3072 that is 15.7 MB on top of
+the four buffers libcamera allocates (63 MB): with the default 128 MiB
+CMA area, 86 MB of it free, dma_alloc_coherent() failed and every
+VIDIOC_QBUF returned -ENOMEM from the deferred start_streaming, with
+nothing in the log. Without a free buffer the frame starting is now
+written to the buffer of the frame before again; that buffer is held
+back, not returned, until a frame ends in it with another buffer queued
+behind (the "held" count, the old "scratch" one in debugfs). The start's
+failures are logged.
+
+libcamera's software ISP reads the frames with the CPU, through
+write-combined mappings of the coherent buffers: a load at a time from
+memory, 68 ms for an 800x600 frame. The queue allows the cache hints
+now, so userspace can ask for cached buffers (MMAP only, the flag
+V4L2_MEMORY_FLAG_NON_COHERENT), which vb2 invalidates at queue and
+dequeue.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 80 +++++++++++--------
+ 1 file changed, 46 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 676d1d2fe..873f46478 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -68,6 +68,15 @@
+  * yet, so the larb's ports are switched to physical addresses after every
+  * power-up of the domain, and buffers come from CMA below 4 GiB.
+  *
++ * Buffers come from CMA through dma-contig, cached on request
++ * (V4L2_MEMORY_FLAG_NON_COHERENT: the cache hints are allowed) for a
++ * reader on the CPU, such as libcamera's software ISP, which otherwise
++ * reads write-combined memory a load at a time. With no free buffer at a
++ * frame start the frame starting goes to the buffer of the frame before
++ * again, which is then held back (counted as "held") instead of returned:
++ * no full-frame scratch buffer is needed, which at 4080x3072 was 15.7 MB
++ * more of CMA than the stream's own buffers.
++ *
+  * By default the driver writes the DMA's (IMGO's) base address at every
+  * frame start. With the fbc parameter on, the DMA takes its buffers
+  * through its frame buffer control (FBC) instead, as the vendor's camera
+@@ -590,7 +599,7 @@ struct mtk_cam_stats {
+ 	u32 sof;
+ 	u32 done;
+ 	u32 sw_done;
+-	u32 scratch;
++	u32 scratch;		/* frames held back: no free buffer */
+ 	u32 errors;
+ 	u32 overruns;
+ 	u32 dropped;
+@@ -643,9 +652,6 @@ struct mtk_cam {
+ 	struct list_head queued;
+ 	struct mtk_cam_buffer *cur;	/* the frame being written */
+ 	struct mtk_cam_buffer *next;	/* latched at the next frame start */
+-	void *scratch;
+-	dma_addr_t scratch_addr;
+-	size_t scratch_size;
+ 	u32 sequence;
+ 	struct mtk_cam_stats stats;
+ 
+@@ -1414,8 +1420,13 @@ static void mtk_camsv_stop(struct mtk_cam *cam)
+ 		     CAMSV_CLK_DMA_DP, 0);
+ }
+ 
+-/* the next buffer to write, or the scratch buffer if userspace has none */
+-static dma_addr_t mtk_cam_take_next(struct mtk_cam *cam)
++/*
++ * The buffer for the frame after the one starting now: the first queued,
++ * else the starting frame's own (cur), which the next frame then writes
++ * again; it is held, not returned, until a frame ends in it with another
++ * buffer behind it. NULL only if there is neither (no buffer at all).
++ */
++static struct mtk_cam_buffer *mtk_cam_take_next(struct mtk_cam *cam)
+ {
+ 	struct mtk_cam_buffer *buf;
+ 
+@@ -1423,8 +1434,10 @@ static dma_addr_t mtk_cam_take_next(struct mtk_cam *cam)
+ 				       list);
+ 	if (buf)
+ 		list_del(&buf->list);
++	else
++		buf = cam->cur;
+ 	cam->next = buf;
+-	return buf ? buf->addr : cam->scratch_addr;
++	return buf;
+ }
+ 
+ /* the sequence number was given at the frame's start */
+@@ -1500,12 +1513,13 @@ static void mtk_cam_frame_done(struct mtk_cam *cam)
+ 				 lower_32_bits(cam->cur->addr));
+ 	}
+ 
+-	if (cam->cur) {
++	if (cam->cur && cam->cur != cam->next) {
+ 		mtk_cam_complete(cam, cam->cur, state);
+-		cam->cur = NULL;
+ 	} else {
++		/* held: the next frame writes the same buffer again */
+ 		cam->stats.scratch++;
+ 	}
++	cam->cur = NULL;
+ }
+ 
+ /*
+@@ -1529,7 +1543,7 @@ static void mtk_cam_frame_start(struct mtk_cam *cam)
+ 		writel(cam->int_en, cam->camsv + CAMSV_INT_EN);
+ 	}
+ 
+-	if (cam->cur) {
++	if (cam->cur && cam->cur != cam->next) {
+ 		/* the last frame's end was not seen: give it back */
+ 		mtk_cam_complete(cam, cam->cur, VB2_BUF_STATE_ERROR);
+ 	}
+@@ -1537,7 +1551,8 @@ static void mtk_cam_frame_start(struct mtk_cam *cam)
+ 	if (cam->cur)
+ 		cam->cur->vb.sequence = cam->sequence;
+ 	cam->sequence++;
+-	mtk_camsv_program(cam, mtk_cam_take_next(cam));
++	if (mtk_cam_take_next(cam))
++		mtk_camsv_program(cam, cam->next->addr);
+ }
+ 
+ static irqreturn_t mtk_cam_irq(int irq, void *data)
+@@ -1876,7 +1891,7 @@ static void mtk_cam_return_all(struct mtk_cam *cam,
+ 	spin_lock_irqsave(&cam->irqlock, flags);
+ 	if (cam->cur)
+ 		list_add_tail(&cam->cur->list, &cam->queued);
+-	if (cam->next)
++	if (cam->next && cam->next != cam->cur)
+ 		list_add_tail(&cam->next->list, &cam->queued);
+ 	cam->cur = NULL;
+ 	cam->next = NULL;
+@@ -1923,8 +1938,8 @@ static void mtk_cam_identify(struct mtk_cam *cam)
+ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct mtk_cam *cam = vb2_get_drv_priv(q);
++	struct mtk_cam_buffer *first;
+ 	unsigned long flags;
+-	dma_addr_t first;
+ 	int ret;
+ 
+ 	cam->cfmt = mtk_cam_find_format(cam->fmt.pixelformat);
+@@ -1947,26 +1962,24 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 			goto err_return;
+ 	}
+ 
+-	cam->scratch_size = cam->fmt.sizeimage;
+-	cam->scratch = dma_alloc_coherent(cam->dev, cam->scratch_size,
+-					  &cam->scratch_addr, GFP_KERNEL);
+-	if (!cam->scratch) {
+-		ret = -ENOMEM;
++	ret = video_device_pipeline_start(&cam->vdev, &cam->pipe);
++	if (ret) {
++		dev_err(cam->dev, "pipeline start failed: %d\n", ret);
+ 		goto err_return;
+ 	}
+ 
+-	ret = video_device_pipeline_start(&cam->vdev, &cam->pipe);
+-	if (ret)
+-		goto err_free;
+-
+ 	ret = pm_runtime_resume_and_get(cam->dev);
+-	if (ret)
++	if (ret) {
++		dev_err(cam->dev, "power-up failed: %d\n", ret);
+ 		goto err_pipeline;
++	}
+ 
+ 	mtk_cam_identify(cam);
+ 	ret = mtk_camsv_reset(cam);
+-	if (ret)
++	if (ret) {
++		dev_err(cam->dev, "CAMSV reset failed: %d\n", ret);
+ 		goto err_pm;
++	}
+ 
+ 	spin_lock_irqsave(&cam->irqlock, flags);
+ 	cam->sequence = 0;
+@@ -1980,10 +1993,15 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	cam->budget_end = jiffies + HZ;
+ 	cam->budget_irqs = 0;
+ 	cam->cur = NULL;
++	/* the core starts the stream with at least min_queued_buffers queued */
+ 	first = mtk_cam_take_next(cam);
+ 	spin_unlock_irqrestore(&cam->irqlock, flags);
++	if (WARN_ON(!first)) {
++		ret = -EINVAL;
++		goto err_pm;
++	}
+ 
+-	mtk_camsv_start(cam, first);
++	mtk_camsv_start(cam, first->addr);
+ 	ret = v4l2_subdev_call(&cam->seninf_sd, video, s_stream, 1);
+ 	if (ret)
+ 		goto err_camsv;
+@@ -2011,10 +2029,6 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	pm_runtime_put_sync(cam->dev);
+ err_pipeline:
+ 	video_device_pipeline_stop(&cam->vdev);
+-err_free:
+-	dma_free_coherent(cam->dev, cam->scratch_size, cam->scratch,
+-			  cam->scratch_addr);
+-	cam->scratch = NULL;
+ err_return:
+ 	mtk_cam_return_all(cam, VB2_BUF_STATE_QUEUED);
+ 	return ret;
+@@ -2031,7 +2045,7 @@ static void mtk_cam_stop_streaming(struct vb2_queue *q)
+ 	synchronize_irq(cam->irq);
+ 
+ 	dev_info(cam->dev,
+-		 "stopped: %u frame starts, %u frames (%u by the FBC), %u to scratch, %u errors (%u overruns), %u dropped, %u address mismatches, %u interrupts%s\n",
++		 "stopped: %u frame starts, %u frames (%u by the FBC), %u held (no free buffer), %u errors (%u overruns), %u dropped, %u address mismatches, %u interrupts%s\n",
+ 		 cam->stats.sof, cam->stats.done, cam->stats.sw_done,
+ 		 cam->stats.scratch, cam->stats.errors, cam->stats.overruns,
+ 		 cam->stats.dropped, cam->stats.addr_mismatch, cam->stats.irqs,
+@@ -2040,10 +2054,6 @@ static void mtk_cam_stop_streaming(struct vb2_queue *q)
+ 	pm_runtime_put_sync(cam->dev);
+ 	video_device_pipeline_stop(&cam->vdev);
+ 	mtk_cam_return_all(cam, VB2_BUF_STATE_ERROR);
+-
+-	dma_free_coherent(cam->dev, cam->scratch_size, cam->scratch,
+-			  cam->scratch_addr);
+-	cam->scratch = NULL;
+ }
+ 
+ static const struct vb2_ops mtk_cam_vb2_ops = {
+@@ -2558,6 +2568,8 @@ static int mtk_cam_register(struct mtk_cam *cam)
+ 	q->buf_struct_size = sizeof(struct mtk_cam_buffer);
+ 	q->ops = &mtk_cam_vb2_ops;
+ 	q->mem_ops = &vb2_dma_contig_memops;
++	/* cached buffers for CPU readers on request; vb2 syncs the caches */
++	q->allow_cache_hints = 1;
+ 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+ 	q->min_queued_buffers = 1;
+ 	q->dev = cam->dev;
+-- 
+2.53.0
+

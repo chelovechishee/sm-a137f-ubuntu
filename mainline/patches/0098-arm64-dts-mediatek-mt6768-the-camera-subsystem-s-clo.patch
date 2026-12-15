@@ -1,0 +1,39 @@
+From 78a11d975a19ed2dc9881e026cea46f9077df557 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 13:31:02 +0000
+Subject: [PATCH 098/131] arm64: dts: mediatek: mt6768: the camera subsystem's
+ clocks
+
+CAMSYS at 0x1a000000 gates the camera subsystem's blocks; its registers
+are only reachable with the CAM power domain on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 20df7ea29..64f6e2091 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -1130,6 +1130,17 @@ dsi0: dsi@14014000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * The camera subsystem's gates (larb 3, SENINF, CAMSV, ISP,
++		 * CCU), inside the CAM power domain
++		 */
++		camsys: clock-controller@1a000000 {
++			compatible = "mediatek,mt6768-camsys";
++			reg = <0 0x1a000000 0 0x1000>;
++			#clock-cells = <1>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
++		};
++
+ 		/*
+ 		 * The cellular modem, MD1: CCIF0 (the mailboxes to it, the AP's
+ 		 * side and the MD's) and the MD's registers the AP sets up before
+-- 
+2.53.0
+

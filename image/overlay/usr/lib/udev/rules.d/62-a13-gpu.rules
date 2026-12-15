@@ -1,0 +1,7 @@
+# The Mali GPU (panfrost) for a responsive shell (shell agent's measurements,
+# 2026-11-27): stay powered 300 ms between the frames of one interaction
+# (the kernel's 50 ms put it to sleep between taps), start at 509 MHz
+# (299 MHz could not keep up with shell frames: 230 straight jumps to
+# 950 MHz) and re-check the load every 20 ms.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="13040000.gpu", ATTR{power/autosuspend_delay_ms}="300"
+ACTION=="add", SUBSYSTEM=="devfreq", KERNEL=="13040000.gpu", ATTR{min_freq}="509000000", ATTR{polling_interval}="20"

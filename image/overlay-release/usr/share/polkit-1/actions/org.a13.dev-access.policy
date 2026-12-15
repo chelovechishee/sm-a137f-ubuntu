@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Developer access over the network (ssh), turned on and off from
+     Settings: pkexec /usr/sbin/a13-dev-access on|off. Only the person
+     at the phone (an active local session), and only with the PIN. -->
+<policyconfig>
+  <vendor>A13 phone</vendor>
+  <action id="org.a13.dev-access">
+    <description>Turn developer access over the network on or off</description>
+    <description xml:lang="ru">Включить или выключить доступ для разработчика по сети</description>
+    <message>Enter the PIN to change developer access over the network</message>
+    <message xml:lang="ru">Введите ПИН-код, чтобы изменить доступ для разработчика по сети</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/sbin/a13-dev-access</annotate>
+  </action>
+</policyconfig>

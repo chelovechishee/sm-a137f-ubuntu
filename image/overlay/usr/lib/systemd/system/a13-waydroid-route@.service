@@ -1,0 +1,15 @@
+# The sound of a call in an Android app (WhatsApp in Waydroid) on the
+# earpiece or the loudspeaker, as the app chose (a13-waydroid-route). The
+# instance is the uid of the person whose PipeWire plays it. Started and
+# stopped by the shell (a13-phone calls.js) for the length of such a call;
+# polkit lets the active local session do that (50-a13-waydroid-route.rules).
+[Unit]
+Description=Waydroid call sound on the earpiece or the loudspeaker (uid %i)
+After=waydroid-container.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/a13-waydroid-route %i
+# a forgotten stop (the shell restarted mid-call) ends here at the latest
+RuntimeMaxSec=4h
+Nice=-5

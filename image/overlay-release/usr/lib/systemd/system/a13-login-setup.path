@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# An account made or its password set (gnome-initial-setup at the first
+# start, Settings, passwd): GNOME's session and the automatic login for
+# the phone's one account, once (a13-login-setup)
+[Unit]
+Description=The session and the automatic login of the phone's account
+
+[Path]
+PathChanged=/etc/passwd
+PathChanged=/etc/shadow
+
+[Install]
+WantedBy=multi-user.target

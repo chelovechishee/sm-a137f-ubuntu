@@ -1,0 +1,201 @@
+From 2caa807c78378aaffb49005a7597a2c88ece7e49 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:26:16 +0000
+Subject: [PATCH 85/86] usb: gadget: u_serial: drop TX while the ACM host has
+ the port closed
+
+A CDC ACM host says whether a program has its end of the port open: the
+DTR bit of SET_CONTROL_LINE_STATE (Linux's cdc-acm raises it on open and
+drops it on close). f_acm saved the bit and did nothing with it (its
+FIXME). So while no program on the host has the port open, what is
+written to the gadget's TTY piles up: a few requests queued on the IN
+endpoint that the host never reads, then the 8 KiB write buffer. Then
+every drain waits for a reader that is not there: tcdrain() and
+tcsetattr(TCSADRAIN) until the host opens the port, close() up to
+GS_CLOSE_TIMEOUT (15 s). A login shell on the gadget's port that nobody
+on the host is attached to holds up every shutdown so: bash blocks in
+TCSADRAIN until it is killed, then 15 s in gs_close(). And what was
+queued is handed to the next program that opens the port, however old.
+
+Let a function tell u_serial whether the host has the port open,
+gserial_set_host_open(), and drop TX data while it does not: write()
+and put_char() take it all and queue nothing, write_room() is the whole
+buffer, and what was queued when the host closed the port is dropped
+with it, waking drains and writers. f_acm reports the port closed from
+bind and whenever it is disabled (no host, none to have it open), and
+follows DTR in between. Receiving, and the ports of functions that
+never call it, are as before.
+
+Tested with g_serial (ACM) on dummy_hcd and cdc-acm as the host: with
+the host's ttyACM0 closed, 20000 bytes written to ttyGS0, then
+TCSADRAIN, return at once (before: TCSADRAIN blocked until killed,
+close() took 15.2 s); with it open, all 20000 arrive and the gadget
+reads what the host writes; once it is closed and opened again, no
+stale bytes arrive and new ones do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/function/f_acm.c    | 13 ++++--
+ drivers/usb/gadget/function/u_serial.c | 58 +++++++++++++++++++++++++-
+ drivers/usb/gadget/function/u_serial.h |  1 +
+ 3 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/gadget/function/f_acm.c b/drivers/usb/gadget/function/f_acm.c
+index c628d02bf..814b2deaf 100644
+--- a/drivers/usb/gadget/function/f_acm.c
++++ b/drivers/usb/gadget/function/f_acm.c
+@@ -380,11 +380,12 @@ static int acm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ 
+ 		value = 0;
+ 
+-		/* FIXME we should not allow data to flow until the
+-		 * host sets the USB_CDC_CTRL_DTR bit; and when it clears
+-		 * that bit, we should return to that no-flow state.
++		/* no data goes to the host until it sets the
++		 * USB_CDC_CTRL_DTR bit, nor after it clears it
+ 		 */
+ 		acm->port_handshake_bits = w_value;
++		gserial_set_host_open(acm->port_num,
++				      w_value & USB_CDC_CTRL_DTR);
+ 		break;
+ 
+ 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+@@ -473,6 +474,9 @@ static void acm_disable(struct usb_function *f)
+ 	struct usb_composite_dev *cdev = f->config->cdev;
+ 
+ 	dev_dbg(&cdev->gadget->dev, "acm ttyGS%d deactivated\n", acm->port_num);
++	/* no host: none to have the port open */
++	acm->port_handshake_bits = 0;
++	gserial_set_host_open(acm->port_num, false);
+ 	gserial_disconnect(&acm->port);
+ 	usb_ep_disable(acm->notify);
+ }
+@@ -698,6 +702,9 @@ acm_bind(struct usb_configuration *c, struct usb_function *f)
+ 
+ 	acm->notify_req = no_free_ptr(request);
+ 
++	/* closed until the host sets DTR */
++	gserial_set_host_open(acm->port_num, false);
++
+ 	dev_dbg(&cdev->gadget->dev,
+ 		"acm ttyGS%d: IN/%s OUT/%s NOTIFY/%s\n",
+ 		acm->port_num,
+diff --git a/drivers/usb/gadget/function/u_serial.c b/drivers/usb/gadget/function/u_serial.c
+index cdd1dfc66..d78af03a5 100644
+--- a/drivers/usb/gadget/function/u_serial.c
++++ b/drivers/usb/gadget/function/u_serial.c
+@@ -125,6 +125,7 @@ struct gs_port {
+ 	struct kfifo		port_write_buf;
+ 	wait_queue_head_t	drain_wait;	/* wait while writes drain */
+ 	bool                    write_busy;
++	bool			host_closed;	/* drop TX: nobody reads it */
+ 	wait_queue_head_t	close_wait;
+ 	bool			suspended;	/* port suspended */
+ 	bool			start_delayed;	/* delay start when suspended */
+@@ -760,6 +761,12 @@ static ssize_t gs_write(struct tty_struct *tty, const u8 *buf, size_t count)
+ 			port->port_num, tty, count);
+ 
+ 	spin_lock_irqsave(&port->port_lock, flags);
++	if (port->host_closed) {
++		/* see gserial_set_host_open() */
++		spin_unlock_irqrestore(&port->port_lock, flags);
++		return count;
++	}
++
+ 	if (count)
+ 		count = kfifo_in(&port->port_write_buf, buf, count);
+ 
+@@ -791,7 +798,10 @@ static int gs_put_char(struct tty_struct *tty, u8 ch)
+ 		port->port_num, tty, ch, __builtin_return_address(0));
+ 
+ 	spin_lock_irqsave(&port->port_lock, flags);
+-	status = kfifo_put(&port->port_write_buf, ch);
++	if (port->host_closed)
++		status = 1;
++	else
++		status = kfifo_put(&port->port_write_buf, ch);
+ 	spin_unlock_irqrestore(&port->port_lock, flags);
+ 
+ 	return status;
+@@ -807,6 +817,11 @@ static void gs_flush_chars(struct tty_struct *tty)
+ 	pr_vdebug("gs_flush_chars: (%d,%p)\n", port->port_num, tty);
+ 
+ 	spin_lock_irqsave(&port->port_lock, flags);
++	if (port->host_closed) {
++		spin_unlock_irqrestore(&port->port_lock, flags);
++		return;
++	}
++
+ 	if (port->suspended) {
+ 		spin_unlock_irqrestore(&port->port_lock, flags);
+ 		ret = gserial_wakeup_host(gser);
+@@ -829,7 +844,9 @@ static unsigned int gs_write_room(struct tty_struct *tty)
+ 	unsigned int room = 0;
+ 
+ 	spin_lock_irqsave(&port->port_lock, flags);
+-	if (port->port_usb)
++	if (port->host_closed)
++		room = WRITE_BUF_SIZE;
++	else if (port->port_usb)
+ 		room = kfifo_avail(&port->port_write_buf);
+ 	spin_unlock_irqrestore(&port->port_lock, flags);
+ 
+@@ -1483,6 +1500,43 @@ void gserial_disconnect(struct gserial *gser)
+ }
+ EXPORT_SYMBOL_GPL(gserial_disconnect);
+ 
++/**
++ * gserial_set_host_open - tell the TTY glue whether the host listens
++ * @port_num: the port, as for gserial_connect()
++ * @open: whether the host has its end of the port open
++ * Context: any
++ *
++ * A function that learns whether the host has the port open (CDC ACM:
++ * the DTR bit of SET_CONTROL_LINE_STATE) reports it here, and reports
++ * it closed as long as there is no host. While it is closed, what is
++ * written to the TTY is dropped instead of queued: nobody would read
++ * it, and draining it (tcdrain(), TCSADRAIN, close()) would wait until
++ * the host opens the port, close() up to GS_CLOSE_TIMEOUT. Ports of
++ * functions that never call this behave as if the host had them open.
++ */
++void gserial_set_host_open(u8 port_num, bool open)
++{
++	struct gs_port	*port;
++	unsigned long	flags;
++
++	if (port_num >= MAX_U_SERIAL_PORTS)
++		return;
++	port = ports[port_num].port;
++	if (!port)
++		return;
++
++	spin_lock_irqsave(&port->port_lock, flags);
++	if (!open && !port->host_closed) {
++		/* what is still queued will not be read either */
++		kfifo_reset(&port->port_write_buf);
++		wake_up_interruptible(&port->drain_wait);
++		tty_port_tty_wakeup(&port->port);
++	}
++	port->host_closed = !open;
++	spin_unlock_irqrestore(&port->port_lock, flags);
++}
++EXPORT_SYMBOL_GPL(gserial_set_host_open);
++
+ void gserial_suspend(struct gserial *gser)
+ {
+ 	struct gs_port	*port;
+diff --git a/drivers/usb/gadget/function/u_serial.h b/drivers/usb/gadget/function/u_serial.h
+index e1274338e..5a65730c7 100644
+--- a/drivers/usb/gadget/function/u_serial.h
++++ b/drivers/usb/gadget/function/u_serial.h
+@@ -72,6 +72,7 @@ ssize_t gserial_get_console(unsigned char port_num, char *page);
+ /* connect/disconnect is handled by individual functions */
+ int gserial_connect(struct gserial *, u8 port_num);
+ void gserial_disconnect(struct gserial *);
++void gserial_set_host_open(u8 port_num, bool open);
+ void gserial_suspend(struct gserial *p);
+ void gserial_resume(struct gserial *p);
+ 
+-- 
+2.53.0
+

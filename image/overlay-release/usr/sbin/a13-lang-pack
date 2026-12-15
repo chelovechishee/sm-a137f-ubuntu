@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-lang-pack: the language package of each account's language
+# (a13-lang-LL of our apt repo: Ubuntu's language packs and our
+# translations), installed once the phone is online. The language is the
+# one chosen at the first run or in Settings (AccountsService keeps it);
+# English needs none. Run by a13-lang-pack.service: at boot, when an
+# account's language changes (a13-lang-pack.path), and when a network comes
+# up (NetworkManager's dispatcher, 60-a13-lang-pack).
+#
+#   a13-lang-pack           install what is pending, if online
+#   a13-lang-pack status    each wanted package: installed or pending
+#
+# /run/a13-lang-pack/pending lists what waits for the network, one name a
+# line, empty when nothing does (a13-first-update waits for it). This is
+# the only install of a language at the first run: gnome-initial-setup's
+# own is refused (10-a13-initial-setup.rules), it ran inside the setup's
+# session and died with it. Before installing, an install that stopped
+# half way is finished, and a busy package database (Settings installing
+# an extra) is waited for, both said in the log (dpkg-state.sh).
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RUN=/run/a13-lang-pack
+say() { echo "a13-lang-pack: $*"; }
+APT_WAIT=1800
+. /usr/lib/a13-first-update/dpkg-state.sh
+
+# the list, one name a line; nothing at all for none
+write_pending() {
+	for p in $1; do echo "$p"; done > "$RUN/pending.new" && mv -f "$RUN/pending.new" "$RUN/pending"
+}
+
+wanted() {	# a13-lang-LL for each account language but English
+	for f in /var/lib/AccountsService/users/*; do
+		[ -r "$f" ] || continue
+		sed -n 's/^Language=//p' "$f"
+	done | sed 's/[_.@].*//' | grep -E '^[a-z]{2,3}$' | grep -vx en | sort -u | sed 's/^/a13-lang-/'
+}
+
+installed() { dpkg-query -W -f '${Status}' "$1" 2>/dev/null | grep -q ' installed$'; }
+
+pending=""
+for p in $(wanted); do
+	installed "$p" || pending="$pending $p"
+done
+mkdir -p "$RUN"
+write_pending "$pending"
+
+if [ "${1:-}" = status ]; then
+	for p in $(wanted); do
+		if installed "$p"; then echo "$p installed"; else echo "$p pending"; fi
+	done
+	exit 0
+fi
+
+[ -n "$pending" ] || exit 0
+# online: the phone has no mobile data, so a connection is Wi-Fi (or the
+# USB cable to a computer that shares its network). NetworkManager has no
+# connectivity check here (no network-manager-config-connectivity-ubuntu):
+# "connected" is its global state with a default route
+if [ "$(nmcli -t -f STATE general 2>/dev/null)" != connected ]; then
+	say "offline, waiting:$pending"
+	exit 0
+fi
+dpkg_repair || { say "tried again at the next network"; exit 1; }
+apt_wait_free || { say "tried again at the next network"; exit 1; }
+apt-get -q update -o DPkg::Lock::Timeout="$APT_WAIT" >/dev/null 2>&1 || true
+todo=""
+for p in $pending; do
+	if apt-cache show "$p" >/dev/null 2>&1; then
+		todo="$todo $p"
+	else
+		say "$p is not in the archives (our apt repo)"
+	fi
+done
+[ -n "$todo" ] || exit 0
+say "installing$todo"
+apt_wait_free || { say "tried again at the next network"; exit 1; }
+if DEBIAN_FRONTEND=noninteractive apt-get -y -q -o DPkg::Lock::Timeout="$APT_WAIT" install $todo; then
+	logger -t a13-lang-pack "installed$todo"
+	rest=""
+	for p in $pending; do installed "$p" || rest="$rest $p"; done
+	write_pending "$rest"
+else
+	say "the install failed, tried again at the next network"
+	exit 1
+fi

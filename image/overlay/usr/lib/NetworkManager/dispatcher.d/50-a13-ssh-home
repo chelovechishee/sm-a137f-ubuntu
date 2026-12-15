@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# ssh's password only on a home Wi-Fi network (a13-ssh-home): at every
+# network change
+exec /usr/sbin/a13-ssh-home refresh

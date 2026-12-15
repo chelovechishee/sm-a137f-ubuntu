@@ -1,0 +1,49 @@
+From 7302c9164cb3be597b166af5d754ba24e395e140 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:32 +0000
+Subject: [PATCH 19/84] dt-bindings: input: mediatek,pmic-keys:
+ wakeup-event-action
+
+A key with a release interrupt of its own may wake the system on its
+press only, or on its release only: wakeup-event-action, with the values
+gpio-keys has (EV_ACT_ANY, the default, EV_ACT_ASSERTED,
+EV_ACT_DEASSERTED). It needs wakeup-source.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/input/mediatek,pmic-keys.yaml       | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/input/mediatek,pmic-keys.yaml b/Documentation/devicetree/bindings/input/mediatek,pmic-keys.yaml
+index 140a862ec..16b568344 100644
+--- a/Documentation/devicetree/bindings/input/mediatek,pmic-keys.yaml
++++ b/Documentation/devicetree/bindings/input/mediatek,pmic-keys.yaml
+@@ -67,9 +67,25 @@ patternProperties:
+ 
+       wakeup-source: true
+ 
++      wakeup-event-action:
++        description: |
++          Whether the key wakes the system when pressed, when released or
++          both, on the PMICs that have a release interrupt of its own.
++
++          Supported values are defined in dt-bindings/input/gpio-keys.h:
++
++            EV_ACT_ANY        - pressed and released (the default)
++            EV_ACT_ASSERTED   - pressed
++            EV_ACT_DEASSERTED - released
++        $ref: /schemas/types.yaml#/definitions/uint32
++        enum: [0, 1, 2]
++
+     required:
+       - linux,keycodes
+ 
++    dependencies:
++      wakeup-event-action: [ wakeup-source ]
++
+     if:
+       properties:
+         interrupt-names:
+-- 
+2.53.0
+

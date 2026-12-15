@@ -1,0 +1,26 @@
+# Bluetooth on the mainline kernel: a13-bt makes the Bluetooth device of
+# CONNSYS and gives its controller the phone's address (efs, read-only for
+# one read); its radio settings come from nvdata through the firmware
+# loader (tmpfiles.d/a13-bluetooth.conf), BT_FW.cfg from /vendor/firmware.
+# After Wi-Fi: the two power CONNSYS up one after the other.
+[Unit]
+Description=Bluetooth: the controller of CONNSYS with this phone's address
+Requires=a13-vendor.service nvdata.mount sys-kernel-debug.mount
+After=a13-vendor.service nvdata.mount sys-kernel-debug.mount systemd-tmpfiles-setup.service
+Wants=dev-disk-by\x2dpartlabel-efs.device
+After=dev-disk-by\x2dpartlabel-efs.device a13-wifi-mainline.service
+Wants=bluetooth.service
+After=bluetooth.service
+ConditionPathExists=/vendor/firmware/soc1_0_ram_bt_1a_1_hdr.bin
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# the CONNSYS driver's debugfs directory (it probes early; up to 10 s)
+ExecStartPre=/bin/sh -c 'for i in $(seq 50); do [ -e /sys/kernel/debug/18000000.connsys/bt ] && exit 0; sleep 0.2; done; echo "no CONNSYS driver"; exit 1'
+ExecStart=/usr/sbin/a13-bt on
+ExecStop=/usr/sbin/a13-bt off
+TimeoutStartSec=40
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,277 @@
+Description: CPU: every core type of a hybrid CPU
+ lscpu prints one block per core type (Arm big.LITTLE: "Cortex-A53" and
+ "Cortex-A73"), each with its own "Model name", cores and max MHz. Resources
+ took the first block only: the name of the little cores, their count as
+ the physical cores, their top clock as the max speed. Now the name lists
+ every type ("6× Cortex-A53 + 2× Cortex-A73"), the physical cores are the
+ sum of the blocks and the max speed is the highest one. "Model name" is
+ anchored to the start of the line: x86 also prints "BIOS Model name".
+Author: SM-T510 and SM-A137F ports
+Forwarded: no
+Last-Update: 2026-12-14
+---
+ src/utils/cpu.rs | 211 ++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 176 insertions(+), 35 deletions(-)
+
+diff --git a/src/utils/cpu.rs b/src/utils/cpu.rs
+index 9c4bb4d..038842b 100644
+--- a/src/utils/cpu.rs
++++ b/src/utils/cpu.rs
+@@ -16,7 +16,8 @@ const KNOWN_HWMONS: &[&str] = &["zenpower", "coretemp", "k10temp"];
+ 
+ const KNOWN_THERMAL_ZONES: &[&str] = &["cpu-thermal", "x86_pkg_temp", "acpitz"];
+ 
+-static RE_LSCPU_MODEL_NAME: Lazy<Regex> = lazy_regex!(r"Model name:\s*(.*)");
++// anchored: lscpu may also print "BIOS Model name:" inside a block
++static RE_LSCPU_MODEL_NAME: Lazy<Regex> = lazy_regex!(r"^\s*Model name:\s*(.*)$");
+ 
+ static RE_LSCPU_ARCHITECTURE: Lazy<Regex> = lazy_regex!(r"Architecture:\s*(.*)");
+ 
+@@ -135,6 +136,14 @@ impl CpuData {
+     }
+ }
+ 
++#[derive(Debug, Clone, Default, PartialEq)]
++struct LscpuCluster {
++    name: String,
++    cores: Option<usize>,
++    sockets: Option<usize>,
++    max_speed: Option<f64>,
++}
++
+ #[derive(Debug, Clone, Default, PartialEq)]
+ pub struct CpuInfo {
+     pub model_name: Option<String>,
+@@ -150,54 +159,53 @@ impl CpuInfo {
+     fn parse_lscpu<S: AsRef<str>>(lscpu_output: S) -> Self {
+         let lscpu_output = lscpu_output.as_ref();
+ 
+-        let model_name = RE_LSCPU_MODEL_NAME
+-            .captures(lscpu_output)
+-            .and_then(|captures| {
+-                captures
+-                    .get(1)
+-                    .map(|capture| Self::trade_mark_symbols(capture.as_str()))
+-            });
+-
+         let architecture = RE_LSCPU_ARCHITECTURE
+             .captures(lscpu_output)
+             .and_then(|captures| captures.get(1).map(|capture| capture.as_str().into()));
+ 
+-        let sockets = RE_LSCPU_SOCKETS
+-            .captures(lscpu_output)
+-            .and_then(|captures| {
+-                captures
+-                    .get(1)
+-                    .and_then(|capture| capture.as_str().parse().ok())
+-            });
+-
+         let logical_cpus = RE_LSCPU_CPUS.captures(lscpu_output).and_then(|captures| {
+             captures
+                 .get(1)
+                 .and_then(|capture| capture.as_str().parse().ok())
+         });
+ 
+-        let physical_cpus = RE_LSCPU_CORES.captures(lscpu_output).and_then(|captures| {
+-            captures
+-                .get(1)
+-                .and_then(|capture| capture.as_str().parse::<usize>().ok())
+-                .map(|int| int.saturating_mul(sockets.unwrap_or(1)))
+-        });
+-
+         let virtualization = RE_LSCPU_VIRTUALIZATION
+             .captures(lscpu_output)
+             .and_then(|captures| captures.get(1).map(|capture| capture.as_str().into()));
+ 
+-        let max_speed = RE_LSCPU_MAX_MHZ
+-            .captures(lscpu_output)
+-            .and_then(|captures| {
+-                captures.get(1).and_then(|capture| {
+-                    capture
+-                        .as_str()
+-                        .parse::<f64>()
+-                        .ok()
+-                        .map(|float| float * 1_000_000.0)
+-                })
+-            });
++        // Hybrid processors (e.g. Arm big.LITTLE) are listed by lscpu as one block per core type, each beginning with
++        // its own "Model name:" line and carrying its own core count and maximum frequency. Every block is taken into
++        // account: the name lists the core types with their counts, the physical cores are summed and the maximum
++        // speed is the highest one.
++        let clusters = Self::lscpu_clusters(lscpu_output);
++
++        let sockets = clusters.first().and_then(|cluster| cluster.sockets);
++
++        let model_name = if clusters.len() > 1 {
++            Some(
++                clusters
++                    .iter()
++                    .map(|cluster| match cluster.cores {
++                        Some(cores) => format!("{cores}× {}", cluster.name),
++                        None => cluster.name.clone(),
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" + "),
++            )
++        } else {
++            clusters.first().map(|cluster| cluster.name.clone())
++        };
++
++        let physical_cpus = if clusters.is_empty() || clusters.iter().any(|c| c.cores.is_none()) {
++            None
++        } else {
++            Some(clusters.iter().filter_map(|cluster| cluster.cores).sum())
++        };
++
++        let max_speed = clusters
++            .iter()
++            .filter_map(|cluster| cluster.max_speed)
++            .reduce(f64::max);
+ 
+         Self {
+             model_name,
+@@ -210,6 +218,68 @@ impl CpuInfo {
+         }
+     }
+ 
++    /// Splits the output of `lscpu` into its per-core-type blocks (one for most CPUs, several for hybrid ones), each
++    /// starting at a "Model name:" line.
++    fn lscpu_clusters(lscpu_output: &str) -> Vec<LscpuCluster> {
++        let mut clusters: Vec<LscpuCluster> = Vec::new();
++
++        for line in lscpu_output.lines() {
++            if let Some(captures) = RE_LSCPU_MODEL_NAME.captures(line) {
++                let name = captures
++                    .get(1)
++                    .map(|capture| Self::trade_mark_symbols(capture.as_str().trim()))
++                    .unwrap_or_default();
++                clusters.push(LscpuCluster {
++                    name,
++                    ..Default::default()
++                });
++                continue;
++            }
++
++            let Some(cluster) = clusters.last_mut() else {
++                continue;
++            };
++
++            if let Some(sockets) = RE_LSCPU_SOCKETS
++                .captures(line)
++                .and_then(|captures| captures.get(1))
++                .and_then(|capture| capture.as_str().trim().parse::<usize>().ok())
++            {
++                cluster.sockets = Some(sockets);
++                // "Core(s) per socket" comes before "Socket(s)"
++                cluster.cores = cluster.cores.map(|cores| cores.saturating_mul(sockets));
++            } else if let Some(cores) = RE_LSCPU_CORES
++                .captures(line)
++                .and_then(|captures| captures.get(1))
++                .and_then(|capture| capture.as_str().trim().parse::<usize>().ok())
++            {
++                cluster.cores = Some(cores.saturating_mul(cluster.sockets.unwrap_or(1)));
++            } else if let Some(max_speed) = RE_LSCPU_MAX_MHZ
++                .captures(line)
++                .and_then(|captures| captures.get(1))
++                .and_then(|capture| capture.as_str().trim().parse::<f64>().ok())
++            {
++                cluster.max_speed = Some(max_speed * 1_000_000.0);
++            }
++        }
++
++        // the same core type listed twice (seen on some systems) is one entry
++        let mut merged: Vec<LscpuCluster> = Vec::with_capacity(clusters.len());
++        for cluster in clusters {
++            if let Some(existing) = merged.iter_mut().find(|c| c.name == cluster.name) {
++                existing.cores = existing.cores.zip(cluster.cores).map(|(a, b)| a + b);
++                existing.max_speed = match (existing.max_speed, cluster.max_speed) {
++                    (Some(a), Some(b)) => Some(a.max(b)),
++                    (a, b) => a.or(b),
++                };
++            } else {
++                merged.push(cluster);
++            }
++        }
++
++        merged
++    }
++
+     fn trade_mark_symbols<S: AsRef<str>>(s: S) -> String {
+         s.as_ref()
+             .replace("(R)", "®")
+@@ -389,4 +459,75 @@ mod test {
+ 
+         assert_eq!(parsed, expected)
+     }
++
++    // an Arm big.LITTLE SoC (Exynos 7904): one block per core type
++    const LSCPU_OUTPUT_HYBRID: &str = concat!(
++        "Architecture:                            aarch64\n",
++        "CPU op-mode(s):                          32-bit, 64-bit\n",
++        "Byte Order:                              Little Endian\n",
++        "CPU(s):                                  8\n",
++        "On-line CPU(s) list:                     0-7\n",
++        "Vendor ID:                               ARM\n",
++        "Model name:                              Cortex-A53\n",
++        "Model:                                   4\n",
++        "Thread(s) per core:                      1\n",
++        "Core(s) per socket:                      6\n",
++        "Socket(s):                               1\n",
++        "Stepping:                                r0p4\n",
++        "CPU(s) scaling MHz:                      77%\n",
++        "CPU max MHz:                             1690.0000\n",
++        "CPU min MHz:                             449.0000\n",
++        "BogoMIPS:                                52.00\n",
++        "Model name:                              Cortex-A73\n",
++        "Model:                                   2\n",
++        "Thread(s) per core:                      1\n",
++        "Core(s) per socket:                      2\n",
++        "Socket(s):                               1\n",
++        "Stepping:                                r0p2\n",
++        "CPU(s) scaling MHz:                      76%\n",
++        "CPU max MHz:                             1768.0000\n",
++        "CPU min MHz:                             936.0000\n",
++        "BogoMIPS:                                52.00\n",
++        "Vulnerability Spectre v1:                Mitigation; __user pointer sanitization\n",
++    );
++
++    #[test]
++    fn lscpu_hybrid() {
++        let parsed = CpuInfo::parse_lscpu(LSCPU_OUTPUT_HYBRID);
++
++        let expected = CpuInfo {
++            model_name: Some("6× Cortex-A53 + 2× Cortex-A73".into()),
++            architecture: Some("aarch64".into()),
++            logical_cpus: Some(8),
++            physical_cpus: Some(8),
++            sockets: Some(1),
++            virtualization: None,
++            max_speed: Some(1768000000.0),
++        };
++
++        assert_eq!(parsed, expected)
++    }
++
++    // "BIOS Model name" (x86 with DMI) is not a block of its own
++    #[test]
++    fn lscpu_bios_model_name() {
++        let parsed = CpuInfo::parse_lscpu(concat!(
++            "Architecture:             x86_64\n",
++            "CPU(s):                   16\n",
++            "Vendor ID:                AuthenticAMD\n",
++            "  Model name:             AMD Ryzen 7 5800X 8-Core Processor\n",
++            "    BIOS Model name:      AMD Ryzen 7 5800X 8-Core Processor  Unknown CPU @ 3.8GHz\n",
++            "    Thread(s) per core:   2\n",
++            "    Core(s) per socket:   8\n",
++            "    Socket(s):            1\n",
++            "    CPU max MHz:          4850.1948\n",
++        ));
++
++        assert_eq!(
++            parsed.model_name.as_deref(),
++            Some("AMD Ryzen 7 5800X 8-Core Processor")
++        );
++        assert_eq!(parsed.physical_cpus, Some(8));
++        assert_eq!(parsed.sockets, Some(1));
++    }
+ }

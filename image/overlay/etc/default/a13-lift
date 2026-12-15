@@ -1,0 +1,50 @@
+# a13-lift (a13-lift.service): lift to wake. The person's switch is
+# «Включать при подъёме» in «Лицо и разблокировка» › «Экран» (org.a13.phone
+# lift-to-wake); these are the numbers behind it.
+#   A13_LIFT                  on, or off: never armed (the switch then does nothing)
+#   A13_LIFT_WAKE_THS         the chip's motion threshold, 1-63 64ths of its full
+#                             scale (2 g: 31 mg each) of the slope between samples
+#   A13_LIFT_REST_THS         resting: the first event that finds the phone lying
+#                             still as before (a knock on the table; motion or
+#                             tilt) raises the motion threshold to this at once
+#                             (3: 94 mg; one step per event cost a wake per step);
+#                             only a move (no steady pose, or turned
+#                             A13_LIFT_TURN or more) or the screen on puts it back
+#                             to A13_LIFT_WAKE_THS
+#   A13_LIFT_TILT             on: the chip's tilt (35 degrees) is armed too
+#   A13_LIFT_PITCH_MIN/MAX    a reading pose: degrees from lying flat (20-86)
+#   A13_LIFT_ROLL_MAX         ... with an edge up at most this much (50)
+#   A13_LIFT_HOLD             ... held this many seconds (0.2)
+#   A13_LIFT_STEADY           ... each axis within this many g of its mean (0.12)
+#   A13_LIFT_TURN             ... turned this many degrees from the pose before (15)
+#   A13_LIFT_DECIDE           seconds of reading at most per event (1.6)
+#   A13_LIFT_KEY_GUARD        seconds after the power key turned the screen off
+#                             with nothing armed (3): the phone being put away
+#                             (12 % of the events of 12-11, all judged no lift)
+#   A13_LIFT_POCKET_BELOW     a pocket's or a bag's pose: the last steady pose with
+#   A13_LIFT_POCKET_ABOVE     its top down past this pitch (-30; face down too),
+#   A13_LIFT_POCKET_ROLL      leaning back past this one (100) or an edge up more
+#                             than this (60 degrees): no table or hand holds a
+#                             phone so. Motion is off then, tilt alone watches
+#                             (taking it out turns it 90 degrees or more) until
+#                             another steady pose or the screen on. 12-11: a
+#                             third of all events came from such poses
+#   A13_LIFT_PAUSE_FAST       events judged no lift that found the phone moving
+#                             (not knocks on a table: the same pose) ...
+#   A13_LIFT_PAUSE_FAST_MIN   ... within this many minutes pause the motion path
+#                             (6 in 3: a walk or a bag, which come in bursts);
+#                             a steady new pose that is no pocket's (put down on
+#                             a table) ends this pause too
+#   A13_LIFT_PAUSE_UNUSED     lifts nobody used (the screen went off again) ...
+#   A13_LIFT_PAUSE_UNUSED_MIN ... within this many minutes pause the motion path
+#   A13_LIFT_PAUSE_REJECT     events judged no lift ...
+#   A13_LIFT_PAUSE_REJECT_MIN ... within this many minutes pause it too (12 in 30)
+#   A13_LIFT_PAUSE_MIN        the pause, minutes (tilt alone; A13_LIFT_PAUSE_UNUSED
+#                             or A13_LIFT_PAUSE_REJECT again during it and nothing
+#                             is armed until it ends)
+#   A13_LIFT_MATRIX           the chip's axes in the body, rows "a, b, c; ..." (used
+#                             when the kernel gives no in_accel_mount_matrix)
+#A13_LIFT_WAKE_THS=1
+#A13_LIFT_REST_THS=3
+#A13_LIFT_HOLD=0.2
+#A13_LIFT_TURN=15

@@ -1,0 +1,251 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-waydroid-route UID: the sound of a call in an Android app (WhatsApp in
+# Waydroid) on the earpiece or the loudspeaker, as the app chose.
+#
+# Waydroid's audio HAL (audio.primary.waydroid) plays all of Android's sound
+# into one PulseAudio stream of the host's PipeWire and ignores Android's
+# routing: whatever Android picks, the phone's current output plays it. Our
+# audio policy for Waydroid (/var/lib/waydroid/overlay/vendor/etc/
+# audio_policy_configuration.xml) gives Android an earpiece, so that a call
+# goes to the earpiece and the app's loudspeaker button switches it. This
+# daemon reads Android's choice and moves the phone's output to match:
+#   - Android in a call of an app (audio mode IN_COMMUNICATION) with its
+#     output on the earpiece: the phone's sound card on its earpiece profile;
+#   - anything else (the loudspeaker button, the call over): back to the
+#     profile it had before (the loudspeaker).
+# It runs only while such a call lasts: the shell (a13-phone calls.js) starts
+# a13-waydroid-route@UID.service when a call of an Android app rings or
+# starts and stops it when the call is over (polkit rule
+# 50-a13-waydroid-route.rules). It reads Android every POLL_S seconds, one
+# lxc-attach running dumpsys inside the container.
+#
+# For the shell it writes /run/a13-waydroid/route (JSON, readable by all):
+#   {"mode": Android's audio mode (0 normal, 1 ringtone, 3 in a call of an
+#    app, null unknown), "out": "earpiece" | "speaker" | "other" | "",
+#    "host": "earpiece" while it holds the phone on the earpiece, else "",
+#    "t": the time}
+# proximity.js turns the ear detection on when "host" is "earpiece".
+# While it runs, Waydroid's container gets at least the normal CPU weight
+# (a trimmed container may run with less in the background); the old weight
+# comes back at the end.
+#
+# Its log (journalctl -u 'a13-waydroid-route@*') names modes and routes,
+# never what is said or who calls.
+import json
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+import time
+
+POLL_S = 0.5
+STATE_DIR = '/run/a13-waydroid'
+STATE = STATE_DIR + '/route'
+LXC = ['lxc-attach', '-P', '/var/lib/waydroid/lxc', '-n', 'waydroid', '--clear-env',
+       '--set-var', 'PATH=/system/bin:/system/xbin:/vendor/bin',
+       '--set-var', 'ANDROID_ROOT=/system', '--set-var', 'ANDROID_DATA=/data', '--']
+# one attach for both answers; toybox grep inside Android
+QUERY = ('dumpsys media.audio_policy | grep -m 2 -E "Phone state|Force use for communications";'
+         ' dumpsys media.audio_flinger | grep -E "Output devices?:|Standby:"')
+CGROUP = '/sys/fs/cgroup/lxc.payload.waydroid/cpu.weight'
+CARD = 'alsa_card.platform-sound'
+MODES = {'AUDIO_MODE_NORMAL': 0, 'AUDIO_MODE_RINGTONE': 1, 'AUDIO_MODE_IN_CALL': 2,
+         'AUDIO_MODE_IN_COMMUNICATION': 3, 'AUDIO_MODE_CALL_SCREEN': 4}
+IN_COMMUNICATION = 3
+
+
+def say(text):
+    print(f'a13-waydroid-route: {text}', flush=True)
+
+
+def parse(text):
+    """(mode, out) from the two dumps (tests: a13-waydroid-route --parse < file)."""
+    mode = None
+    m = re.search(r'Phone state:\s*(-?\d+|AUDIO_MODE_\w+)', text)
+    if m:
+        v = m.group(1)
+        mode = int(v) if v.lstrip('-').isdigit() else MODES.get(v)
+    # each output thread: its devices, then whether it is in standby; the
+    # threads that play count, the earpiece wins
+    outs = []
+    for line in text.splitlines():
+        if re.search(r'Output devices?:', line):
+            outs.append([line, None])
+        elif 'Standby:' in line and outs and outs[-1][1] is None:
+            outs[-1][1] = 'yes' not in line.split('Standby:', 1)[1].lower()
+    playing = [l for l, on in outs if on is not False] or [l for l, _ in outs]
+    out = ''
+    if any('EARPIECE' in l for l in playing):
+        out = 'earpiece'
+    elif any('SPEAKER' in l for l in playing):
+        out = 'speaker'
+    elif playing:
+        out = 'other'
+    return mode, out
+
+
+def android():
+    try:
+        p = subprocess.run(LXC + ['/system/bin/sh', '-c', QUERY], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        if str(e) != getattr(android, 'error', None):
+            say(f'Android not read: {e}')
+        android.error = str(e)
+        return None, ''
+    android.error = None
+    return parse(p.stdout)
+
+
+class Host:
+    """The phone's sound card in the person's PipeWire (pw-dump, pw-cli)."""
+
+    def __init__(self, uid):
+        self.uid = uid
+        self.gid = pwd.getpwuid(uid).pw_gid
+        self.env = {'XDG_RUNTIME_DIR': f'/run/user/{uid}', 'PATH': '/usr/bin:/bin',
+                    'HOME': '/nonexistent', 'LANG': 'C.UTF-8'}
+        self.before = None      # (device id, profile index) to go back to
+
+    def _run(self, cmd):
+        return subprocess.run(['setpriv', f'--reuid={self.uid}', f'--regid={self.gid}',
+                               '--init-groups'] + cmd, capture_output=True, text=True,
+                              timeout=10, env=self.env)
+
+    def _card(self):
+        """(device id, [(profile index, set of its UCM devices)], current profile index)"""
+        try:
+            objects = json.loads(self._run(['pw-dump']).stdout or '[]')
+        except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+            say(f'pw-dump: {e}')
+            return None, [], None
+        for o in objects:
+            info = o.get('info') or {}
+            if o.get('type') != 'PipeWire:Interface:Device' or \
+                    (info.get('props') or {}).get('device.name') != CARD:
+                continue
+            params = info.get('params') or {}
+            profiles = [(p.get('index'), devices(p)) for p in params.get('EnumProfile') or []]
+            current = next((p.get('index') for p in params.get('Profile') or []), None)
+            return o['id'], profiles, current
+        return None, [], None
+
+    def _set(self, dev, index):
+        p = self._run(['pw-cli', 'set-param', str(dev), 'Profile',
+                       json.dumps({'index': index, 'save': False})])
+        if p.returncode:
+            say(f'pw-cli: {p.stderr.strip() or p.stdout.strip()}')
+        return p.returncode == 0
+
+    def earpiece(self):
+        # UCM's Speaker, Earpiece and Headphones conflict (one PCM): PipeWire
+        # makes each pair with an input its own profile of the card,
+        # "HiFi (Mic, Speaker)", "HiFi (Earpiece, Mic)", ... (seen on the
+        # twin, which runs the phone's UCM). The earpiece's profile with the
+        # same input; WirePlumber's speaker filter (a13-speaker) goes with the
+        # speaker's node, so the earpiece's sink becomes the default and the
+        # streams (Waydroid's) follow it; back, the filter and its default
+        # come back the same way.
+        dev, profiles, current = self._card()
+        now = dict(profiles).get(current)
+        if dev is None or now is None:
+            say('no sound card profile in PipeWire: left as it is')
+            return False
+        if 'Earpiece' in now:
+            return True
+        want = (now - OUTPUTS) | {'Earpiece'}
+        target = next((i for i, d in profiles if d == want), None)
+        if target is None:
+            say(f'no earpiece profile like {sorted(now)}: left as it is')
+            return False
+        if self.before is None:
+            self.before = (dev, current)
+        ok = self._set(dev, target)
+        say(f'profile {sorted(now)} -> {sorted(want)}: {"done" if ok else "failed"}')
+        return ok
+
+    def back(self):
+        if self.before is None:
+            return
+        dev, index = self.before
+        ok = self._set(dev, index)
+        say(f'back to the profile before (index {index}): {"done" if ok else "failed"}')
+        if ok:
+            self.before = None
+
+
+OUTPUTS = {'Speaker', 'Earpiece', 'Headphones'}
+
+
+def devices(profile):
+    """The UCM devices of a profile: "HiFi (Mic, Speaker)" -> {Mic, Speaker}."""
+    text = f"{profile.get('name') or ''} {profile.get('description') or ''}"
+    m = re.search(r'\(([^)]*)\)', text)
+    return frozenset(x.strip() for x in m.group(1).split(',')) if m else frozenset()
+
+
+def write_state(mode, out, host):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump({'mode': mode, 'out': out, 'host': host, 't': round(time.time(), 1)}, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def cpu_weight(value=None):
+    try:
+        if value is None:
+            with open(CGROUP) as f:
+                return int(f.read().strip())
+        with open(CGROUP, 'w') as f:
+            f.write(str(value))
+    except (OSError, ValueError):
+        return None
+
+
+def main():
+    if sys.argv[1:2] == ['--parse']:
+        print(json.dumps(parse(sys.stdin.read())))
+        return
+    uid = int(sys.argv[1])
+    host = Host(uid)
+    weight = cpu_weight()
+    if weight is not None and weight < 100:
+        cpu_weight(100)
+        say(f"Waydroid's CPU weight {weight} -> 100 for the call")
+
+    stopping = []
+    signal.signal(signal.SIGTERM, lambda *a: stopping.append(1))
+    signal.signal(signal.SIGINT, lambda *a: stopping.append(1))
+    last = None
+    on_ear = False
+    try:
+        while not stopping:
+            mode, out = android()
+            want = mode == IN_COMMUNICATION and out == 'earpiece'
+            if want and not on_ear:
+                on_ear = host.earpiece()
+            elif not want and on_ear:
+                host.back()
+                on_ear = False
+            state = (mode, out, on_ear)
+            if state != last:
+                say(f'Android: mode {mode}, output {out or "-"}; the phone: '
+                    f'{"earpiece" if on_ear else "as before"}')
+                write_state(mode, out, 'earpiece' if on_ear else '')
+                last = state
+            time.sleep(POLL_S)
+    finally:
+        host.back()
+        write_state(None, '', '')
+        if weight is not None and weight < 100:
+            cpu_weight(weight)
+        say('stopped')
+
+
+if __name__ == '__main__':
+    main()

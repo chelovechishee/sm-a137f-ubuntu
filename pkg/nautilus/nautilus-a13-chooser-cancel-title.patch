@@ -1,0 +1,160 @@
+Description: the file chooser for the SM-A137F: «Отмена», a title, one tap opens
+ In the narrow layout (portrait phone) the sidebar is collapsed, and the
+ chooser's title lives in the sidebar's header bar; with window buttons off
+ (button-layout 'appmenu:') nothing on screen cancelled the chooser.
+ - Narrow layout: a header bar above the path bar with «Отмена» (window.close,
+   which the portal answers as "cancelled", the same as Escape) and the
+   chooser's title.
+ - Wide layout: «Отмена» next to the accept button.
+ The label is the existing "_Cancel" message, so the translation from the
+ language pack applies (ru «_Отмена»).
+ .
+ One tap opens a file (+a13.2). With click-policy 'single' a tap selects the
+ item and activates it in the same release (nautilus-list-base.c). The
+ chooser accepted an activation only when the accept button was already
+ sensitive, and that sensitivity follows the slot's selection through a bound
+ expression, which has not caught up at that moment; so a tap only selected
+ the file and «Открыть» had to be pressed as well. Now the activation is
+ judged on the activated files themselves (mode_can_accept_files) and
+ accepts them directly, the same way the accept action does. Folders are
+ still opened as folders by the view (nautilus_window_slot_handle_activate_files
+ never passes a single folder up); double click and Enter go the same path.
+ Save mode: activating an existing file takes its name into the name entry;
+ activating the same file again asks «Заменить?» through the usual overwrite
+ dialog. An activation never saves under a stale name.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-11-30
+
+diff -ruN nautilus.orig/src/nautilus-file-chooser.c nautilus/src/nautilus-file-chooser.c
+--- a/src/nautilus-file-chooser.c	2026-05-25 17:09:25.000000000 +0000
++++ b/src/nautilus-file-chooser.c	2026-11-30 16:28:19.741499766 +0000
+@@ -58,6 +58,9 @@
+ 
+     NautilusFilenameValidator *validator;
+     AdwBreakpoint *breakpoint;
++
++    /* a13: the name of the file last activated in save mode */
++    char *a13_activated_name;
+ };
+ 
+ G_DEFINE_FINAL_TYPE (NautilusFileChooser, nautilus_file_chooser, ADW_TYPE_WINDOW)
+@@ -400,11 +403,48 @@
+ on_slot_activate_files (NautilusFileChooser *self,
+                         GList               *files)
+ {
+-    if (gtk_widget_get_sensitive (self->accept_button) &&
+-        mode_can_accept_files (self->mode, files))
++    /* a13: decide on the activated files themselves. With click-policy
++     * 'single' a tap selects and activates the item at once, and the accept
++     * button's sensitivity (bound to the slot's selection) has not caught up
++     * yet, so asking the button made a tap only select the file. */
++    if (!mode_can_accept_files (self->mode, files))
+     {
+-        gtk_widget_activate (self->accept_button);
++        return;
+     }
++
++    if (self->mode == NAUTILUS_MODE_SAVE_FILE)
++    {
++        /* a13: activating an existing file takes its name. Activating the
++         * same file again (a second tap) asks before replacing it, the same
++         * dialog as the accept button. Never save under a stale name. */
++        NautilusFile *file = NAUTILUS_FILE (files->data);
++        const char *name = nautilus_file_get_edit_name (file);
++        const char *current = gtk_editable_get_text (GTK_EDITABLE (self->filename_entry));
++        gboolean again = (g_strcmp0 (name, self->a13_activated_name) == 0 &&
++                          g_strcmp0 (name, current) == 0);
++
++        if (again &&
++            nautilus_filename_validator_get_will_overwrite (self->validator))
++        {
++            ask_confirm_overwrite (self);
++            return;
++        }
++
++        if (g_strcmp0 (name, current) != 0)
++        {
++            gtk_editable_set_text (GTK_EDITABLE (self->filename_entry), name);
++        }
++        g_free (self->a13_activated_name);
++        self->a13_activated_name = g_strdup (name);
++
++        return;
++    }
++
++    g_autolist (GFile) file_locations = g_list_copy_deep (files,
++                                                          (GCopyFunc) get_file_chooser_activation_location,
++                                                          NULL);
++
++    emit_accepted (self, file_locations);
+ }
+ 
+ static void
+@@ -664,6 +704,7 @@
+ 
+     g_free (self->accept_label);
+     g_free (self->suggested_name);
++    g_free (self->a13_activated_name);
+ 
+     G_OBJECT_CLASS (nautilus_file_chooser_parent_class)->finalize (object);
+ }
+diff -ruN nautilus.orig/src/resources/ui/nautilus-file-chooser.blp nautilus/src/resources/ui/nautilus-file-chooser.blp
+--- a/src/resources/ui/nautilus-file-chooser.blp	2026-05-25 17:09:25.000000000 +0000
++++ b/src/resources/ui/nautilus-file-chooser.blp	2026-11-30 12:21:53.358227115 +0000
+@@ -44,6 +44,27 @@
+         };
+ 
+         content: Adw.ToolbarView {
++          /* a13: the narrow layout hides the sidebar, and with it the title;
++           * window buttons may be off (button-layout), so the chooser had
++           * no visible way to cancel. This bar brings back both. */
++          [top]
++          Adw.HeaderBar narrow_header {
++            visible: false;
++            show-start-title-buttons: false;
++            show-end-title-buttons: false;
++
++            [start]
++            Button {
++              label: _("_Cancel");
++              use-underline: true;
++              action-name: "window.close";
++            }
++
++            title-widget: Adw.WindowTitle {
++              title: bind template.title no-sync-create;
++            };
++          }
++
+           [top]
+           $NautilusToolbar toolbar {
+             show-history-controls: "true";
+@@ -89,6 +110,19 @@
+                     visible: bind choices_menu_button.visible;
+                   }
+ 
++                  /* a13: cancel next to the accept button in the wide
++                   * layout too (closing the window is the cancel) */
++                  Button {
++                    label: _("_Cancel");
++                    use-underline: true;
++                    valign: center;
++                    action-name: "window.close";
++
++                    styles [
++                      "pill",
++                    ]
++                  }
++
+                   Adw.LayoutSlot {
+                     id: "accept-button";
+                   }
+@@ -300,6 +334,7 @@
+ 
+     setters {
+       split_view.collapsed: true;
++      narrow_header.visible: true;
+       toolbar.show-new-folder-button: false;
+       toolbar.show-view-controls: false;
+       bottom_toolbar.layout-name: "narrow";

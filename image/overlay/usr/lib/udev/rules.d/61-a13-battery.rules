@@ -1,0 +1,6 @@
+# UPower offers the charge limit ("Preserve battery health") only for a
+# battery with a CHARGE_LIMIT property. Its hwdb gives that to DMI machines
+# only (battery:*:*:dmi:*, 60-upower-battery.hwdb), and the phone has no
+# DMI. The same limit as there: up to 80 %, charging again below 75 %.
+ACTION!="remove", SUBSYSTEM=="power_supply", KERNEL=="sm5714-battery", \
+  ATTR{charge_control_start_threshold}!="", ENV{CHARGE_LIMIT}="75,80"

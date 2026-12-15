@@ -1,0 +1,290 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-location: the phone's own GPS for GeoClue, only while an app asks.
+#
+# GeoClue's NMEA source (/etc/geoclue/conf.d/90-a13-location.conf,
+# nmea-socket=) connects to /run/a13-location/nmea.sock when an app wants an
+# exact location (GNOME Maps) and disconnects when no app wants one any more
+# (the app closed, or location turned off in Settings › Конфиденциальность ›
+# Местоположение: the Shell's agent then lowers GeoClue's level to none).
+# systemd holds that socket (a13-location.socket) and starts this daemon at
+# the first connection. While GeoClue is connected a GNSS session runs:
+# a13-gnss-run (Samsung's mnld + our client in their namespaces, no network
+# for mnld) with the client writing its NMEA sentences to a FIFO, which this
+# daemon passes on to GeoClue. LINGER seconds after GeoClue has gone the
+# session ends (the receiver off, the sleep inhibitor released), and the
+# daemon exits; the next connection starts it again.
+#
+# The receiver is also turned off, GeoClue staying connected:
+#   - while the screen has been off for SCREEN_OFF_GRACE s (an app left open
+#     would otherwise keep the GPS on and the phone awake all night: the
+#     session holds off system sleep); back on with the screen;
+#   - after SEARCH_LIMIT s without a single fix (indoors a cold start may
+#     never come), for PAUSE s, then it tries again.
+# A session that ends by itself or fails to start (another a13-gnss-run is
+# running, the HAL failed) is tried again after RETRY s, doubling up to
+# RETRY_MAX.
+#
+# Privacy: the sentences hold the position. They go only to GeoClue's
+# connection; this daemon logs none of them, only whether a fix came. The
+# session's own logs are a13-gnss-run's (positions hidden in client.txt; the
+# newest KEEP_LOGS runs kept; STATE/private/fixes cut to KEEP_FIXES lines).
+#
+# Settings, /etc/default/a13-location (all optional):
+#   A13_LOCATION_RUN       a13-gnss-run's path   (/root/gnss/a13-gnss-run)
+#   A13_LOCATION_LINGER, _SCREEN_OFF_GRACE, _SEARCH_LIMIT, _PAUSE, _RETRY,
+#   _RETRY_MAX (seconds), _KEEP_LOGS, _KEEP_FIXES, _DIR (/run/a13-location),
+#   _SCREEN_GLOB (the DPMS files read for the screen's state)
+# For a test without systemd: a13-location --socket PATH (binds PATH itself).
+import glob
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+
+def setting(name, default):
+    v = os.environ.get('A13_LOCATION_' + name, '')
+    try:
+        return type(default)(v) if v else default
+    except ValueError:
+        return default
+
+
+RUN = setting('RUN', '/root/gnss/a13-gnss-run')
+DIR = setting('DIR', '/run/a13-location')
+FIFO = os.path.join(DIR, 'nmea.fifo')
+LINGER = setting('LINGER', 15.0)
+SCREEN_OFF_GRACE = setting('SCREEN_OFF_GRACE', 60.0)
+SEARCH_LIMIT = setting('SEARCH_LIMIT', 900.0)
+PAUSE = setting('PAUSE', 600.0)
+RETRY = setting('RETRY', 30.0)
+RETRY_MAX = setting('RETRY_MAX', 300.0)
+KEEP_LOGS = setting('KEEP_LOGS', 20)
+KEEP_FIXES = setting('KEEP_FIXES', 600)
+SCREEN_GLOB = setting('SCREEN_GLOB', '/sys/class/drm/card*-*/dpms')
+LINE_MAX = 120          # GeoClue keeps 128 bytes of a sentence
+
+
+def say(msg):
+    print(f'a13-location: {msg}', flush=True)
+
+
+def screen_on():
+    """The panel's DPMS (as a13-sleepd reads it); no connector: on."""
+    states = []
+    for p in glob.glob(SCREEN_GLOB):
+        try:
+            with open(p) as f:
+                states.append(f.read().strip())
+        except OSError:
+            pass
+    return not states or 'On' in states
+
+
+def gga_has_fix(line):
+    """True for a GGA sentence with a fix (its quality field above 0)."""
+    if len(line) < 7 or line[3:6] != b'GGA':
+        return False
+    f = line.split(b',')
+    return len(f) > 6 and f[6] not in (b'', b'0')
+
+
+class Session:
+    """One a13-gnss-run, its FIFO, and whether it has had a fix."""
+
+    def __init__(self):
+        try:
+            os.unlink(FIFO)
+        except FileNotFoundError:
+            pass
+        os.mkfifo(FIFO, 0o600)
+        # a writer of our own as well: the reader never sees an end of file;
+        # the session's end is its process's
+        self.rfd = os.open(FIFO, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.wfd = os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        env = dict(os.environ, A13_GNSS_NMEA_FIFO=FIFO,
+                   A13_GNSS_KEEP_LOGS=str(KEEP_LOGS), A13_GNSS_KEEP_FIXES=str(KEEP_FIXES))
+        try:
+            self.proc = subprocess.Popen([RUN, '-t', '0', '--nmea-out', '/dev/a13-nmea'],
+                                         env=env, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            self.close()
+            raise
+        self.started = time.monotonic()
+        self.first_fix = None
+        self.buf = b''
+
+    def read(self):
+        """The whole sentences that have come, each without its line end."""
+        try:
+            data = os.read(self.rfd, 65536)
+        except BlockingIOError:
+            return []
+        self.buf += data
+        *lines, self.buf = self.buf.split(b'\n')
+        if len(self.buf) > 4096:
+            self.buf = b''
+        out = []
+        for line in lines:
+            line = line.strip(b'\r\0 ')
+            if line.startswith(b'$') and len(line) <= LINE_MAX:
+                out.append(line)
+                if self.first_fix is None and gga_has_fix(line):
+                    self.first_fix = time.monotonic()
+                    say(f'first fix after {self.first_fix - self.started:.0f} s')
+        return out
+
+    def stop(self):
+        if self.proc.poll() is None:
+            try:
+                subprocess.run([RUN, '--stop'], stdout=subprocess.DEVNULL, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                say(f'{RUN} --stop: {e}')
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                say('the session did not end: killed')
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.proc.wait()
+        self.close()
+        return self.proc.returncode
+
+    def close(self):
+        for fd in (self.rfd, self.wfd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.rfd = self.wfd = -1
+        try:
+            os.unlink(FIFO)
+        except FileNotFoundError:
+            pass
+
+
+def listening_socket(argv):
+    if len(argv) == 3 and argv[1] == '--socket':
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.unlink(argv[2])
+        except FileNotFoundError:
+            pass
+        s.bind(argv[2])
+        s.listen(8)
+        return s
+    if os.environ.get('LISTEN_PID') == str(os.getpid()) and os.environ.get('LISTEN_FDS') == '1':
+        return socket.socket(fileno=3)
+    sys.exit('a13-location: start it through a13-location.socket (or --socket PATH)')
+
+
+def main():
+    listener = listening_socket(sys.argv)
+    listener.setblocking(False)
+    os.makedirs(DIR, mode=0o755, exist_ok=True)
+    stopping = []
+    signal.signal(signal.SIGTERM, lambda *a: stopping.append(1))
+    signal.signal(signal.SIGINT, lambda *a: stopping.append(1))
+
+    clients = {}                    # fd -> GeoClue's connection
+    session = None
+    gone = time.monotonic()         # when the last client left
+    dark_since = None               # the screen off since
+    hold_until = 0.0                # no session before this (a retry, a pause)
+    retry = RETRY
+
+    def end_session(reason):
+        nonlocal session
+        if session:
+            rc = session.stop()
+            say(f'GNSS off: {reason} (a13-gnss-run exit {rc})')
+            session = None
+
+    while not stopping:
+        now = time.monotonic()
+        if screen_on():
+            dark_since = None
+        elif dark_since is None:
+            dark_since = now
+        dark = dark_since is not None and now - dark_since >= SCREEN_OFF_GRACE
+
+        if session and session.proc.poll() is not None:
+            rc = session.proc.returncode
+            session.close()
+            session = None
+            hold_until = now + retry
+            say(f'the session ended by itself (exit {rc}): again in {retry:.0f} s if still asked')
+            retry = min(retry * 2, RETRY_MAX)
+        if session and session.first_fix is None and now - session.started >= SEARCH_LIMIT:
+            end_session(f'no fix in {SEARCH_LIMIT:.0f} s, a pause of {PAUSE:.0f} s')
+            hold_until = now + PAUSE
+        if session and dark:
+            end_session('the screen is off')
+        if session and not clients and now - gone >= LINGER:
+            end_session('no app asks')
+        if not session and clients and not dark and now >= hold_until:
+            try:
+                session = Session()
+                say(f'GNSS on for {len(clients)} client(s)')
+            except OSError as e:
+                say(f'cannot start {RUN}: {e}')
+                hold_until = now + retry
+                retry = min(retry * 2, RETRY_MAX)
+        if session and session.first_fix is not None:
+            retry = RETRY
+        if not session and not clients and now - gone >= LINGER:
+            break
+
+        fds = [listener.fileno(), *clients]
+        if session:
+            fds.append(session.rfd)
+        try:
+            ready, _, _ = select.select(fds, [], [], 1.0)
+        except InterruptedError:
+            continue
+        for fd in ready:
+            if fd == listener.fileno():
+                try:
+                    conn, _ = listener.accept()
+                except (BlockingIOError, InterruptedError):
+                    continue
+                conn.setblocking(False)
+                clients[conn.fileno()] = conn
+                say(f'GeoClue connected ({len(clients)})')
+            elif session and fd == session.rfd:
+                for line in session.read():
+                    data = line + b'\r\n'
+                    for cfd, c in list(clients.items()):
+                        try:
+                            c.send(data, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+                        except BlockingIOError:
+                            pass            # GeoClue is behind: this sentence is dropped
+                        except OSError:
+                            clients.pop(cfd).close()
+                            gone = time.monotonic()
+            elif fd in clients:
+                try:
+                    data = clients[fd].recv(4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b''
+                if not data:
+                    clients.pop(fd).close()
+                    gone = time.monotonic()
+                    say(f'GeoClue disconnected ({len(clients)} left)')
+    end_session('stopping' if stopping else 'no app asks')
+    for c in clients.values():
+        c.close()
+    say('idle: exits (the socket starts it again at the next connection)')
+
+
+if __name__ == '__main__':
+    main()

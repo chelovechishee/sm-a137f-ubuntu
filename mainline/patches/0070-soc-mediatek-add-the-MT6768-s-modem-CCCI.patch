@@ -1,0 +1,4951 @@
+From a342e00eaddc55c90df087ed8d874284dc5450ca Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 70/84] soc: mediatek: add the MT6768's modem (CCCI)
+
+The AP's side of the MT6768's cellular modem, MD1: a CPU of its own with
+its memory and registers. LK has loaded its image (md1img) into the MD's
+region of DRAM and had the secure world check it, set the EMI MPU, mapped
+the MD's banks and left the kernel tags about it; MD1 itself is left off.
+When user space asks (CCCI_IOC_DO_START_MD, as Samsung's ccci_mdinit
+did), this driver:
+
+ 1. prepares the shared memory: cleared, the CCB control region filled,
+    the CCIF ring buffers built;
+ 2. resets CCIF, the mailboxes between AP and MD;
+ 3. powers MD1: its clock mode in TOPCKGEN, its power domain in the SPM
+    (here, not through genpd: the MD's sequence differs from the SPM's
+    usual one), the bus protection released;
+ 4. sets up the MD's PLLs and stops its watchdog while the AP may still
+    reach the MD's registers;
+ 5. lets the MD go and closes the AP's path into it again (an access to
+    0x20000000-0x2fffffff then hangs the bus);
+ 6. runs the handshake over the SRAM channel and the control channel,
+    the MD reading its NVRAM over ccci_fs meanwhile.
+
+The register values of steps 3 to 5 are those Samsung's kernel wrote, as
+its boot log of this phone records them.
+
+The ports keep the character devices Samsung's kernel gave its user
+space (ccci_fs, ttyC0, ccci_aud, umts_ipc0/1, ccci_ipc_5, ccci_ccb_ctrl,
+ccci_raw_audio): the phone's own tools (a13-mdinit, a13-ril,
+a13-speechd) talk to them. The MD's exceptions are reported, and an
+rfkill switch (airplane mode) stops the radio.
+
+Stopgap: on this generation the MD's IP traffic comes over the CLDMA,
+whose receive queue the MD wants running from the start (it holds the
+downlink and raises a "peer wake-up" on CCIF every 2 ms until then). The
+queue is started and what arrives is logged by its shape and dropped:
+there is no network device yet.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/eccci/
+Data-Source: this phone's stock boot log (Samsung's kernel)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/Kconfig       |   13 +
+ drivers/soc/mediatek/Makefile      |    1 +
+ drivers/soc/mediatek/ccci/Makefile |    3 +
+ drivers/soc/mediatek/ccci/ccci.h   |  397 ++++++
+ drivers/soc/mediatek/ccci/ccif.c   |  923 +++++++++++++
+ drivers/soc/mediatek/ccci/cldma.c  |  362 +++++
+ drivers/soc/mediatek/ccci/core.c   | 2032 ++++++++++++++++++++++++++++
+ drivers/soc/mediatek/ccci/port.c   | 1101 +++++++++++++++
+ 8 files changed, 4832 insertions(+)
+ create mode 100644 drivers/soc/mediatek/ccci/Makefile
+ create mode 100644 drivers/soc/mediatek/ccci/ccci.h
+ create mode 100644 drivers/soc/mediatek/ccci/ccif.c
+ create mode 100644 drivers/soc/mediatek/ccci/cldma.c
+ create mode 100644 drivers/soc/mediatek/ccci/core.c
+ create mode 100644 drivers/soc/mediatek/ccci/port.c
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index c1ded14ab..944f91124 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -32,6 +32,19 @@ config MTK_CONNSYS
+ 	  firmware files, then patches and configures the MCU over BTIF with
+ 	  MediaTek's WMT commands. The Wi-Fi and Bluetooth drivers build on it.
+ 
++config MTK_CCCI_MT6768
++	tristate "MediaTek MT6768 modem (CCCI)"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF && ARM64
++	depends on RFKILL || !RFKILL
++	select MFD_SYSCON
++	help
++	  Say yes here to start the cellular modem (MD1) of the MediaTek
++	  MT6768 and talk to it over CCIF and shared memory, with the
++	  character devices of MediaTek's CCCI (ccci_fs for the modem's
++	  NVRAM, ttyC0 for AT commands, Samsung's umts_ipc0/1, ...). The
++	  modem's image must have been loaded by the bootloader (LK).
++
+ config MTK_DEVAPC
+ 	tristate "Mediatek Device APC Support"
+ 	help
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 6f38c34b4..f52be7138 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTK_CCCI_MT6768) += ccci/
+ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
+ obj-$(CONFIG_MTK_CONNSYS) += mtk-connsys.o
+ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
+diff --git a/drivers/soc/mediatek/ccci/Makefile b/drivers/soc/mediatek/ccci/Makefile
+new file mode 100644
+index 000000000..67dee5155
+--- /dev/null
++++ b/drivers/soc/mediatek/ccci/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTK_CCCI_MT6768) += mtk-ccci-mt6768.o
++mtk-ccci-mt6768-y := core.o ccif.o port.o cldma.o
+diff --git a/drivers/soc/mediatek/ccci/ccci.h b/drivers/soc/mediatek/ccci/ccci.h
+new file mode 100644
+index 000000000..30b10044c
+--- /dev/null
++++ b/drivers/soc/mediatek/ccci/ccci.h
+@@ -0,0 +1,397 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MediaTek CCCI on the MT6768: the AP's side of the link to the SoC's
++ * modem (MD1). See core.c for the overview.
++ */
++
++#ifndef __MTK_CCCI_H
++#define __MTK_CCCI_H
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/debugfs.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
++#include <linux/skbuff.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++/* ---- logical channels (the MD's numbering) ---- */
++#define CH_CONTROL_RX		0
++#define CH_CONTROL_TX		1
++#define CH_SYSTEM_RX		2
++#define CH_SYSTEM_TX		3
++#define CH_PCM_RX		4
++#define CH_PCM_TX		5
++#define CH_UART2_RX		10	/* the AT port, "MUX" */
++#define CH_UART2_TX		12
++#define CH_FS_RX		14
++#define CH_FS_TX		15
++#define CH_RPC_RX		32
++#define CH_RPC_TX		33
++#define CH_IPC_RX		34
++#define CH_IPC_TX		36
++#define CH_STATUS_RX		67
++#define CH_STATUS_TX		68
++#define CH_RIL_IPC0_RX		193	/* Samsung IPC, SIM 1 */
++#define CH_RIL_IPC0_TX		194
++#define CH_RIL_IPC1_RX		195	/* Samsung IPC, SIM 2 */
++#define CH_RIL_IPC1_TX		196
++#define CH_NUM			256
++
++/*
++ * Every packet starts with this header. data[1] is the length of the
++ * packet with the header for most channels; seq counts the packets of a
++ * channel, with the assert bit asking the receiver to check the count.
++ */
++struct ccci_header {
++	__le32 data[2];
++	__le16 channel;
++	__le16 seq;
++	__le32 reserved;
++} __packed;
++
++#define CCCI_SEQ_MASK		GENMASK(14, 0)
++#define CCCI_SEQ_ASSERT		BIT(15)
++#define CCCI_HDR_LEN		sizeof(struct ccci_header)
++#define CCCI_MTU		3456	/* payload of a char port's packet */
++#define CCCI_MAGIC_NUM		0xffffffff
++
++/* control channel messages (data[1]) */
++#define CTRL_MSG_BOOT		0x0	/* HS1 with MD_INIT_CHK_ID, else HS2 */
++#define CTRL_MSG_EX		0x4
++#define CTRL_MSG_EX_REC_OK	0x6
++#define CTRL_MSG_EX_PASS	0x8
++#define MD_INIT_CHK_ID		0x5555ffff
++#define MD_EX_CHK_ID		0x45584350
++
++/* ---- the modem's state, as Samsung's kernel numbers it ---- */
++enum ccci_md_state {
++	MD_STATE_INVALID = 0,
++	MD_STATE_GATED,		/* powered off */
++	MD_STATE_BOOT_HS1,	/* started, waiting for handshake 1 */
++	MD_STATE_BOOT_HS2,	/* runtime data sent, waiting for handshake 2 */
++	MD_STATE_READY,
++	MD_STATE_EXCEPTION,
++	MD_STATE_RESET,
++	MD_STATE_STOPPING,
++};
++
++/* ---- CCIF ---- */
++#define CCIF_QUEUES		8
++#define CCIF_CH_SRAM		15	/* HS1 and the runtime data */
++#define CCIF_CH_EX_INIT		16	/* MD: exception; AP: its ack */
++#define CCIF_CH_EX_INIT_DONE	17	/* MD: info written; AP: clear-queue ack */
++#define CCIF_CH_EX_CLEARQ_DONE	18
++#define CCIF_CH_EX_ALLQ_RESET	19
++#define CCIF_CH_PEER_WAKEUP	20	/* MD: wake up, data waits (on the CLDMA) */
++#define CCIF_CH_SEQ_ERROR	21
++#define CCIF_SRAM_SIZE		512
++
++/* the control block of a ring pair, in shared memory */
++struct ccci_ring_ctl {
++	__le32 rx_read, rx_write, rx_len;
++	__le32 tx_read, tx_write, tx_len;
++};
++
++struct ccci_ring {
++	struct ccci_ring_ctl *ctl;
++	u8 *rx, *tx;
++	u32 rx_len, tx_len;
++};
++
++enum { RING_NORMAL, RING_EXCEPTION, RING_SETS };
++
++struct ccci_md;
++
++struct ccci_queue {
++	struct ccci_md *md;
++	int index;
++	struct ccci_ring ring[RING_SETS];
++	struct ccci_ring *cur;
++	spinlock_t lock;	/* the ring's indices, both directions */
++	struct work_struct rx_work;
++};
++
++/* ---- ports ---- */
++enum ccci_port_kind {
++	PORT_CHAR,		/* payload only, the driver adds the header */
++	PORT_CHAR_HDR,		/* the user reads and writes the header */
++	PORT_IPC,		/* MediaTek IPC (ILM) to and from one AP task */
++	PORT_KERNEL,		/* handled in the driver */
++	PORT_SMEM,		/* a shared memory region, mmap only */
++};
++
++struct ccci_port;
++typedef void (*ccci_port_recv_t)(struct ccci_port *port, struct sk_buff *skb);
++
++struct ccci_port {
++	const char *name;
++	enum ccci_port_kind kind;
++	u16 rx_ch, tx_ch;
++	u8 txq;
++	u8 hup_on_reset:1;	/* Samsung's IPC: POLLHUP when the MD leaves READY */
++	u8 keep_closed:1;	/* packets queued while no one has it open */
++	u8 sipc:1;		/* Samsung IPC frames: the sleep's quiet list applies */
++	u32 ipc_task;		/* PORT_IPC: the AP task (unify id 0x8000000N) */
++	u32 smem_off, smem_size;	/* PORT_SMEM */
++	ccci_port_recv_t recv;	/* PORT_KERNEL */
++
++	struct ccci_md *md;
++	struct miscdevice misc;
++	bool registered;
++	struct sk_buff_head rxq;
++	wait_queue_head_t wq;
++	struct mutex read_lock;
++	atomic_t users;
++	bool hup;
++	unsigned long dropped;
++};
++
++/* ---- the AP's sleep (s2idle) ---- */
++
++/* a Samsung IPC frame: u16 length, mseq, aseq, group, index, type */
++#define SIPC_HDR_LEN		7
++#define SIPC_TYPE_NOTI		0x03
++#define CCCI_IPC_QUIET_MAX	16
++/* how long a packet for a reader keeps the AP from sleeping, in ms */
++#define CCCI_WAKE_MS		1000
++
++enum ccci_wake_reason {
++	WAKE_NONE,
++	WAKE_PACKET,		/* a packet for a reader (or a kernel port) */
++	WAKE_RING,		/* a receive ring more than half full */
++	WAKE_BROKEN,		/* a receive ring that does not parse */
++	WAKE_HS,		/* the SRAM channel */
++};
++
++/* what woke the AP: the first packet worth it, numbers only */
++struct ccci_wake_why {
++	enum ccci_wake_reason reason;
++	u8 q;
++	u16 ch;
++	u16 ipc;		/* Samsung IPC group << 8 | index, 0 if not SIPC */
++	u8 type;		/* Samsung IPC type */
++	const char *port;
++};
++
++/* ---- the device ---- */
++struct ccci_lk_tag {
++	char name[64];
++	u32 off, size;
++};
++
++#define CCCI_MAX_TAGS		32
++
++struct ccci_md {
++	struct device *dev;
++	struct regmap *infracfg, *topckgen, *spm, *apmixed;
++	struct regmap *pmic;		/* the MT6358, through the PMIC wrapper */
++	void __iomem *ccif_ap, *ccif_md, *ccif2_ap, *sleep_md;
++	void __iomem *gpio_din;		/* the pins' input levels (optional) */
++	void __iomem *md_boot, *md_rgu, *md_pll, *md_clksw;
++	int irq_ccif0, irq_ccif1, irq_wdt;
++	struct clk_bulk_data *clks;
++	int num_clks;
++
++	/* non-cacheable shared memory: AP 0x62000000, MD 0x40000000 */
++	phys_addr_t smem_phys;
++	u32 smem_size;		/* what the AP may touch */
++	u32 smem_md_size;	/* told to the MD, with the secure part */
++	u8 *smem;
++	/* cacheable shared memory: AP 0x76000000, MD 0x46000000 */
++	phys_addr_t csmem_phys;
++	u32 csmem_size;
++	bool csmem_ap_rw;	/* the EMI MPU lets the AP write it */
++	/* the MD's image region, where LK loaded md1img */
++	phys_addr_t img_phys;
++	u32 img_size;
++
++	/* what LK left for the kernel */
++	u8 *tags;
++	u32 tags_size;
++	struct ccci_lk_tag tag[CCCI_MAX_TAGS];
++	int num_tags;
++	bool tags_ok;
++	char postfix[32];
++
++	/* the modem */
++	struct mutex lock;	/* start and stop */
++	spinlock_t state_lock;
++	enum ccci_md_state state;
++	bool powered;		/* MD1's power is on */
++	bool let_go;		/* the AP must not touch MD registers any more */
++	bool first_start;
++	u32 boot_data[16];
++	u32 lk_vmodem_vosel;	/* VMODEM's setting as LK left it */
++	/* the board's GPIOs the MD may read over RPC (its RF variant) */
++#define CCCI_MD_GPIOS		10
++	struct gpio_desc *md_gpio[CCCI_MD_GPIOS];
++	const char *md_gpio_name[CCCI_MD_GPIOS];
++	u32 md_gpio_pin[CCCI_MD_GPIOS];
++	int num_md_gpios;
++	/* the board's MD pins by name, numbers only (LK's gpio_usage_mapping) */
++#define CCCI_MD_PINS		16
++	const char *md_pin_name[CCCI_MD_PINS];
++	u32 md_pin[CCCI_MD_PINS];
++	int num_md_pins;
++	u32 vmodem_vosel;	/* set at a start when LK left 0; 0: never */
++	u32 tz_minutes_west;
++	unsigned long ccif_pending;	/* channels raised by the MD */
++
++	struct ccci_queue q[CCIF_QUEUES];
++	u16 tx_seq[CH_NUM];
++	u16 rx_seq[CH_NUM];
++	bool rx_seq_seen[CH_NUM];
++	struct workqueue_struct *wq;
++	struct work_struct hs1_work;
++	struct work_struct ee_work;
++	struct delayed_work boot_watch;
++	struct work_struct sampler;
++	bool sample_log;	/* run the sampler (diagnostics) at a start */
++	bool sample_stop;	/* the sampler stops (the AP goes to sleep) */
++	/* the VMODEM guard: fast for 10 s after a start, then every 2 s */
++	struct work_struct guard_fast;
++	struct delayed_work guard_slow;
++	bool guard_fast_done;
++	u32 guard_vosel;	/* what VMODEM is put back to */
++	u32 guard_restores;
++	ktime_t started;
++	bool spm_vcorefs;	/* start SPM's DVFS firmware before the MD */
++	bool vmodem_guard;	/* put VMODEM back when the MD sets it to 0 */
++	bool rf_ldo_hw;		/* give the RF LDOs to the MD's SRCLKEN1 */
++	u32 sample_s;		/* how long the sampler runs, in seconds */
++	bool spm2md_ack;	/* answer MD2SPM in SPM2MD (no SPM firmware) */
++	bool pin_probe;		/* count the RF pins' edges in fast bursts */
++	bool tx_timeline;	/* 40 ms timelines of the RF pins during TX */
++	bool cldma_rx;		/* start the CLDMA's receive queue with the MD */
++	struct ccci_cldma *cldma;	/* NULL: no CLDMA in the DT */
++	unsigned long peer_wakeups;	/* CCIF channel 20 from the MD */
++
++	u8 md_query[224];	/* the MD's feature query from HS1 */
++	u32 rt_len;		/* the length of our runtime data */
++
++	struct ccci_port *ports;
++	int num_ports;
++	struct ccci_port *by_ch[CH_NUM];	/* rx channel to port */
++
++	struct kobject *kobj;
++	struct dentry *debugfs;
++	bool trace;
++
++	/* channels without a port: each logged once, then counted */
++	unsigned long noport_logged[BITS_TO_LONGS(CH_NUM)];
++	unsigned long noport_packets;
++
++	/*
++	 * The AP's sleep. While asleep (from the noirq suspend to the
++	 * resume) CCIF line 0 stays enabled (IRQF_NO_SUSPEND): its handler
++	 * reads the new packets in place, consumes nothing, and wakes the AP
++	 * (pm_system_wakeup) only for one worth it (ccci_rx_wakes()).
++	 */
++	spinlock_t sleep_lock;	/* the fields below while asleep */
++	bool asleep;
++	bool woke;		/* the modem has woken the AP, or the AP is waking */
++	bool modem_woke;	/* the modem woke the AP (for the resume's log line) */
++	u8 wake_armed;		/* armed as wake-up IRQs: bit 0 CCIF line 1, bit 1 the MD WDT */
++	u32 ccif_con;		/* CCIF_CON before the sleep */
++	u32 asleep_ch;		/* the channels raised while asleep */
++	u32 walk_pos[CCIF_QUEUES];	/* where reading in place has got to */
++	u32 walk_valid;		/* walk_pos[q] is set (bit q) */
++	struct ccci_wake_why why;
++	unsigned long sleeps, modem_wakes, asleep_irqs, asleep_quiet;
++	u16 ipc_quiet[CCCI_IPC_QUIET_MAX];	/* SIPC indications that never wake */
++	int num_ipc_quiet;
++
++	/* airplane mode: a soft WWAN rfkill that the RIL acts on */
++	struct rfkill *rfkill;
++};
++
++/* core.c */
++enum ccci_md_state ccci_get_state(struct ccci_md *md);
++void ccci_set_state(struct ccci_md *md, enum ccci_md_state state);
++int ccci_md_start(struct ccci_md *md);
++int ccci_md_stop(struct ccci_md *md);
++int ccci_user_state(struct ccci_md *md);
++u32 ccci_sec_smem_size(struct ccci_md *md);
++
++/* cldma.c */
++struct seq_file;
++struct platform_device;
++int ccci_cldma_probe(struct ccci_md *md, struct platform_device *pdev);
++void ccci_cldma_start(struct ccci_md *md);
++void ccci_cldma_stop(struct ccci_md *md);
++void ccci_cldma_show(struct ccci_md *md, struct seq_file *s);
++
++/* ccif.c */
++irqreturn_t ccci_ccif_irq0(int irq, void *data);
++irqreturn_t ccci_ccif_irq1(int irq, void *data);
++void ccci_ccif_hw_reset(struct ccci_md *md);
++void ccci_rings_init(struct ccci_md *md);
++void ccci_rings_select(struct ccci_md *md, int set);
++void ccci_ccif_kick(struct ccci_md *md, int ch);
++int ccci_send(struct ccci_md *md, int txq, struct sk_buff *skb, bool blocking);
++void ccci_hs1_work(struct work_struct *work);
++void ccci_ee_work(struct work_struct *work);
++void ccci_rx_work(struct work_struct *work);
++void ccci_kick_rx(struct ccci_md *md);
++void ccci_asleep_rx(struct ccci_md *md, u32 ch, bool irq);
++
++/* port.c, for the sleep */
++bool ccci_rx_wakes(struct ccci_md *md, const struct ccci_header *h, const u8 *payload,
++		   u32 len, struct ccci_wake_why *why);
++
++/* port.c */
++int ccci_ports_init(struct ccci_md *md);
++void ccci_ports_exit(struct ccci_md *md);
++int ccci_port_recv(struct ccci_md *md, struct sk_buff *skb);
++void ccci_ports_state_changed(struct ccci_md *md, enum ccci_md_state state);
++void ccci_ports_reset(struct ccci_md *md);
++void ccci_fill_ccb_ctrl(struct ccci_md *md);
++
++/* the non-cacheable shared memory: offsets from its start, the MD's view */
++#define SMEM_MD_BASE		0x40000000
++#define SMEM_MD_CACHED_BASE	0x46000000
++#define SMEM_MDCCCI_DBG		0x00000
++#define SMEM_EE_SIZE		0x10000	/* the exception area */
++#define SMEM_MDSS_DBG		0x00800
++#define SMEM_MDSS_DBG_SIZE	0x2800
++#define SMEM_RUNTIME		0x0e800	/* AP 0x800, then MD 0x800 */
++#define SMEM_RUNTIME_AP_SIZE	0x800
++#define SMEM_DBM		0x0ff50
++#define SMEM_DBM_DATA		160
++#define SMEM_CCISM_SCP		0x10000
++#define SMEM_CCISM_SCP_SIZE	0x8000
++#define SMEM_CCB_CTRL		0x18000
++#define SMEM_CCB_CTRL_SIZE	0x1000
++#define SMEM_NETD		0x19000
++#define SMEM_USB		0x1a000
++#define SMEM_AUDIO		0x1b000
++#define SMEM_AUDIO_SIZE		0xd000
++#define SMEM_CCISM_MCU		0x28000
++#define SMEM_CCISM_MCU_SIZE	0xb4400
++#define SMEM_CCISM_EXP		0xdc400
++#define SMEM_CCISM_EXP_SIZE	0x1e400
++#define SMEM_BIGDATA		0xfa800
++#define SMEM_IPCA_BIGDATA	0xfaa00
++#define SMEM_DFD		0x100000
++#define SMEM_DFD_SIZE		0x800000
++#define SMEM_LWA		0x900000	/* empty: the end of the region */
++
++/* the cacheable shared memory: offsets from its start */
++#define CSMEM_CCB_DATA		0x0
++#define CSMEM_CCB_DATA_SIZE	0x178000	/* DHL, MD monitor, META */
++#define CSMEM_RAW_DHL		0x200000
++#define CSMEM_RAW_DHL_SIZE	0x1400000
++#define CSMEM_MD_CONSYS		0x0
++#define CSMEM_MD_CONSYS_SIZE	0x1400000
++
++static inline u32 smem_md(u32 off)
++{
++	return SMEM_MD_BASE + off;
++}
++
++#endif /* __MTK_CCCI_H */
+diff --git a/drivers/soc/mediatek/ccci/ccif.c b/drivers/soc/mediatek/ccci/ccif.c
+new file mode 100644
+index 000000000..abba649f9
+--- /dev/null
++++ b/drivers/soc/mediatek/ccci/ccif.c
+@@ -0,0 +1,923 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek CCCI on the MT6768: CCIF, the ring buffers and the handshake
++ *
++ * CCIF is a pair of mailboxes, the AP's at 0x10209000 and the MD's at
++ * 0x1020a000. Writing a channel number to TCHNUM raises that channel at
++ * the other side; RCHNUM shows the channels the other side raised, ACK
++ * clears them. Each side has 512 bytes of SRAM at 0x100, which carries
++ * the first handshake. The AP's line 0 (SPI 164) is for channels 0-15,
++ * line 1 (SPI 165) for 16-23, the exception steps.
++ *
++ * The data goes through eight queues of ring buffers in shared memory,
++ * channel N of CCIF being queue N's doorbell. Each queue is a pair of
++ * rings with a control block, laid out one after the other in the
++ * CCISM_MCU region:
++ *
++ *	0xee0000ee 0xee0000ee
++ *	rx read, rx write, rx length, tx read, tx write, tx length  (u32)
++ *	rx buffer, tx buffer
++ *	0xff0000ff 0xff0000ff
++ *
++ * "rx" is the AP's receive direction. A packet in a ring is 0xaabbaabb,
++ * its length, the CCCI packet (header and payload) padded to 8 bytes,
++ * then 0xccddeeff twice; the writer moves its write index past the
++ * footer once the packet is complete, the reader its read index once it
++ * has taken it. The exception set of rings, in CCISM_MCU_EXP, replaces
++ * the normal one while the MD reports an exception.
++ *
++ * The sizes of the rings are what the MD's image expects; they are told
++ * to it in the runtime data.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/device.h>
++#include <linux/random.h>
++#include <linux/suspend.h>
++#include <linux/timekeeping.h>
++#include <linux/unaligned.h>
++
++#include "ccci.h"
++
++#define CCIF_CON		0x00
++#define CCIF_BUSY		0x04
++#define CCIF_START		0x08
++#define CCIF_TCHNUM		0x0c
++#define CCIF_RCHNUM		0x10
++#define CCIF_ACK		0x14
++#define CCIF_SRAM		0x100
++
++/* the SRAM during the handshake, the AP's side */
++#define SRAM_MD_HDR		0x00
++#define SRAM_MD_QUERY		0x10
++#define SRAM_AP_HDR		0xf0
++#define SRAM_AP_QUERY		0x100
++#define SRAM_TRAILER		(CCIF_SRAM_SIZE - 12)
++
++#define INFRA_RST0		0x150
++#define INFRA_RST1		0x154
++#define  INFRA_RST_CCIF0	BIT(8)
++
++#define RING_HDR_MAGIC		0xee0000ee
++#define RING_FTR_MAGIC		0xff0000ff
++#define PKT_HDR_MAGIC		0xaabbaabb
++#define PKT_FTR_MAGIC		0xccddeeff
++
++#define FEATURE_COUNT		64
++#define MD_QUERY_PATTERN	0x49434343
++#define AP_QUERY_PATTERN	0x43434349
++
++/* rx and tx KiB of each queue, as the MD's image sizes them */
++static const u16 ring_kib[RING_SETS][CCIF_QUEUES][2] = {
++	[RING_NORMAL] = {
++		{ 80, 128 }, { 80, 40 }, { 40, 8 }, { 80, 40 },
++		{ 20, 20 }, { 20, 20 }, { 64, 64 }, { 0, 0 },
++	},
++	[RING_EXCEPTION] = {
++		{ 12, 12 }, { 32, 32 }, { 8, 8 }, { 0, 0 },
++		{ 0, 0 }, { 0, 0 }, { 8, 8 }, { 0, 0 },
++	},
++};
++
++#define RING_OVERHEAD		(8 + sizeof(struct ccci_ring_ctl) + 8)
++
++static u32 rings_size(int set)
++{
++	u32 size = 0;
++	int i;
++
++	for (i = 0; i < CCIF_QUEUES; i++)
++		size += RING_OVERHEAD + (ring_kib[set][i][0] + ring_kib[set][i][1]) * SZ_1K;
++	return size;
++}
++
++/* ---- the rings ---- */
++
++static void ring_copy_out(void *dst, const u8 *buf, u32 len, u32 pos, u32 n)
++{
++	u32 first = min(n, len - pos);
++
++	memcpy(dst, buf + pos, first);
++	if (n > first)
++		memcpy(dst + first, buf, n - first);
++}
++
++static void ring_copy_in(u8 *buf, u32 len, u32 pos, const void *src, u32 n)
++{
++	u32 first = min(n, len - pos);
++
++	memcpy(buf + pos, src, first);
++	if (n > first)
++		memcpy(buf, src + first, n - first);
++}
++
++static u32 ring_get(__le32 *p)
++{
++	return le32_to_cpu(READ_ONCE(*p));
++}
++
++static void ring_put(__le32 *p, u32 v)
++{
++	WRITE_ONCE(*p, cpu_to_le32(v));
++}
++
++/*
++ * The length of the next complete packet in the rx ring, or a negative
++ * error: -EAGAIN when there is none yet, -EIO when the ring is broken.
++ */
++static int ring_rx_peek_at(struct ccci_ring *r, u32 rd, u32 wr)
++{
++	u32 len = r->rx_len, avail, pkt;
++	__le32 w[2];
++
++	if (!len)
++		return -EAGAIN;
++	if (rd >= len || wr >= len)
++		return -EIO;
++	avail = wr >= rd ? wr - rd : wr + len - rd;
++	if (avail < 8 + 8 + CCCI_HDR_LEN)
++		return -EAGAIN;
++	rmb();
++	ring_copy_out(w, r->rx, len, rd, 8);
++	if (le32_to_cpu(w[0]) != PKT_HDR_MAGIC)
++		return -EIO;
++	pkt = le32_to_cpu(w[1]);
++	if (pkt < CCCI_HDR_LEN || pkt > len)
++		return -EIO;
++	if (ALIGN(8 + pkt + 8, 8) > avail)
++		return -EAGAIN;
++	ring_copy_out(w, r->rx, len, (rd + ALIGN(8 + pkt, 8)) % len, 8);
++	if (le32_to_cpu(w[0]) != PKT_FTR_MAGIC || le32_to_cpu(w[1]) != PKT_FTR_MAGIC)
++		return -EIO;
++	return pkt;
++}
++
++static int ring_rx_peek(struct ccci_ring *r)
++{
++	return ring_rx_peek_at(r, ring_get(&r->ctl->rx_read), ring_get(&r->ctl->rx_write));
++}
++
++static void ring_rx_read(struct ccci_ring *r, void *dst, u32 pkt)
++{
++	u32 rd = ring_get(&r->ctl->rx_read);
++
++	ring_copy_out(dst, r->rx, r->rx_len, (rd + 8) % r->rx_len, pkt);
++}
++
++static void ring_rx_consume(struct ccci_ring *r, u32 pkt)
++{
++	u32 rd = ring_get(&r->ctl->rx_read);
++
++	/* the data is read before the MD may overwrite it */
++	mb();
++	ring_put(&r->ctl->rx_read, (rd + ALIGN(8 + pkt + 8, 8)) % r->rx_len);
++}
++
++static int ring_tx_write(struct ccci_ring *r, const void *data, u32 n)
++{
++	u32 rd, wr, len = r->tx_len, room, need = ALIGN(8 + n + 8, 8);
++	__le32 w[2];
++
++	if (!len || need >= len)
++		return -EMSGSIZE;
++	rd = ring_get(&r->ctl->tx_read);
++	wr = ring_get(&r->ctl->tx_write);
++	if (rd >= len || wr >= len)
++		return -EIO;
++	room = rd > wr ? rd - wr - 1 : len - wr - 1 + rd;
++	if (need >= room)
++		return -EAGAIN;
++	w[0] = cpu_to_le32(PKT_HDR_MAGIC);
++	w[1] = cpu_to_le32(n);
++	ring_copy_in(r->tx, len, wr, w, 8);
++	ring_copy_in(r->tx, len, (wr + 8) % len, data, n);
++	w[0] = w[1] = cpu_to_le32(PKT_FTR_MAGIC);
++	ring_copy_in(r->tx, len, (wr + ALIGN(8 + n, 8)) % len, w, 8);
++	/* the packet is in memory before the MD can see it */
++	wmb();
++	ring_put(&r->ctl->tx_write, (wr + need) % len);
++	return 0;
++}
++
++/* builds both sets of rings from scratch: at every start of the MD */
++void ccci_rings_init(struct ccci_md *md)
++{
++	static const u32 base[RING_SETS] = { SMEM_CCISM_MCU, SMEM_CCISM_EXP };
++	int set, i;
++
++	for (set = 0; set < RING_SETS; set++) {
++		u8 *p = md->smem + base[set];
++
++		memset(p, 0, set == RING_NORMAL ? SMEM_CCISM_MCU_SIZE : SMEM_CCISM_EXP_SIZE);
++		for (i = 0; i < CCIF_QUEUES; i++) {
++			struct ccci_ring *r = &md->q[i].ring[set];
++			u32 rx = ring_kib[set][i][0] * SZ_1K;
++			u32 tx = ring_kib[set][i][1] * SZ_1K;
++			__le32 *w = (__le32 *)p;
++
++			w[0] = w[1] = cpu_to_le32(RING_HDR_MAGIC);
++			r->ctl = (struct ccci_ring_ctl *)(p + 8);
++			r->rx = p + 8 + sizeof(struct ccci_ring_ctl);
++			r->tx = r->rx + rx;
++			r->rx_len = rx;
++			r->tx_len = tx;
++			ring_put(&r->ctl->rx_len, rx);
++			ring_put(&r->ctl->tx_len, tx);
++			w = (__le32 *)(r->tx + tx);
++			w[0] = w[1] = cpu_to_le32(RING_FTR_MAGIC);
++			p = r->tx + tx + 8;
++		}
++	}
++	wmb();
++	ccci_rings_select(md, RING_NORMAL);
++}
++
++void ccci_rings_select(struct ccci_md *md, int set)
++{
++	unsigned long flags;
++	int i;
++
++	for (i = 0; i < CCIF_QUEUES; i++) {
++		struct ccci_queue *q = &md->q[i];
++
++		spin_lock_irqsave(&q->lock, flags);
++		q->cur = &q->ring[set];
++		ring_put(&q->cur->ctl->rx_read, 0);
++		ring_put(&q->cur->ctl->rx_write, 0);
++		ring_put(&q->cur->ctl->tx_read, 0);
++		ring_put(&q->cur->ctl->tx_write, 0);
++		spin_unlock_irqrestore(&q->lock, flags);
++	}
++	memset(md->tx_seq, 0, sizeof(md->tx_seq));
++	memset(md->rx_seq_seen, 0, sizeof(md->rx_seq_seen));
++}
++
++/* ---- CCIF ---- */
++
++/*
++ * Resets the mailboxes (their busy and pending bits; not the SRAM, which
++ * is cleared here) and leaves in the AP's SRAM, in its last 12 bytes,
++ * where the MD may put its boot trace: "nbtr", the MD's address and the
++ * size of MDSS_DBG. Called with the CCIF clocks on.
++ */
++void ccci_ccif_hw_reset(struct ccci_md *md)
++{
++	int i;
++
++	regmap_write(md->infracfg, INFRA_RST0, INFRA_RST_CCIF0);
++	regmap_write(md->infracfg, INFRA_RST1, INFRA_RST_CCIF0);
++	for (i = 0; i < CCIF_SRAM_SIZE; i += 4) {
++		writel(0, md->ccif_ap + CCIF_SRAM + i);
++		writel(0, md->ccif_md + CCIF_SRAM + i);
++	}
++	writel(0x7274626e, md->ccif_ap + CCIF_SRAM + SRAM_TRAILER);
++	writel(smem_md(SMEM_MDSS_DBG), md->ccif_ap + CCIF_SRAM + SRAM_TRAILER + 4);
++	writel(SMEM_MDSS_DBG_SIZE, md->ccif_ap + CCIF_SRAM + SRAM_TRAILER + 8);
++}
++
++static DEFINE_SPINLOCK(ccif_tx_lock);
++
++/* raises a channel at the MD, unless it has not taken the last one yet */
++void ccci_ccif_kick(struct ccci_md *md, int ch)
++{
++	unsigned long flags;
++	u32 busy;
++
++	spin_lock_irqsave(&ccif_tx_lock, flags);
++	busy = readl(md->ccif_ap + CCIF_BUSY);
++	if (!(busy & BIT(ch))) {
++		writel(BIT(ch), md->ccif_ap + CCIF_BUSY);
++		writel(ch, md->ccif_ap + CCIF_TCHNUM);
++	}
++	spin_unlock_irqrestore(&ccif_tx_lock, flags);
++}
++
++irqreturn_t ccci_ccif_irq0(int irq, void *data)
++{
++	struct ccci_md *md = data;
++	u32 ch = readl(md->ccif_ap + CCIF_RCHNUM) & 0xffff;
++	int i;
++
++	if (!ch)
++		return IRQ_NONE;
++	writel(ch, md->ccif_ap + CCIF_ACK);
++	if (READ_ONCE(md->asleep)) {
++		ccci_asleep_rx(md, ch, true);
++		return IRQ_HANDLED;
++	}
++	for (i = 0; i < CCIF_QUEUES; i++)
++		if (ch & BIT(i))
++			queue_work(md->wq, &md->q[i].rx_work);
++	if (ch & BIT(CCIF_CH_SRAM))
++		queue_work(md->wq, &md->hs1_work);
++	return IRQ_HANDLED;
++}
++
++irqreturn_t ccci_ccif_irq1(int irq, void *data)
++{
++	struct ccci_md *md = data;
++	u32 ch = readl(md->ccif_ap + CCIF_RCHNUM) & ~0xffffu;
++	unsigned long flags;
++
++	if (!ch)
++		return IRQ_NONE;
++	writel(ch, md->ccif_ap + CCIF_ACK);
++	/*
++	 * The MD's data path asks the AP to wake up because downlink data
++	 * waits for the CLDMA: counted, the first and then every 5000th logged
++	 * (run 11: every 2 ms while the CLDMA was not started)
++	 */
++	if (ch & BIT(CCIF_CH_PEER_WAKEUP)) {
++		ch &= ~BIT(CCIF_CH_PEER_WAKEUP);
++		md->peer_wakeups++;
++		/* as Samsung's kernel: a second awake for the data path */
++		pm_wakeup_dev_event(md->dev, CCCI_WAKE_MS, false);
++		if (md->peer_wakeups == 1 || !(md->peer_wakeups % 5000))
++			dev_info(md->dev, "peer wake-up %lu from the MD (data waits for the CLDMA)\n",
++				 md->peer_wakeups);
++		if (!ch)
++			return IRQ_HANDLED;
++	}
++	spin_lock_irqsave(&md->state_lock, flags);
++	md->ccif_pending |= ch;
++	spin_unlock_irqrestore(&md->state_lock, flags);
++	queue_work(md->wq, &md->ee_work);
++	return IRQ_HANDLED;
++}
++
++/* ---- sending ---- */
++
++/*
++ * Sends a packet (its header first) on a queue and frees it. The
++ * sequence number of its channel is set here: the MD checks it.
++ */
++int ccci_send(struct ccci_md *md, int txq, struct sk_buff *skb, bool blocking)
++{
++	struct ccci_header *h = (struct ccci_header *)skb->data;
++	struct ccci_queue *q = &md->q[txq];
++	u16 ch = le16_to_cpu(h->channel);
++	unsigned long flags;
++	int tries = 0, ret;
++	bool assert;
++
++	if (txq >= CCIF_QUEUES || skb->len < CCCI_HDR_LEN || ch >= CH_NUM) {
++		kfree_skb(skb);
++		return -EINVAL;
++	}
++	for (;;) {
++		spin_lock_irqsave(&q->lock, flags);
++		/* FS and RPC are only checked while the MD is single-tasked */
++		assert = !((ch == CH_FS_TX || ch == CH_RPC_TX) &&
++			   ccci_get_state(md) != MD_STATE_BOOT_HS2);
++		h->seq = cpu_to_le16((md->tx_seq[ch] & CCCI_SEQ_MASK) |
++				     (assert ? CCCI_SEQ_ASSERT : 0));
++		ret = ring_tx_write(q->cur, skb->data, skb->len);
++		if (!ret)
++			md->tx_seq[ch]++;
++		spin_unlock_irqrestore(&q->lock, flags);
++		if (ret != -EAGAIN || !blocking || ++tries > 1000)
++			break;
++		usleep_range(2000, 3000);
++	}
++	if (!ret) {
++		if (md->trace)
++			dev_info(md->dev, "tx q%d ch %u: %08x %08x seq %04x res %08x, %u bytes\n",
++				 txq, ch, le32_to_cpu(h->data[0]), le32_to_cpu(h->data[1]),
++				 le16_to_cpu(h->seq), le32_to_cpu(h->reserved), skb->len);
++		ccci_ccif_kick(md, txq);
++	} else {
++		dev_warn_ratelimited(md->dev, "tx q%d ch %u: %d\n", txq, ch, ret);
++	}
++	kfree_skb(skb);
++	return ret;
++}
++
++/* ---- receiving ---- */
++
++static void check_rx_seq(struct ccci_md *md, const struct ccci_header *h)
++{
++	u16 ch = le16_to_cpu(h->channel), seq = le16_to_cpu(h->seq);
++	u16 n = seq & CCCI_SEQ_MASK;
++
++	if (ch >= CH_NUM)
++		return;
++	if ((seq & CCCI_SEQ_ASSERT) && md->rx_seq_seen[ch] &&
++	    ((n - md->rx_seq[ch]) & CCCI_SEQ_MASK) != 1)
++		dev_warn(md->dev, "rx ch %u: sequence %u after %u\n", ch, n, md->rx_seq[ch]);
++	md->rx_seq[ch] = n;
++	md->rx_seq_seen[ch] = true;
++}
++
++void ccci_rx_work(struct work_struct *work)
++{
++	struct ccci_queue *q = container_of(work, struct ccci_queue, rx_work);
++	struct ccci_md *md = q->md;
++	unsigned long flags;
++	int budget = 64;
++
++	while (budget--) {
++		struct ccci_header *h;
++		struct sk_buff *skb;
++		int pkt, ret;
++
++		/* asleep: the packets wait in the ring for the resume */
++		if (READ_ONCE(md->asleep))
++			return;
++		spin_lock_irqsave(&q->lock, flags);
++		pkt = ring_rx_peek(q->cur);
++		if (pkt < 0) {
++			spin_unlock_irqrestore(&q->lock, flags);
++			if (pkt == -EIO)
++				dev_err_ratelimited(md->dev, "rx q%d: broken ring\n", q->index);
++			return;
++		}
++		skb = alloc_skb(pkt, GFP_ATOMIC);
++		if (!skb) {
++			spin_unlock_irqrestore(&q->lock, flags);
++			return;
++		}
++		ring_rx_read(q->cur, skb_put(skb, pkt), pkt);
++		spin_unlock_irqrestore(&q->lock, flags);
++
++		h = (struct ccci_header *)skb->data;
++		if (md->trace)
++			dev_info(md->dev, "rx q%d ch %u: %08x %08x seq %04x res %08x, %d bytes\n",
++				 q->index, le16_to_cpu(h->channel), le32_to_cpu(h->data[0]),
++				 le32_to_cpu(h->data[1]), le16_to_cpu(h->seq),
++				 le32_to_cpu(h->reserved), pkt);
++		check_rx_seq(md, h);
++		ret = ccci_port_recv(md, skb);
++		if (ret == -EAGAIN)
++			return;	/* a reader is behind: it kicks us again */
++
++		spin_lock_irqsave(&q->lock, flags);
++		ring_rx_consume(q->cur, pkt);
++		spin_unlock_irqrestore(&q->lock, flags);
++	}
++	queue_work(md->wq, &q->rx_work);
++}
++
++void ccci_kick_rx(struct ccci_md *md)
++{
++	int i;
++
++	for (i = 0; i < CCIF_QUEUES; i++)
++		queue_work(md->wq, &md->q[i].rx_work);
++}
++
++/* ---- the AP asleep ---- */
++
++/*
++ * The packets the MD has added to a queue since the last look, read in
++ * place (nothing is consumed: that waits for the resume), and whether one
++ * of them is worth waking the AP for. A ring more than half full wakes it
++ * too, so that the MD never finds it full, and so does a ring that does
++ * not parse. Called with sleep_lock held and interrupts off (from the
++ * CCIF interrupt, or from the noirq suspend), so q->lock nests inside
++ * sleep_lock here and nowhere the other way round.
++ */
++static bool rx_asleep_check(struct ccci_md *md, struct ccci_queue *q)
++{
++	u8 buf[CCCI_HDR_LEN + SIPC_HDR_LEN] __aligned(8);
++	struct ccci_wake_why why;
++	struct ccci_ring *r;
++	u32 len, rd, wr, pos, used;
++	bool wake = false;
++	int pkt;
++
++	/* q->cur changes only at a start, under q->lock (ccci_rings_select()) */
++	spin_lock(&q->lock);
++	r = q->cur;
++	len = r ? r->rx_len : 0;
++	if (!len)
++		goto out;
++	rd = ring_get(&r->ctl->rx_read);
++	wr = ring_get(&r->ctl->rx_write);
++	if (rd >= len || wr >= len) {
++		md->why.reason = WAKE_BROKEN;
++		wake = true;
++		goto out;
++	}
++	used = wr >= rd ? wr - rd : wr + len - rd;
++	pos = md->walk_pos[q->index];
++	/* from the read index unless the last look is still ahead of it */
++	if (!(md->walk_valid & BIT(q->index)) ||
++	    (pos >= rd ? pos - rd : pos + len - rd) > used)
++		pos = rd;
++	if (used > len / 2) {
++		md->why.reason = WAKE_RING;
++		wake = true;
++		goto out;
++	}
++	for (;;) {
++		pkt = ring_rx_peek_at(r, pos, wr);
++		if (pkt == -EAGAIN)
++			break;
++		if (pkt < 0) {
++			md->why.reason = WAKE_BROKEN;
++			wake = true;
++			break;
++		}
++		ring_copy_out(buf, r->rx, len, (pos + 8) % len, min_t(u32, pkt, sizeof(buf)));
++		if (ccci_rx_wakes(md, (struct ccci_header *)buf, buf + CCCI_HDR_LEN,
++				  min_t(u32, pkt, sizeof(buf)) - CCCI_HDR_LEN, &why)) {
++			md->why = why;
++			wake = true;
++			break;
++		}
++		md->asleep_quiet++;
++		pos = (pos + ALIGN(8 + pkt + 8, 8)) % len;
++	}
++	md->walk_pos[q->index] = pos;
++	md->walk_valid |= BIT(q->index);
++out:
++	if (wake)
++		md->why.q = q->index;
++	spin_unlock(&q->lock);
++	return wake;
++}
++
++/*
++ * While the AP sleeps: CCIF line 0 raised the channels @ch (or, @irq
++ * false, the noirq suspend looks at what is waiting already). The
++ * channels are remembered for the resume; the AP is woken for the first
++ * packet worth it, if the device may wake the system.
++ */
++void ccci_asleep_rx(struct ccci_md *md, u32 ch, bool irq)
++{
++	unsigned long flags;
++	bool wake = false;
++	int i;
++
++	spin_lock_irqsave(&md->sleep_lock, flags);
++	md->asleep_ch |= ch;
++	if (irq)
++		md->asleep_irqs++;
++	if (!md->woke && device_may_wakeup(md->dev)) {
++		if (ch & BIT(CCIF_CH_SRAM)) {
++			md->why.reason = WAKE_HS;
++			md->why.q = CCIF_CH_SRAM;
++			wake = true;
++		}
++		for (i = 0; i < CCIF_QUEUES && !wake; i++)
++			if (ch & BIT(i))
++				wake = rx_asleep_check(md, &md->q[i]);
++		if (wake) {
++			md->woke = true;
++			md->modem_wakes++;
++		}
++	}
++	spin_unlock_irqrestore(&md->sleep_lock, flags);
++	if (wake)
++		pm_system_wakeup();
++}
++
++/* ---- handshake 1 and the runtime data ---- */
++
++/* a record of the runtime data */
++struct rt_feature {
++	u8 id;
++	u8 support;		/* support mask (bits 0-3), version (4-7) */
++	u8 reserved[2];
++	__le32 len;
++} __packed;
++
++enum {
++	FEATURE_NOT_EXIST = 0,
++	FEATURE_NOT_SUPPORT = 1,
++	FEATURE_MUST_SUPPORT = 2,
++	FEATURE_OPTIONAL = 3,
++	FEATURE_BACKWARD_COMPAT = 4,
++};
++
++/* the features (their numbers) the AP answers with data */
++enum {
++	F_BOOT_INFO = 0,
++	F_EXCEPTION_SMEM = 1,
++	F_CCIF_SMEM = 2,
++	F_DMA_REMAP = 5,
++	F_32K_LESS = 6,
++	F_RANDOM_SEED = 7,
++	F_GPS_COCLOCK = 8,
++	F_SBP_ID = 9,
++	F_MISC_CCCI = 10,
++	F_CLIB_TIME = 11,
++	F_C2K = 12,
++	F_MD_IMAGE = 13,
++	F_CCISM_SMEM = 14,
++	F_CCB_SMEM = 15,
++	F_DHL_RAW_SMEM = 16,
++	F_NETD_SMEM = 17,
++	F_USB_SMEM = 18,
++	F_EE_AFTER_EPOF = 19,
++	F_CCMNI_MTU = 20,
++	F_LWA_SMEM = 25,
++	F_AUDIO_RAW_SMEM = 26,
++	F_MULTI_MD_MPU = 27,
++	F_CCISM_EXP_SMEM = 28,
++	F_MD_CONSYS_SMEM = 30,
++	F_MTEE = 32,
++	F_SECURITY_SMEM = 37,
++	F_BIGDATA_SMEM = 46,
++	F_IPCA_BIGDATA_SMEM = 47,
++	F_AP_DEBUG_LEVEL = 48,
++};
++
++/*
++ * The data of a feature the AP supports, into d; its length, or -1 for a
++ * feature the AP does not support. The values are those Samsung's kernel
++ * gave this MD image on this phone.
++ */
++static int rt_feature_data(struct ccci_md *md, int id, __le32 *d)
++{
++	struct timespec64 ts;
++
++	switch (id) {
++	case F_BOOT_INFO:
++		/* boot channel 0, booting start id (mdlog mode, normal boot) */
++		d[0] = 0;
++		d[1] = cpu_to_le32(((md->boot_data[0] & 0xff) << 8) |
++				   (md->boot_data[0] & 0xffff0000));
++		d[2] = d[3] = 0;
++		return 16;
++	case F_EXCEPTION_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_MDCCCI_DBG));
++		d[1] = cpu_to_le32(SMEM_EE_SIZE);
++		return 8;
++	case F_CCIF_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_CCISM_MCU));
++		d[1] = cpu_to_le32(rings_size(RING_NORMAL));
++		return 8;
++	case F_DMA_REMAP:
++	case F_32K_LESS:
++	case F_GPS_COCLOCK:
++	case F_EE_AFTER_EPOF:
++		memset(d, 0, 16);
++		return 16;
++	case F_RANDOM_SEED:
++		memset(d, 0, 16);
++		d[0] = cpu_to_le32(get_random_u32());
++		return 16;
++	case F_SBP_ID:
++		/* the SBP code (0: the image's own), the RATs (all six) */
++		memset(d, 0, 16);
++		d[0] = cpu_to_le32(md->boot_data[1]);
++		d[1] = cpu_to_le32(0x3f);
++		return 16;
++	case F_MISC_CCCI:
++		/* the MD checks sequence numbers; the AP may poll its status */
++		memset(d, 0, 16);
++		d[0] = cpu_to_le32(BIT(0) | BIT(1));
++		return 16;
++	case F_CLIB_TIME:
++		ktime_get_real_ts64(&ts);
++		d[0] = cpu_to_le32(lower_32_bits(ts.tv_sec));
++		d[1] = cpu_to_le32(upper_32_bits(ts.tv_sec));
++		d[2] = cpu_to_le32(md->tz_minutes_west);
++		d[3] = 0;
++		return 16;
++	case F_C2K:
++		/* the image has CDMA2000 ("ulwctg") */
++		memset(d, 0, 16);
++		d[0] = cpu_to_le32(BIT(2));
++		return 16;
++	case F_MD_IMAGE:
++		d[0] = cpu_to_le32(md->img_phys);
++		d[1] = cpu_to_le32(md->img_size);
++		return 8;
++	case F_CCISM_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_CCISM_SCP));
++		d[1] = cpu_to_le32(SMEM_CCISM_SCP_SIZE);
++		return 8;
++	case F_CCB_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_CCB_CTRL));
++		d[1] = cpu_to_le32(SMEM_CCB_CTRL_SIZE);
++		d[2] = cpu_to_le32(SMEM_MD_CACHED_BASE + CSMEM_CCB_DATA);
++		d[3] = cpu_to_le32(CSMEM_CCB_DATA_SIZE);
++		return 16;
++	case F_DHL_RAW_SMEM:
++		d[0] = cpu_to_le32(SMEM_MD_CACHED_BASE + CSMEM_RAW_DHL);
++		d[1] = cpu_to_le32(CSMEM_RAW_DHL_SIZE);
++		return 8;
++	case F_NETD_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_NETD));
++		d[1] = cpu_to_le32(0x1000);
++		return 8;
++	case F_USB_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_USB));
++		d[1] = cpu_to_le32(0x1000);
++		return 8;
++	case F_CCMNI_MTU:
++		d[0] = cpu_to_le32(0xdf0);
++		return 4;
++	case F_LWA_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_LWA));
++		d[1] = 0;
++		return 8;
++	case F_AUDIO_RAW_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_AUDIO));
++		d[1] = cpu_to_le32(SMEM_AUDIO_SIZE);
++		return 8;
++	case F_MULTI_MD_MPU:
++		return 0;
++	case F_CCISM_EXP_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_CCISM_EXP));
++		d[1] = cpu_to_le32(SMEM_CCISM_EXP_SIZE);
++		return 8;
++	case F_MD_CONSYS_SMEM:
++		d[0] = cpu_to_le32(SMEM_MD_CACHED_BASE + CSMEM_MD_CONSYS);
++		d[1] = cpu_to_le32(CSMEM_MD_CONSYS_SIZE);
++		return 8;
++	case F_MTEE:
++		d[0] = 0;
++		return 4;
++	case F_SECURITY_SMEM:
++		d[0] = d[1] = 0;
++		return 8;
++	case F_BIGDATA_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_BIGDATA));
++		d[1] = cpu_to_le32(0x800);
++		return 8;
++	case F_IPCA_BIGDATA_SMEM:
++		d[0] = cpu_to_le32(smem_md(SMEM_IPCA_BIGDATA));
++		d[1] = cpu_to_le32(0x80);
++		return 8;
++	case F_AP_DEBUG_LEVEL:
++		d[0] = cpu_to_le32(0xffffffff);
++		return 4;
++	default:
++		return -1;
++	}
++}
++
++/*
++ * The AP's runtime data: a record for each of the 64 features of the
++ * MD's query. A feature the MD must have and the AP does not know fails
++ * the boot; an optional one is taken at version 0, as the AP's.
++ */
++static int build_runtime_data(struct ccci_md *md, const u8 *support)
++{
++	u8 *p = md->smem + SMEM_RUNTIME, *end = p + SMEM_RUNTIME_AP_SIZE;
++	__le32 data[4];
++	int i;
++
++	memset(p, 0, SMEM_RUNTIME_AP_SIZE);
++	for (i = 0; i < FEATURE_COUNT; i++) {
++		struct rt_feature f = { .id = i };
++		u8 mask = support[i] & 0xf, ver = support[i] >> 4;
++		int len = rt_feature_data(md, i, data);
++
++		switch (mask) {
++		case FEATURE_NOT_EXIST:
++			f.support = support[i];
++			break;
++		case FEATURE_MUST_SUPPORT:
++			if (len < 0) {
++				dev_err(md->dev, "the MD needs feature %d\n", i);
++				return -EOPNOTSUPP;
++			}
++			f.support = support[i];
++			break;
++		case FEATURE_OPTIONAL:
++			f.support = len >= 0 && ver == 0 ? FEATURE_MUST_SUPPORT :
++				    FEATURE_NOT_SUPPORT;
++			break;
++		case FEATURE_BACKWARD_COMPAT:
++			f.support = len >= 0 ? FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
++			break;
++		default:
++			f.support = 0;
++			break;
++		}
++		if ((f.support & 0xf) != FEATURE_MUST_SUPPORT)
++			len = 0;
++		f.len = cpu_to_le32(len);
++		if (p + sizeof(f) + len > end)
++			return -ENOSPC;
++		memcpy(p, &f, sizeof(f));
++		memcpy(p + sizeof(f), data, len);
++		p += sizeof(f) + len;
++	}
++	md->rt_len = p - (md->smem + SMEM_RUNTIME);
++	return 0;
++}
++
++/* the AP's answer in the SRAM: ap_query_md_feature (version 2.1) */
++static void write_ap_query(struct ccci_md *md)
++{
++	void __iomem *s = md->ccif_ap + CCIF_SRAM;
++	u32 w[39] = { 0 };
++	int i;
++
++	w[0] = AP_QUERY_PATTERN;
++	/* feature 1, mask 0 and version 1: the MPU size is the whole region */
++	w[1] = 0x1000;
++	w[17] = 2;			/* multiple MPU regions */
++	w[18] = smem_md(SMEM_RUNTIME);
++	w[19] = SMEM_RUNTIME_AP_SIZE;
++	w[20] = smem_md(SMEM_RUNTIME) + SMEM_RUNTIME_AP_SIZE;
++	w[21] = 0x800;
++	w[22] = SMEM_MD_BASE;
++	w[23] = md->smem_md_size;
++	w[24] = SMEM_MD_CACHED_BASE;
++	w[25] = md->csmem_size;
++	w[38] = AP_QUERY_PATTERN;
++
++	/* the header: control channel, the length, MD_INIT_CHK_ID */
++	writel(0, s + SRAM_AP_HDR);
++	writel(CCCI_HDR_LEN + sizeof(w), s + SRAM_AP_HDR + 4);
++	writel(CH_CONTROL_TX, s + SRAM_AP_HDR + 8);
++	writel(MD_INIT_CHK_ID, s + SRAM_AP_HDR + 12);
++	for (i = 0; i < ARRAY_SIZE(w); i++)
++		writel(w[i], s + SRAM_AP_QUERY + 4 * i);
++}
++
++static void write_dbm_guards(struct ccci_md *md)
++{
++	__le32 *g = (__le32 *)(md->smem + SMEM_DBM);
++	int i, n = SMEM_DBM_DATA / 4;
++
++	g[0] = g[1] = cpu_to_le32(0x44444444);
++	for (i = 0; i < n; i++)
++		g[2 + i] = 0;
++	g[2 + n] = g[3 + n] = cpu_to_le32(0x44444444);
++}
++
++void ccci_hs1_work(struct work_struct *work)
++{
++	struct ccci_md *md = container_of(work, struct ccci_md, hs1_work);
++	void __iomem *s = md->ccif_ap + CCIF_SRAM;
++	u32 hdr[4], *q = (u32 *)md->md_query;
++	int i, ret;
++
++	if (ccci_get_state(md) != MD_STATE_BOOT_HS1) {
++		dev_warn(md->dev, "SRAM channel in state %d\n", ccci_get_state(md));
++		return;
++	}
++	for (i = 0; i < 4; i++)
++		hdr[i] = readl(s + SRAM_MD_HDR + 4 * i);
++	for (i = 0; i < sizeof(md->md_query) / 4; i++)
++		q[i] = readl(s + SRAM_MD_QUERY + 4 * i);
++	dev_info(md->dev, "HS1: %08x %08x %08x %08x\n", hdr[0], hdr[1], hdr[2], hdr[3]);
++	print_hex_dump(KERN_INFO, "ccci: MD features: ", DUMP_PREFIX_OFFSET, 16, 1,
++		       md->md_query + 4, FEATURE_COUNT, false);
++	if (hdr[3] != MD_INIT_CHK_ID || q[0] != MD_QUERY_PATTERN ||
++	    get_unaligned_le32(md->md_query + 4 + FEATURE_COUNT) != MD_QUERY_PATTERN) {
++		dev_err(md->dev, "HS1: not a feature query\n");
++		ccci_set_state(md, MD_STATE_EXCEPTION);
++		return;
++	}
++	ret = build_runtime_data(md, md->md_query + 4);
++	if (ret) {
++		dev_err(md->dev, "runtime data: %d\n", ret);
++		ccci_set_state(md, MD_STATE_EXCEPTION);
++		return;
++	}
++	/* the secure part of the region is told to the MD in the MPU size */
++	md->smem_md_size = md->smem_size + ccci_sec_smem_size(md);
++	write_ap_query(md);
++	write_dbm_guards(md);
++	wmb();
++	ccci_set_state(md, MD_STATE_BOOT_HS2);
++	ccci_ccif_kick(md, CCIF_CH_SRAM);
++	dev_info(md->dev, "runtime data sent (%u bytes), waiting for HS2\n", md->rt_len);
++}
++
++/* ---- exceptions ---- */
++
++void ccci_ee_work(struct work_struct *work)
++{
++	struct ccci_md *md = container_of(work, struct ccci_md, ee_work);
++	unsigned long flags, ch;
++
++	spin_lock_irqsave(&md->state_lock, flags);
++	ch = md->ccif_pending;
++	md->ccif_pending = 0;
++	spin_unlock_irqrestore(&md->state_lock, flags);
++
++	if (ch & BIT(CCIF_CH_EX_INIT)) {
++		dev_err(md->dev, "the MD reports an exception\n");
++		ccci_set_state(md, MD_STATE_EXCEPTION);
++		ccci_ccif_kick(md, CCIF_CH_EX_INIT);
++	}
++	if (ch & BIT(CCIF_CH_EX_INIT_DONE))
++		dev_info(md->dev, "exception: the MD wrote its information\n");
++	if (ch & BIT(CCIF_CH_EX_CLEARQ_DONE)) {
++		/* from here on the exception rings carry the MD's report */
++		ccci_rings_select(md, RING_EXCEPTION);
++		ccci_ccif_kick(md, CCIF_CH_EX_INIT_DONE);
++		ccci_kick_rx(md);
++		dev_info(md->dev, "exception: switched to the exception rings\n");
++	}
++	if (ch & BIT(CCIF_CH_EX_ALLQ_RESET))
++		dev_info(md->dev, "exception: the MD reset its queues\n");
++	if (ch & BIT(CCIF_CH_SEQ_ERROR))
++		dev_err(md->dev, "the MD saw a sequence error\n");
++	ch &= ~(BIT(CCIF_CH_EX_INIT) | BIT(CCIF_CH_EX_INIT_DONE) | BIT(CCIF_CH_EX_CLEARQ_DONE) |
++		BIT(CCIF_CH_EX_ALLQ_RESET) | BIT(CCIF_CH_SEQ_ERROR));
++	if (ch)
++		dev_warn(md->dev, "CCIF channels %#lx\n", ch);
++}
+diff --git a/drivers/soc/mediatek/ccci/cldma.c b/drivers/soc/mediatek/ccci/cldma.c
+new file mode 100644
+index 000000000..c59992acb
+--- /dev/null
++++ b/drivers/soc/mediatek/ccci/cldma.c
+@@ -0,0 +1,362 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The CLDMA's receive side: the MD's downlink to the AP.
++ *
++ * On this modem generation everything but the network devices goes over
++ * CCIF; the CLDMA carries the MD's IP traffic to and from the AP. The MD
++ * still wants the AP's receive queue running from the start: its data
++ * path coprocessor holds downlink packets for the AP until the CLDMA's
++ * receive queue is started, and meanwhile raises CCIF channel 20 (a
++ * "peer wake-up") every 2 ms. Run 11 saw that from the first downlink
++ * after the RRC connection until the MD's assert.
++ *
++ * This file starts the one receive queue with a ring of buffers in
++ * coherent memory, takes what arrives, logs its shape (length, the LHIF
++ * header's interface id, IP version and protocol: no addresses, no
++ * payload) and gives the buffer back. There is no network device yet:
++ * the packets are dropped. The transmit queues are left alone.
++ *
++ * The hardware, as far as needed here: two register blocks, one in the
++ * always-on domain (the queue's start address, its status, the receive
++ * MTU, the receive interrupt mask) and one in the infra power domain
++ * (the start/resume commands, the interrupt status). A descriptor (GPD)
++ * is 16 bytes: flags (bit 0 owned by the hardware, bit 7 interrupt on
++ * completion), the allowed length, the next descriptor, the buffer, the
++ * received length and the high address bits. The receive interrupt
++ * status keeps one bit per queue in each byte (done, queue empty, error);
++ * the mask keeps them packed in the low bits.
++ */
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/platform_device.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++
++#include "ccci.h"
++
++/* the always-on block */
++#define AO_SO_CFG		0x400	/* bit 0: the receive DMA enabled */
++#define AO_SO_START_ADDR	0x404	/* queue 0's first descriptor */
++#define AO_SO_CUR_ADDR		0x408
++#define AO_SO_START_MSB		0x40c	/* address bits 35:32, 4 per queue */
++#define AO_SO_CUR_MSB		0x410
++#define AO_SO_STATUS		0x414	/* bit q: queue q is running */
++#define AO_DL_MTU		0x418
++#define AO_RX_MASK		0x800	/* packed: 1 = masked */
++#define AO_RX_UNMASK		0x804
++#define AO_RX_SETMASK		0x808
++
++/* the power-domain block */
++#define PD_TX_STATUS		0x800	/* L2 transmit status (not used: masked) */
++#define PD_TX_SETMASK		0x80c
++#define PD_TX_L3_SETMASK0	0x828
++#define PD_TX_L3_SETMASK1	0x82c
++#define PD_SO_ERROR		0x400
++#define PD_SO_START		0x404
++#define PD_SO_RESUME		0x408
++#define PD_SO_STOP		0x40c
++#define PD_RX_STATUS		0x830	/* L2: one byte per kind, a bit per queue */
++#define PD_RX_L3_STATUS0	0x838
++#define PD_RX_L3_STATUS1	0x83c
++#define PD_RX_L3_UNMASK0	0x848
++#define PD_RX_L3_UNMASK1	0x84c
++#define PD_IP_BUSY		0x860
++
++/* packed receive interrupt bits for queue 0 */
++#define RX_DONE			BIT(0)
++#define RX_EMPTY		BIT(1)
++#define RX_ERROR		BIT(2)
++
++#define GPD_HWO			BIT(0)
++#define GPD_IOC			BIT(7)
++
++#define RX_GPDS			64
++#define RX_BUF			3584	/* the MD's CCCI MTU plus its header room */
++#define RX_LOG_FIRST		40	/* packets logged one by one, then a sample */
++
++struct cldma_gpd {
++	u8 flags;
++	u8 rsv0;
++	__le16 allow_len;
++	__le32 next;
++	__le32 buf;
++	__le16 len;
++	u8 msb;		/* low nibble: buf bits 35:32, high nibble: next's */
++	u8 rsv1;
++} __packed;
++
++struct ccci_cldma {
++	struct ccci_md *md;
++	void __iomem *ao, *pd;
++	int irq;
++	struct cldma_gpd *gpd;
++	dma_addr_t gpd_dma;
++	u8 *buf;
++	dma_addr_t buf_dma;
++	unsigned int head;
++	bool running;
++	struct work_struct rx_work;
++	/* counters */
++	unsigned long irqs, tx_irqs, packets, bytes, errors, resumes, empties;
++	unsigned long by_netif[32];
++	unsigned long ipv4, ipv6, other;
++};
++
++/* the packed L2 bits from the per-byte layout, and back */
++static u32 rx_pack(u32 raw)
++{
++	u32 v = 0;
++	int i;
++
++	for (i = 0; i < 4; i++)
++		v |= ((raw >> (8 * i)) & 1) << i;
++	return v;
++}
++
++static u32 rx_unpack(u32 packed)
++{
++	u32 v = 0;
++	int i;
++
++	for (i = 0; i < 4; i++)
++		v |= ((packed >> i) & 1) << (8 * i);
++	return v;
++}
++
++/*
++ * The mask is a register pair here: a bit is enabled when it is set in
++ * UNMASK and clear in SETMASK, and masked the other way round.
++ */
++static void rx_irq_enable(struct ccci_cldma *c, u32 bits)
++{
++	writel(readl(c->ao + AO_RX_SETMASK) & ~bits, c->ao + AO_RX_SETMASK);
++	writel(bits, c->ao + AO_RX_UNMASK);
++}
++
++static void rx_irq_disable(struct ccci_cldma *c, u32 bits)
++{
++	writel(readl(c->ao + AO_RX_UNMASK) & ~bits, c->ao + AO_RX_UNMASK);
++	writel(bits, c->ao + AO_RX_SETMASK);
++	readl(c->ao + AO_RX_SETMASK);
++}
++
++static void gpd_arm(struct ccci_cldma *c, unsigned int i)
++{
++	struct cldma_gpd *g = &c->gpd[i];
++	dma_addr_t b = c->buf_dma + (dma_addr_t)i * RX_BUF;
++	dma_addr_t n = c->gpd_dma + (dma_addr_t)((i + 1) % RX_GPDS) * sizeof(*g);
++
++	g->allow_len = cpu_to_le16(RX_BUF);
++	g->buf = cpu_to_le32(lower_32_bits(b));
++	g->next = cpu_to_le32(lower_32_bits(n));
++	g->msb = (upper_32_bits(b) & 0xf) | ((upper_32_bits(n) & 0xf) << 4);
++	g->len = 0;
++	/* the hardware may take it once the flags say so */
++	dma_wmb();
++	WRITE_ONCE(g->flags, GPD_IOC | GPD_HWO);
++}
++
++/* what came: its shape only */
++static void rx_one(struct ccci_cldma *c, const u8 *p, unsigned int len)
++{
++	unsigned int netif = len >= 4 ? p[3] & 0x1f : 0, type = len >= 4 ? p[3] >> 5 : 0;
++	unsigned int ver = len > 4 ? p[4] >> 4 : 0, proto = 0;
++
++	c->packets++;
++	c->bytes += len;
++	c->by_netif[netif]++;
++	if (ver == 4 && len >= 4 + 20) {
++		c->ipv4++;
++		proto = p[4 + 9];
++	} else if (ver == 6 && len >= 4 + 40) {
++		c->ipv6++;
++		proto = p[4 + 6];
++	} else {
++		c->other++;
++	}
++	if (c->packets <= RX_LOG_FIRST || !(c->packets % 256))
++		dev_info(c->md->dev,
++			 "cldma rx %lu: %u bytes, netif %u type %u, IPv%u protocol %u\n",
++			 c->packets, len, netif, type, ver, proto);
++}
++
++static void cldma_rx_work(struct work_struct *work)
++{
++	struct ccci_cldma *c = container_of(work, struct ccci_cldma, rx_work);
++	int budget = RX_GPDS;
++
++	while (budget--) {
++		struct cldma_gpd *g = &c->gpd[c->head];
++		unsigned int len;
++
++		if (READ_ONCE(g->flags) & GPD_HWO)
++			break;
++		dma_rmb();
++		len = min_t(unsigned int, le16_to_cpu(g->len), RX_BUF);
++		rx_one(c, c->buf + (size_t)c->head * RX_BUF, len);
++		gpd_arm(c, c->head);
++		c->head = (c->head + 1) % RX_GPDS;
++	}
++	/* a queue that ran dry stops: resume it now that it has buffers */
++	if (c->running && !(readl(c->ao + AO_SO_STATUS) & BIT(0))) {
++		c->resumes++;
++		writel(BIT(0), c->pd + PD_SO_RESUME);
++		readl(c->pd + PD_SO_RESUME);
++	}
++	if (c->running)
++		rx_irq_enable(c, RX_DONE | RX_EMPTY);
++}
++
++static irqreturn_t cldma_irq(int irq, void *data)
++{
++	struct ccci_cldma *c = data;
++	u32 raw = readl(c->pd + PD_RX_STATUS);
++	u32 st = rx_pack(raw) & ~readl(c->ao + AO_RX_MASK);
++	u32 tx = readl(c->pd + PD_TX_STATUS);
++
++	/* the transmit side shares the line; it is masked, but never let it stick */
++	if (tx) {
++		c->tx_irqs++;
++		writel(tx, c->pd + PD_TX_STATUS);
++	}
++	if (!st)
++		return tx ? IRQ_HANDLED : IRQ_NONE;
++	c->irqs++;
++	writel(rx_unpack(st), c->pd + PD_RX_STATUS);
++	/* the busy flag that woke the CPU */
++	writel(readl(c->pd + PD_IP_BUSY), c->pd + PD_IP_BUSY);
++	if (st & RX_ERROR) {
++		c->errors++;
++		dev_err_ratelimited(c->md->dev, "cldma rx error: L3 %#x %#x, SO error %#x\n",
++				    readl(c->pd + PD_RX_L3_STATUS0),
++				    readl(c->pd + PD_RX_L3_STATUS1),
++				    readl(c->pd + PD_SO_ERROR));
++	}
++	if (st & RX_EMPTY)
++		c->empties++;
++	if (st & (RX_DONE | RX_EMPTY)) {
++		rx_irq_disable(c, RX_DONE | RX_EMPTY);
++		queue_work(c->md->wq, &c->rx_work);
++	}
++	return IRQ_HANDLED;
++}
++
++int ccci_cldma_probe(struct ccci_md *md, struct platform_device *pdev)
++{
++	struct device *dev = md->dev;
++	struct resource *ao, *pd;
++	struct ccci_cldma *c;
++	int ret;
++
++	ao = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cldma-ao");
++	pd = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cldma-pd");
++	if (!ao || !pd) {
++		dev_info(dev, "no CLDMA in the DT: the MD's downlink stays stopped\n");
++		return 0;
++	}
++	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->md = md;
++	c->ao = devm_ioremap(dev, ao->start, resource_size(ao));
++	c->pd = devm_ioremap(dev, pd->start, resource_size(pd));
++	if (!c->ao || !c->pd)
++		return -ENOMEM;
++	c->irq = platform_get_irq_byname(pdev, "cldma");
++	if (c->irq < 0)
++		return c->irq;
++
++	/* the descriptors' and buffers' addresses below 4 GiB: no high bits */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	c->gpd = dmam_alloc_coherent(dev, RX_GPDS * sizeof(*c->gpd), &c->gpd_dma, GFP_KERNEL);
++	c->buf = dmam_alloc_coherent(dev, (size_t)RX_GPDS * RX_BUF, &c->buf_dma, GFP_KERNEL);
++	if (!c->gpd || !c->buf)
++		return -ENOMEM;
++	INIT_WORK(&c->rx_work, cldma_rx_work);
++	ret = devm_request_irq(dev, c->irq, cldma_irq, IRQF_NO_AUTOEN, "cldma", c);
++	if (ret)
++		return ret;
++	md->cldma = c;
++	return 0;
++}
++
++/*
++ * After the CLDMA's resets and with its clock on, before the MD runs (as
++ * 4.19 does when it waits for HS1).
++ */
++void ccci_cldma_start(struct ccci_md *md)
++{
++	struct ccci_cldma *c = md->cldma;
++	unsigned int i;
++	u32 v;
++
++	if (!c || c->running)
++		return;
++	memset(c->gpd, 0, RX_GPDS * sizeof(*c->gpd));
++	for (i = 0; i < RX_GPDS; i++)
++		gpd_arm(c, i);
++	c->head = 0;
++
++	writel(RX_BUF, c->ao + AO_DL_MTU);
++	writel(readl(c->ao + AO_SO_CFG) | BIT(0), c->ao + AO_SO_CFG);
++	writel(lower_32_bits(c->gpd_dma), c->ao + AO_SO_START_ADDR);
++	v = readl(c->ao + AO_SO_START_MSB) & ~0xfu;
++	writel(v | (upper_32_bits(c->gpd_dma) & 0xf), c->ao + AO_SO_START_MSB);
++	wmb();
++	writel(BIT(0), c->pd + PD_SO_START);
++	readl(c->pd + PD_SO_START);
++	c->running = true;
++
++	/* nothing is sent on the CLDMA: its transmit interrupts stay masked */
++	writel(~0u, c->pd + PD_TX_SETMASK);
++	writel(~0u, c->pd + PD_TX_L3_SETMASK0);
++	writel(~0u, c->pd + PD_TX_L3_SETMASK1);
++	rx_irq_enable(c, RX_DONE | RX_EMPTY | RX_ERROR);
++	writel(~0u, c->pd + PD_RX_L3_UNMASK0);
++	writel(~0u, c->pd + PD_RX_L3_UNMASK1);
++	enable_irq(c->irq);
++	dev_info(md->dev, "cldma: receive queue started, %d buffers of %d bytes, status %#x\n",
++		 RX_GPDS, RX_BUF, readl(c->ao + AO_SO_STATUS));
++}
++
++void ccci_cldma_stop(struct ccci_md *md)
++{
++	struct ccci_cldma *c = md->cldma;
++
++	if (!c || !c->running)
++		return;
++	c->running = false;
++	disable_irq(c->irq);
++	writel(BIT(0), c->pd + PD_SO_STOP);
++	readl(c->pd + PD_SO_STOP);
++	cancel_work_sync(&c->rx_work);
++	dev_info(md->dev, "cldma: stopped after %lu packets\n", c->packets);
++}
++
++void ccci_cldma_show(struct ccci_md *md, struct seq_file *s)
++{
++	struct ccci_cldma *c = md->cldma;
++	int i;
++
++	if (!c) {
++		seq_puts(s, "cldma: not in the DT\n");
++		return;
++	}
++	seq_printf(s, "cldma: running %d, irqs %lu (transmit %lu), packets %lu (%lu bytes), errors %lu, empty %lu, resumes %lu\n",
++		   c->running, c->irqs, c->tx_irqs, c->packets, c->bytes, c->errors, c->empties, c->resumes);
++	seq_printf(s, "cldma: IPv4 %lu, IPv6 %lu, other %lu; by netif:", c->ipv4, c->ipv6, c->other);
++	for (i = 0; i < 32; i++)
++		if (c->by_netif[i])
++			seq_printf(s, " %d:%lu", i, c->by_netif[i]);
++	seq_putc(s, '\n');
++	if (md->powered)
++		seq_printf(s, "cldma: SO cfg %#x status %#x cur %#x, mask %#x, L2 %#x, SO error %#x\n",
++			   readl(c->ao + AO_SO_CFG), readl(c->ao + AO_SO_STATUS),
++			   readl(c->ao + AO_SO_CUR_ADDR), readl(c->ao + AO_RX_MASK),
++			   readl(c->pd + PD_RX_STATUS), readl(c->pd + PD_SO_ERROR));
++}
+diff --git a/drivers/soc/mediatek/ccci/core.c b/drivers/soc/mediatek/ccci/core.c
+new file mode 100644
+index 000000000..67b421cff
+--- /dev/null
++++ b/drivers/soc/mediatek/ccci/core.c
+@@ -0,0 +1,2032 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek CCCI on the MT6768: the AP's side of the SoC's modem (MD1)
++ *
++ * MD1 is a CPU of its own with its own memory and registers. Before the
++ * kernel starts, MediaTek's LK has done most of the work of bringing it
++ * up: it loads the modem's image (md1img) from the eMMC into the MD's
++ * region of DRAM (0x66000000, the MD's address 0) and has the secure
++ * world check it, sets the EMI MPU so that the AP and the MD each see
++ * only what they should, maps the MD's banks (its 0x40000000 onto
++ * 0x62000000, its 0x46000000 onto 0x76000000) and leaves the kernel a
++ * list of tags at 0x9fff0000 that say what it did. MD1 itself is left
++ * powered off.
++ *
++ * What is left for the kernel, done here when user space asks
++ * (CCCI_IOC_DO_START_MD, as Samsung's kernel did it for its ccci_mdinit):
++ *
++ *  1. the shared memory prepared: cleared, the CCB control region
++ *     filled, the CCIF ring buffers built;
++ *  2. CCIF (the mailboxes between AP and MD) reset;
++ *  3. MD1 powered: its clock mode in TOPCKGEN, its power domain in the
++ *     SPM, the bus protection between AP and MD released;
++ *  4. while the AP may still reach the MD's registers: the MD's PLLs set
++ *     up and its watchdog stopped;
++ *  5. the MD let go (its boot vector enabled) and the AP's path into the
++ *     MD closed again: from here on any access to 0x20000000-0x2fffffff
++ *     hangs the bus;
++ *  6. the handshake: the MD raises the SRAM channel with its feature
++ *     query (HS1), the AP answers with the runtime data in shared memory
++ *     and its own query in the SRAM, and the MD, once it has read its
++ *     NVRAM over ccci_fs, says it is ready on the control channel (HS2).
++ *
++ * The power domain is switched here rather than through genpd: the MD's
++ * sequence differs from the SPM's usual one (reset held while powering,
++ * the SRAM on before the isolation is released, two extra SPM bits), and
++ * the MD is its only user.
++ *
++ * The register values of steps 3 to 5 are those Samsung's kernel wrote,
++ * as its boot log of this phone records them.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kobject.h>
++#include <linux/math64.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/device.h>
++#include <linux/rfkill.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/suspend.h>
++#include <linux/sysfs.h>
++#include <linux/unaligned.h>
++
++#include "ccci.h"
++
++/* TOPCKGEN */
++#define TOP_CLK_MODE			0x000
++#define  TOP_MD_CLK_GATED		(BIT(8) | BIT(9))
++
++/* APMIXEDSYS */
++#define AP_PLL_CON0			0x000
++#define  AP_PLL_26M_LPF			BIT(1)
++
++/* SPM */
++#define SPM_PWR_STATUS			0x180
++#define SPM_PWR_STATUS_2ND		0x184
++#define  PWR_STATUS_MD1			BIT(0)
++#define SPM_MD1_PWR_CON			0x320
++#define  PWR_RST_B			BIT(0)
++#define  PWR_ISO			BIT(1)
++#define  PWR_ON				BIT(2)
++#define  PWR_ON_2ND			BIT(3)
++#define  PWR_CLK_DIS			BIT(4)
++#define  MD1_SRAM_PDN			BIT(8)
++#define SPM_MD_SRAM_ISO_CON		0x394
++#define SPM_MD_EXTRA_PWR_CON		0x398
++
++/* INFRACFG_AO */
++#define INFRA_RST0_AO			0x140
++#define INFRA_RST1_AO			0x144
++#define  INFRA_RST_AO_CLDMA		BIT(6)
++#define INFRA_RST0_PD			0x150
++#define INFRA_RST1_PD			0x154
++#define  INFRA_RST_PD_CLDMA		BIT(2)
++#define INFRA_PROT_STA			0x228
++#define INFRA_PROT_SET			0x2a0
++#define INFRA_PROT_CLR			0x2a4
++#define  PROT_PERI2MD			BIT(7)	/* the AP's path into the MD */
++#define  PROT_MD1			(BIT(3) | BIT(4))
++#define INFRA_PROT1_STA			0x258
++#define INFRA_PROT1_SET			0x2a8
++#define INFRA_PROT1_CLR			0x2ac
++#define  PROT1_MD2PERI			BIT(6)	/* the MD's path into the AP */
++#define INFRA_AP2MD_DUMMY		0x370
++#define  AP2MD_DUMMY_MD_GO		BIT(0)
++#define INFRA_MD_SRCCLKENA		0xf0c
++#define  MD_SRCCLKENA_ON		0x21	/* Samsung's value for a running MD */
++
++/* the MD's registers, reachable between power-on and let-go */
++#define MD_BOOT_VECTOR_EN		0x24
++#define MD_RGU_WDT_MODE			0x00
++#define  MD_WDT_OFF			0x55000030
++#define MD_PLL_DONE_MAGIC		0x62930000
++
++/* the secure world's CCCI service */
++#define MTK_SIP_CCCI_CONTROL		0xc2000505
++#define  CCCI_UPDATE_MD_SEC_SMEM	10
++
++#define SMEM_AP_SIZE			0x900000	/* the rest is secure */
++
++/* CCIF2 (AP and SCP): its SRAM tells SCP where its share with the MD is */
++#define CCIF2_SRAM			0x100
++#define SCP_SMEM_KEY			0x5343505f534d454dULL	/* "SCP_SMEM" */
++
++/*
++ * The MT6358's bucks for the MD (0.5 V + 6.25 mV per step): VMODEM, and
++ * VCORE for the logs. DBG0 reads what the buck puts out, ELR0 is its
++ * setting, DBG1 bit 0 says it is on.
++ */
++#define MT6358_VCORE_DBG0		0x149e
++#define MT6358_VMODEM_CON1		0x158a	/* the sleep voltage */
++#define MT6358_VMODEM_DBG0		0x159e
++#define MT6358_VMODEM_DBG1		0x15a0
++#define MT6358_VMODEM_ELR0		0x15a6
++#define  MT6358_VOSEL_MASK		0x7f
++#define MT6358_DCXO_CW23		0x07be
++#define  DCXO_XO_BB_LPM_CEL		BIT(0)
++#define VOSEL_UV(v)			(500000 + 6250 * (v))
++
++/*
++ * The MT6358's LDOs of the MD's RF: the front end (VFE28) and the
++ * transceiver (VRF18, VRF12). Each has its software enable (CON0 bit 0),
++ * the owners that may switch it (OP_EN: bit 0 software, bit 1 + n the
++ * PMIC's SRCLKEN_IN n), what each hardware owner does (OP_CFG bit 1 + n:
++ * 0 on/off, 1 normal/low power) and the state it is in (CON1 bit 15).
++ * LK leaves all three to software alone, off. Samsung's kernel, in its
++ * PMIC's low-power setup at boot, also gave them to SRCLKEN_IN1, the MD's
++ * request line, as on/off: on whenever the MD asks for its RF. VSIM1 and
++ * VPA (the PA's buck) are only watched; the MD switches them itself.
++ */
++struct md_supply_regs {
++	const char *name;
++	u16 con0, op_en, op_cfg, status;
++	u16 status_bit;
++};
++
++static const struct md_supply_regs md_rf_ldos[] = {
++	{ "VFE28", 0x1c08, 0x1c0a, 0x1c10, 0x1c16, BIT(15) },
++	{ "VRF18", 0x1c1c, 0x1c1e, 0x1c24, 0x1c2a, BIT(15) },
++	{ "VRF12", 0x1c30, 0x1c32, 0x1c38, 0x1c3e, BIT(15) },
++};
++
++static const struct md_supply_regs md_watched[] = {
++	{ "VSIM1", 0x1d48, 0x1d4a, 0x1d50, 0x1d56, BIT(15) },
++	{ "VSIM2", 0x1d5c, 0x1d5e, 0, 0x1d6a, BIT(15) },
++	{ "VPA", 0x1788, 0, 0, 0x1794, BIT(0) },
++};
++
++#define LDO_OP_SRCLKEN1			BIT(2)
++
++/*
++ * VPA, the PA's buck (0.5 V + 50 mV per step): its setting (CON1), what
++ * it puts out (DBG0), and its level control (DLC_CON2: bit 0 the level
++ * map on, 10:8 the level asked for, 14:12 the level it runs at), and the
++ * DCXO's coarse trim (CW04 7:0, which the MD's frequency control moves).
++ * Read while VPA is on, to see the voltage the MD gives the PA.
++ */
++#define MT6358_VPA_CON1			0x178a
++#define MT6358_VPA_DBG0			0x1792
++#define MT6358_VPA_DLC_CON2		0x179c
++#define  MT6358_VPA_VOSEL_MASK		0x3f
++#define VPA_VOSEL_MV(v)			(500 + 50 * (v))
++#define MT6358_DCXO_CW04		0x0794
++
++/*
++ * The pins' input levels (GPIO DIN, one bit per pin), for the MD's RF
++ * pins: BPI_BUS0-15, the BSI and MIPI (RFFE) lines, BPI_PA_VM0/1 (GPIO
++ * 52-80) and BSI_EN/CK (167, 168). Read whatever mode a pin is in.
++ */
++#define GPIO_DIN_32			0x10	/* pins 32-63, from gpio-din */
++#define GPIO_DIN_64			0x20	/* pins 64-95 */
++#define GPIO_DIN_160			0x50	/* pins 160-179 */
++#define RF_PINS_32			GENMASK(31, 20)	/* 52-63 */
++#define RF_PINS_64			GENMASK(16, 0)	/* 64-80 */
++#define RF_PINS_160			GENMASK(8, 7)	/* 167, 168 */
++
++/*
++ * The RF pins' activity in bursts of back-to-back reads of their input
++ * levels: the BSI (transceiver) and MIPI RFFE (PA, switches, tuner)
++ * buses run at tens of MHz in transfers of a few microseconds, which the
++ * 20 ms sampler never sees; some thousands of reads in a row (a few
++ * hundred ns each) catch their edges. A pin's count is the edges seen,
++ * not its clock cycles. Index: pins 52-80, then 167 and 168.
++ */
++#define PIN_PROBE_READS			4000
++#define RF_PIN_COUNT			31
++
++struct pin_activity {
++	u32 bursts;
++	u64 ns;
++	u32 edges[RF_PIN_COUNT];
++};
++
++static unsigned int rf_pin_number(int i)
++{
++	return i < 29 ? 52 + i : 167 + i - 29;
++}
++
++static void pin_edges(u32 x, int first_bit, int first_index, u32 *edges)
++{
++	while (x) {
++		int b = __ffs(x);
++
++		edges[first_index + b - first_bit]++;
++		x &= x - 1;
++	}
++}
++
++/* one burst; adds its edges to both sums (this burst's and the run's) */
++static void pin_burst(struct ccci_md *md, struct pin_activity *burst,
++		      struct pin_activity *sum)
++{
++	void __iomem *din = md->gpio_din;
++	u32 p32, p64, p160, q32, q64, q160;
++	ktime_t t0 = ktime_get();
++	u64 ns;
++	int i;
++
++	memset(burst, 0, sizeof(*burst));
++	p32 = readl(din + GPIO_DIN_32);
++	p64 = readl(din + GPIO_DIN_64);
++	p160 = readl(din + GPIO_DIN_160);
++	for (i = 0; i < PIN_PROBE_READS; i++) {
++		q32 = readl(din + GPIO_DIN_32);
++		q64 = readl(din + GPIO_DIN_64);
++		q160 = readl(din + GPIO_DIN_160);
++		pin_edges((q32 ^ p32) & RF_PINS_32, 20, 0, burst->edges);
++		pin_edges((q64 ^ p64) & RF_PINS_64, 0, 12, burst->edges);
++		pin_edges((q160 ^ p160) & RF_PINS_160, 7, 29, burst->edges);
++		p32 = q32;
++		p64 = q64;
++		p160 = q160;
++	}
++	ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
++	burst->bursts = 1;
++	burst->ns = ns;
++	sum->bursts++;
++	sum->ns += ns;
++	for (i = 0; i < RF_PIN_COUNT; i++)
++		sum->edges[i] += burst->edges[i];
++}
++
++static void log_pin_activity(struct ccci_md *md, const char *when,
++			     const struct pin_activity *a)
++{
++	char buf[256];
++	int i, len = 0;
++
++	for (i = 0; i < RF_PIN_COUNT; i++)
++		if (a->edges[i])
++			len += scnprintf(buf + len, sizeof(buf) - len, " %u:%u",
++					 rf_pin_number(i), a->edges[i]);
++	dev_info(md->dev, "pin edges %s, %u bursts of %u reads in %llu us:%s\n",
++		 when, a->bursts, PIN_PROBE_READS, div_u64(a->ns, 1000),
++		 len ? buf : " none");
++}
++
++/*
++ * When the MD transmits, in time: 40 ms of back-to-back reads of the RF
++ * pins (about a microsecond apart), in 0.5 ms bins, one character each:
++ * T while GPIO71 (BPI_BUS5, which goes high only while VPA is on: a TX
++ * line of the PA or the antenna switch) is high, m for RFFE edges (PA and
++ * switch programming), b for BSI edges (the transceiver), p for edges of
++ * the other BPI lines, . for none; and GPIO71's high pulses, start+width
++ * in microseconds. LTE sends in 1 ms subframes: a PRACH preamble is an
++ * isolated pulse at a RACH occasion; uplink HARQ retransmissions (data
++ * the eNB did not decode) come 8 ms apart; a working connection shows
++ * its PUCCH/SRS periods and grants.
++ */
++#define TXT_US				40000
++#define TXT_BIN_US			500
++#define TXT_BINS			(TXT_US / TXT_BIN_US)
++#define TXT_PULSES			24
++#define TXT_PIN71			BIT(71 - 64)		/* in GPIO_DIN_64 */
++#define TXT_RFFE_32			GENMASK(31, 29)		/* 61-63 */
++#define TXT_RFFE_64			GENMASK(4, 0)		/* 64-68 */
++#define TXT_BSI_32			GENMASK(28, 27)		/* 59, 60 */
++#define TXT_BPI_32			GENMASK(25, 23)		/* 55-57 */
++#define TXT_BPI_64			BIT(74 - 64)
++
++static void tx_timeline(struct ccci_md *md, const char *when)
++{
++	void __iomem *din = md->gpio_din;
++	char line[TXT_BINS + 1], pulses[TXT_PULSES * 14 + 8];
++	u8 bin[TXT_BINS];
++	unsigned int n = 0, highs = 0, reads = 0, i;
++	u32 p32, p64, q32, q64, d32, d64;
++	u64 t0, t, rise = 0;
++	bool high;
++	int len = 0;
++
++	memset(bin, 0, sizeof(bin));
++	p32 = readl(din + GPIO_DIN_32);
++	p64 = readl(din + GPIO_DIN_64);
++	high = p64 & TXT_PIN71;
++	t0 = ktime_get_ns();
++	for (;;) {
++		t = ktime_get_ns() - t0;
++		if (t >= TXT_US * 1000ULL)
++			break;
++		q32 = readl(din + GPIO_DIN_32);
++		q64 = readl(din + GPIO_DIN_64);
++		reads++;
++		i = div_u64(t, TXT_BIN_US * 1000);
++		d32 = q32 ^ p32;
++		d64 = q64 ^ p64;
++		if (q64 & TXT_PIN71)
++			bin[i] |= 1;
++		if ((d32 & TXT_RFFE_32) || (d64 & TXT_RFFE_64))
++			bin[i] |= 2;
++		if (d32 & TXT_BSI_32)
++			bin[i] |= 4;
++		if ((d32 & TXT_BPI_32) || (d64 & TXT_BPI_64))
++			bin[i] |= 8;
++		if (!high && (q64 & TXT_PIN71)) {
++			rise = t;
++			high = true;
++		} else if (high && !(q64 & TXT_PIN71)) {
++			if (n < TXT_PULSES)
++				len += scnprintf(pulses + len, sizeof(pulses) - len, " %llu+%llu",
++						 div_u64(rise, 1000), div_u64(t - rise, 1000));
++			n++;
++			highs++;
++			high = false;
++		}
++		p32 = q32;
++		p64 = q64;
++	}
++	if (high && n < TXT_PULSES)
++		len += scnprintf(pulses + len, sizeof(pulses) - len, " %llu+%llu(on)",
++				 div_u64(rise, 1000), div_u64(t - rise, 1000));
++	for (i = 0; i < TXT_BINS; i++)
++		line[i] = bin[i] & 1 ? 'T' : bin[i] & 2 ? 'm' : bin[i] & 4 ? 'b' :
++			  bin[i] & 8 ? 'p' : '.';
++	line[TXT_BINS] = 0;
++	dev_info(md->dev, "tx timeline %s, %u reads: %s; GPIO71 high %u times:%s\n",
++		 when, reads, line, highs, len ? pulses : " none");
++}
++
++/*
++ * The SPM's DVFS side: its firmware (PCM) runs while PCM_REG15 is not 0;
++ * the MD asks it for DVFS through MD2SPM_DVFS_CON and its command slots
++ * in SLEEP_REG_MD (0x1000f000). Samsung's kernel had the secure world
++ * start that firmware at its boot (the DVFSRC driver); LK does not.
++ */
++#define SPM_PCM_REG15_DATA		0x13c
++#define SPM_SPM2MD_DVFS_CON		0x438
++#define SPM_MD2SPM_DVFS_CON		0x43c
++#define SPM_SW_FLAG			0x600
++#define SPM_DVS_LEVEL			0x6b4
++#define MTK_SIP_SPM_VCOREFS_ARGS	0xc2000226
++#define  VCOREFS_SMC_INIT		0
++#define  VCOREFS_SMC_GO			1
++/* run the common scenario, VCORE's DVS and DFS off: only the MD's DVFS */
++#define SPM_VCOREFS_FLAGS		(BIT(10) | BIT(3) | BIT(4))
++/* VMODEM at a start when LK left it at 0 (0.5 V): 0.8 V */
++#define VMODEM_DEFAULT_VOSEL		0x30
++
++static const char * const md_image_types[] = {
++	"invalid", "2g", "3g", "wg", "tg", "lwg", "ltg", "sglte", "ultg",
++	"ulwg", "ulwtg", "ulwcg", "ulwctg", "unlwtg", "unlwctg",
++};
++
++/* ---- the state ---- */
++
++enum ccci_md_state ccci_get_state(struct ccci_md *md)
++{
++	return READ_ONCE(md->state);
++}
++
++void ccci_set_state(struct ccci_md *md, enum ccci_md_state state)
++{
++	unsigned long flags;
++	enum ccci_md_state old;
++
++	spin_lock_irqsave(&md->state_lock, flags);
++	old = md->state;
++	WRITE_ONCE(md->state, state);
++	spin_unlock_irqrestore(&md->state_lock, flags);
++	if (old == state)
++		return;
++	dev_info(md->dev, "state %d -> %d\n", old, state);
++	ccci_ports_state_changed(md, state);
++	if (md->kobj)
++		sysfs_notify(md->kobj, NULL, "boot");
++}
++
++/* the state for CCCI_IOC_GET_MD_STATE: invalid, booting, ready, exception */
++int ccci_user_state(struct ccci_md *md)
++{
++	switch (ccci_get_state(md)) {
++	case MD_STATE_BOOT_HS1:
++	case MD_STATE_BOOT_HS2:
++		return 1;
++	case MD_STATE_READY:
++		return 2;
++	case MD_STATE_EXCEPTION:
++		return 3;
++	default:
++		return 0;
++	}
++}
++
++/*
++ * The size of the secure part of the shared memory, which the AP may not
++ * touch. Asking also has the secure world update it for the MD.
++ */
++u32 ccci_sec_smem_size(struct ccci_md *md)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(MTK_SIP_CCCI_CONTROL, CCCI_UPDATE_MD_SEC_SMEM, 0, 0, 0, 0, 0, 0, &res);
++	if ((long)res.a0 < 0 || res.a0 > SZ_1M) {
++		dev_warn(md->dev, "secure shared memory: %ld\n", (long)res.a0);
++		return 0;
++	}
++	return res.a0;
++}
++
++/* ---- LK's tags ---- */
++
++static const struct ccci_lk_tag *find_tag(struct ccci_md *md, const char *name)
++{
++	int i;
++
++	for (i = 0; i < md->num_tags; i++)
++		if (!strcmp(md->tag[i].name, name))
++			return &md->tag[i];
++	return NULL;
++}
++
++static bool tag_u32(struct ccci_md *md, const char *name, u32 off, u32 *v)
++{
++	const struct ccci_lk_tag *t = find_tag(md, name);
++
++	if (!t || off + 4 > t->size)
++		return false;
++	*v = get_unaligned_le32(md->tags + t->off + off);
++	return true;
++}
++
++/*
++ * Each tag: a name of 64 bytes, then the offsets (from the area's start)
++ * of its data and of the next tag, and the data's size.
++ */
++static void parse_tags(struct ccci_md *md)
++{
++	u32 off = 0, v, n, i, type;
++	const struct ccci_lk_tag *t;
++
++	md->num_tags = 0;
++	while (md->num_tags < CCCI_MAX_TAGS && off + 76 <= md->tags_size) {
++		struct ccci_lk_tag *tag = &md->tag[md->num_tags];
++		u32 next;
++
++		memcpy(tag->name, md->tags + off, sizeof(tag->name));
++		tag->name[sizeof(tag->name) - 1] = 0;
++		if (!tag->name[0])
++			break;
++		tag->off = get_unaligned_le32(md->tags + off + 64);
++		tag->size = get_unaligned_le32(md->tags + off + 68);
++		next = get_unaligned_le32(md->tags + off + 72);
++		if (tag->off + tag->size > md->tags_size || tag->off + tag->size < tag->off)
++			break;
++		md->num_tags++;
++		if (next <= off || next >= md->tags_size)
++			break;
++		off = next;
++	}
++
++	/*
++	 * The layouts, as LK writes them on this phone (u64 addresses):
++	 *   md1img       u32 image size
++	 *   hdr_tbl_inf  u64 base, u32 region size, u32 ?, u32 ?, u32 image size
++	 *   smem_layout  u64 base, u32 AP-MD1 offset, u32 AP-MD1 size, ...
++	 *   ccb_info     u64 base, u64 size
++	 *   retrieveN    u64 base, u64 size: parts of the MD region the
++	 *                kernel may give back (not done)
++	 */
++	md->tags_ok = false;
++	if (!tag_u32(md, "md1img", 0, &md->img_size) || !md->img_size) {
++		dev_err(md->dev, "LK loaded no modem image\n");
++		return;
++	}
++	if (!tag_u32(md, "smem_layout", 0, &v) || v != lower_32_bits(md->smem_phys) ||
++	    !tag_u32(md, "smem_layout", 4, &v) || v != upper_32_bits(md->smem_phys) ||
++	    !tag_u32(md, "smem_layout", 8, &v) || v != 0 ||
++	    !tag_u32(md, "smem_layout", 12, &v) || v != SMEM_AP_SIZE) {
++		dev_err(md->dev, "LK's shared memory is not ours\n");
++		return;
++	}
++	if (!tag_u32(md, "ccb_info", 0, &v) || v != lower_32_bits(md->csmem_phys) ||
++	    !tag_u32(md, "ccb_info", 4, &v) || v != upper_32_bits(md->csmem_phys) ||
++	    !tag_u32(md, "ccb_info", 8, &v) || v != md->csmem_size) {
++		dev_err(md->dev, "LK's cacheable shared memory is not ours\n");
++		return;
++	}
++	if (!tag_u32(md, "hdr_tbl_inf", 0, &v) || v != lower_32_bits(md->img_phys) ||
++	    !tag_u32(md, "hdr_tbl_inf", 20, &v) || v != md->img_size)
++		dev_warn(md->dev, "LK's image table does not match the image\n");
++
++	/* md1_chk: MediaTek's check header of the image */
++	t = find_tag(md, "md1_chk");
++	type = 0;
++	if (t && t->size >= 40) {
++		type = get_unaligned_le32(md->tags + t->off + 20);
++		dev_info(md->dev, "image %.16s, type %u, %u bytes\n",
++			 (const char *)md->tags + t->off + 24, type, md->img_size);
++	}
++	if (type && type < ARRAY_SIZE(md_image_types))
++		snprintf(md->postfix, sizeof(md->postfix), "1_%s_n", md_image_types[type]);
++	else
++		strscpy(md->postfix, "1_ulwctg_n", sizeof(md->postfix));
++
++	/*
++	 * md_mpu_inf: the EMI MPU regions LK set, 24 bytes each: u32 start,
++	 * u32 end (inclusive), u32 region, u64 permissions, u32 a related
++	 * region. The permissions are 3 bits per domain from bit 0, the AP
++	 * being domain 0 and the MD domain 1: 0 is no protection, 4 read
++	 * only (as LK sets the MD's image for the AP), 5 forbidden. The
++	 * cacheable shared memory is cleared only if regions without any
++	 * protection for the AP cover all of it and no other region touches
++	 * it; anything else, or no table, leaves it alone.
++	 */
++	md->csmem_ap_rw = false;
++	t = find_tag(md, "md_mpu_inf");
++	if (tag_u32(md, "md_mpu_num", 0, &n) && t) {
++		u32 cs = lower_32_bits(md->csmem_phys), ce = cs + md->csmem_size - 1;
++		bool covered = false, denied = false;
++
++		for (i = 0; i < n && (i + 1) * 24 <= t->size; i++) {
++			const u8 *r = md->tags + t->off + i * 24;
++			u32 start = get_unaligned_le32(r), end = get_unaligned_le32(r + 4);
++			u64 perm = get_unaligned_le64(r + 12);
++			unsigned int ap = perm & 7, mdp = (perm >> 3) & 7;
++
++			dev_info(md->dev, "MPU region %u: %#010x-%#010x, AP %u, MD %u (%#llx), related %d\n",
++				 get_unaligned_le32(r + 8), start, end, ap, mdp, perm,
++				 (int)get_unaligned_le32(r + 20));
++			if (end < cs || start > ce)
++				continue;
++			if (ap)
++				denied = true;
++			else if (start <= cs && end >= ce)
++				covered = true;
++		}
++		md->csmem_ap_rw = covered && !denied;
++	}
++	md->tags_ok = true;
++}
++
++/* ---- power ---- */
++
++static int wait_bits(struct regmap *map, u32 reg, u32 mask, u32 want)
++{
++	u32 v;
++
++	return regmap_read_poll_timeout(map, reg, v, (v & mask) == want, 10, 10000);
++}
++
++static void md_mtcmos_off(struct ccci_md *md)
++{
++	u32 v;
++
++	/* the bus protection first, then the domain */
++	regmap_write(md->infracfg, INFRA_PROT_SET, PROT_PERI2MD);
++	if (wait_bits(md->infracfg, INFRA_PROT_STA, PROT_PERI2MD, PROT_PERI2MD))
++		dev_warn(md->dev, "bus protection, AP to MD: no ack\n");
++	regmap_write(md->infracfg, INFRA_PROT_SET, PROT_MD1);
++	if (wait_bits(md->infracfg, INFRA_PROT_STA, PROT_MD1, PROT_MD1))
++		dev_warn(md->dev, "bus protection, MD1: no ack\n");
++	regmap_write(md->infracfg, INFRA_PROT1_SET, PROT1_MD2PERI);
++	if (wait_bits(md->infracfg, INFRA_PROT1_STA, PROT1_MD2PERI, PROT1_MD2PERI))
++		dev_warn(md->dev, "bus protection, MD to AP: no ack\n");
++
++	regmap_set_bits(md->spm, SPM_MD_EXTRA_PWR_CON, BIT(0));
++	regmap_set_bits(md->spm, SPM_MD1_PWR_CON, PWR_CLK_DIS);
++	regmap_set_bits(md->spm, SPM_MD1_PWR_CON, PWR_ISO);
++	regmap_clear_bits(md->spm, SPM_MD_SRAM_ISO_CON, BIT(0));
++	regmap_set_bits(md->spm, SPM_MD1_PWR_CON, MD1_SRAM_PDN);
++	regmap_clear_bits(md->spm, SPM_MD1_PWR_CON, PWR_ON);
++	regmap_clear_bits(md->spm, SPM_MD1_PWR_CON, PWR_ON_2ND);
++	if (wait_bits(md->spm, SPM_PWR_STATUS, PWR_STATUS_MD1, 0) ||
++	    wait_bits(md->spm, SPM_PWR_STATUS_2ND, PWR_STATUS_MD1, 0))
++		dev_warn(md->dev, "MD1 does not power down\n");
++	regmap_read(md->spm, SPM_MD1_PWR_CON, &v);
++	dev_info(md->dev, "MD1 off, MD1_PWR_CON %#x\n", v);
++}
++
++static int md_mtcmos_on(struct ccci_md *md)
++{
++	int ret;
++
++	regmap_clear_bits(md->spm, SPM_MD1_PWR_CON, PWR_RST_B);
++	regmap_set_bits(md->spm, SPM_MD1_PWR_CON, PWR_ON);
++	regmap_set_bits(md->spm, SPM_MD1_PWR_CON, PWR_ON_2ND);
++	ret = wait_bits(md->spm, SPM_PWR_STATUS, PWR_STATUS_MD1, PWR_STATUS_MD1);
++	if (!ret)
++		ret = wait_bits(md->spm, SPM_PWR_STATUS_2ND, PWR_STATUS_MD1, PWR_STATUS_MD1);
++	if (ret) {
++		dev_err(md->dev, "MD1 does not power up\n");
++		return ret;
++	}
++	/* the SRAM without waiting for an ack: MD1 has none */
++	regmap_clear_bits(md->spm, SPM_MD1_PWR_CON, MD1_SRAM_PDN);
++	regmap_set_bits(md->spm, SPM_MD_SRAM_ISO_CON, BIT(0));
++	regmap_clear_bits(md->spm, SPM_MD1_PWR_CON, PWR_ISO);
++	regmap_clear_bits(md->spm, SPM_MD1_PWR_CON, PWR_CLK_DIS);
++	regmap_set_bits(md->spm, SPM_MD1_PWR_CON, PWR_RST_B);
++	regmap_clear_bits(md->spm, SPM_MD_EXTRA_PWR_CON, BIT(0));
++
++	/* the bus protection released, its acks not waited for */
++	regmap_write(md->infracfg, INFRA_PROT_CLR, PROT_MD1);
++	regmap_write(md->infracfg, INFRA_PROT1_CLR, PROT1_MD2PERI);
++	regmap_write(md->infracfg, INFRA_PROT_CLR, PROT_PERI2MD);
++	return 0;
++}
++
++/* the MD's PLLs, through the AP's window on the MD's registers */
++static int md_pll_init(struct ccci_md *md)
++{
++	void __iomem *pll = md->md_pll, *sw = md->md_clksw;
++	int i;
++	u32 v;
++
++	/* the PLL block answers with its version once MD1 is up */
++	for (i = 0; i < 50 && !readl(pll); i++)
++		msleep(20);
++	v = readl(pll);
++	if (!v) {
++		dev_err(md->dev, "the MD's PLLs do not answer\n");
++		return -ETIMEDOUT;
++	}
++	dev_info(md->dev, "MD PLL version %#x\n", v);
++
++	/* the 26 MHz clock square's low-pass filter */
++	regmap_set_bits(md->apmixed, AP_PLL_CON0, AP_PLL_26M_LPF);
++	udelay(100);
++
++	writel(0x02020e93, pll + 0x04);		/* srclkena ack settle time */
++	writel(0x801713b1, pll + 0x60);
++	writel(0x80171400, pll + 0x58);
++	writel(0x80229e00, pll + 0x50);
++	writel(0x80204e00, pll + 0x48);
++	writel(0x80213c00, pll + 0x40);
++	if (readl_poll_timeout(pll + 0xc00, v, !(v & BIT(14)), 10, 10000)) {
++		dev_err(md->dev, "the MD's PLLs do not lock\n");
++		return -ETIMEDOUT;
++	}
++	writel(readl(pll + 0x64) & ~BIT(7), pll + 0x64);
++	writel(0x04c43100, pll + 0x104);
++	for (i = 0; i < 50; i++) {
++		if (i % 5 == 0)
++			writel(0x00100010, pll + 0x10);
++		msleep(20);
++		if (readl(pll + 0x10) == 0x00100010)
++			break;
++	}
++	if (i == 50) {
++		dev_err(md->dev, "the MD's PLL switch does not take\n");
++		return -ETIMEDOUT;
++	}
++	for (i = 0; i < 50 && !(readl(sw + 0x84) & BIT(15)); i++)
++		msleep(20);
++	if (i == 50) {
++		dev_err(md->dev, "the MD's clock switch is not ready\n");
++		return -ETIMEDOUT;
++	}
++	writel(readl(sw + 0x24) | 0x3, sw + 0x24);
++	writel(readl(sw + 0x24) | 0x058103fc, sw + 0x24);
++	writel(readl(sw + 0x28) | 0x10, sw + 0x28);
++	writel(0x1, sw + 0x20);
++	writel(0xffff, pll + 0x314);
++	writel(0xffff, pll + 0x318);
++	writel(MD_PLL_DONE_MAGIC, pll + 0xf00);
++	return 0;
++}
++
++/* the MD's supplies as they are, for the log */
++static void log_supplies(struct ccci_md *md, const char *when)
++{
++	u32 core = 0, mdm = 0, mdm_set = 0, mdm_sleep = 0, mdm_on = 0, dcxo = 0;
++
++	if (!md->pmic)
++		return;
++	regmap_read(md->pmic, MT6358_VCORE_DBG0, &core);
++	regmap_read(md->pmic, MT6358_VMODEM_DBG0, &mdm);
++	regmap_read(md->pmic, MT6358_VMODEM_ELR0, &mdm_set);
++	regmap_read(md->pmic, MT6358_VMODEM_CON1, &mdm_sleep);
++	regmap_read(md->pmic, MT6358_VMODEM_DBG1, &mdm_on);
++	regmap_read(md->pmic, MT6358_DCXO_CW23, &dcxo);
++	{
++		u32 pcm, m2s, s2m, dvs;
++
++		regmap_read(md->spm, SPM_PCM_REG15_DATA, &pcm);
++		regmap_read(md->spm, SPM_MD2SPM_DVFS_CON, &m2s);
++		regmap_read(md->spm, SPM_SPM2MD_DVFS_CON, &s2m);
++		regmap_read(md->spm, SPM_DVS_LEVEL, &dvs);
++		dev_info(md->dev, "%s: SPM PCM_REG15 %#x, MD2SPM %#x, SPM2MD %#x, DVS level %#x\n",
++			 when, pcm, m2s, s2m, dvs);
++	}
++	dev_info(md->dev, "%s: VCORE %u uV; VMODEM %u uV (set %#x, sleep %#x, on %u); DCXO_CW23 %#x\n",
++		 when, VOSEL_UV(core & MT6358_VOSEL_MASK), VOSEL_UV(mdm & MT6358_VOSEL_MASK),
++		 mdm_set & MT6358_VOSEL_MASK, mdm_sleep & MT6358_VOSEL_MASK, mdm_on & 1, dcxo);
++}
++
++/* one supply's registers, for the log */
++static void log_supply_regs(struct ccci_md *md, const char *when,
++			    const struct md_supply_regs *s)
++{
++	u32 con0 = 0, op_en = 0, op_cfg = 0, status = 0;
++
++	regmap_read(md->pmic, s->con0, &con0);
++	if (s->op_en)
++		regmap_read(md->pmic, s->op_en, &op_en);
++	if (s->op_cfg)
++		regmap_read(md->pmic, s->op_cfg, &op_cfg);
++	regmap_read(md->pmic, s->status, &status);
++	dev_info(md->dev, "%s: %s CON0 %#06x OP_EN %#06x OP_CFG %#06x, on %u\n", when,
++		 s->name, con0, op_en, op_cfg, !!(status & s->status_bit));
++}
++
++static void log_rf_supplies(struct ccci_md *md, const char *when)
++{
++	int i;
++
++	if (!md->pmic)
++		return;
++	for (i = 0; i < ARRAY_SIZE(md_rf_ldos); i++)
++		log_supply_regs(md, when, &md_rf_ldos[i]);
++	for (i = 0; i < ARRAY_SIZE(md_watched); i++)
++		log_supply_regs(md, when, &md_watched[i]);
++}
++
++/*
++ * The RF supplies as a bit set for the sampler: per supply its software
++ * enable (bit 2i) and whether it is on (bit 2i + 1), the RF LDOs first.
++ */
++static u32 rf_supplies_bits(struct ccci_md *md)
++{
++	const struct md_supply_regs *s;
++	u32 bits = 0, v;
++	int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(md_rf_ldos) + ARRAY_SIZE(md_watched); i++, n += 2) {
++		s = i < ARRAY_SIZE(md_rf_ldos) ? &md_rf_ldos[i] :
++		    &md_watched[i - ARRAY_SIZE(md_rf_ldos)];
++		v = 0;
++		regmap_read(md->pmic, s->con0, &v);
++		if (v & BIT(0))
++			bits |= BIT(n);
++		v = 0;
++		regmap_read(md->pmic, s->status, &v);
++		if (v & s->status_bit)
++			bits |= BIT(n + 1);
++	}
++	return bits;
++}
++
++static void log_rf_bits(struct ccci_md *md, u32 bits)
++{
++	char buf[160];
++	int i, n = 0, len = 0;
++
++	for (i = 0; i < ARRAY_SIZE(md_rf_ldos) + ARRAY_SIZE(md_watched); i++, n += 2)
++		len += scnprintf(buf + len, sizeof(buf) - len, " %s sw %u on %u",
++				 i < ARRAY_SIZE(md_rf_ldos) ? md_rf_ldos[i].name :
++				 md_watched[i - ARRAY_SIZE(md_rf_ldos)].name,
++				 !!(bits & BIT(n)), !!(bits & BIT(n + 1)));
++	dev_info(md->dev, "rf supplies:%s\n", buf);
++}
++
++/* what the sampler reads while VPA is on, and the RF pins */
++struct vpa_sample {
++	u32 vosel, out, dlc, cdac;
++	u32 pins32, pins64, pins160;
++};
++
++static void read_vpa_sample(struct ccci_md *md, struct vpa_sample *v)
++{
++	memset(v, 0, sizeof(*v));
++	regmap_read(md->pmic, MT6358_VPA_CON1, &v->vosel);
++	regmap_read(md->pmic, MT6358_VPA_DBG0, &v->out);
++	regmap_read(md->pmic, MT6358_VPA_DLC_CON2, &v->dlc);
++	regmap_read(md->pmic, MT6358_DCXO_CW04, &v->cdac);
++	v->vosel &= MT6358_VPA_VOSEL_MASK;
++	v->out &= MT6358_VPA_VOSEL_MASK;
++	v->cdac &= 0xff;
++	if (md->gpio_din) {
++		v->pins32 = readl(md->gpio_din + GPIO_DIN_32) & RF_PINS_32;
++		v->pins64 = readl(md->gpio_din + GPIO_DIN_64) & RF_PINS_64;
++		v->pins160 = readl(md->gpio_din + GPIO_DIN_160) & RF_PINS_160;
++	}
++}
++
++static void log_vpa_sample(struct ccci_md *md, const char *when, const struct vpa_sample *v)
++{
++	dev_info(md->dev, "%s: VPA set %u mV out %u mV, DLC map %u asked %u runs %u; DCXO CDAC %#x; RF pins 52-63 %03x 64-80 %05x 167-168 %x\n",
++		 when, VPA_VOSEL_MV(v->vosel), VPA_VOSEL_MV(v->out), v->dlc & 1,
++		 (v->dlc >> 8) & 7, (v->dlc >> 12) & 7, v->cdac, v->pins32 >> 20,
++		 v->pins64, v->pins160 >> 7);
++}
++
++/*
++ * The RF LDOs to the MD's request line, as Samsung's kernel set them at
++ * boot (its PMIC's low-power setup): SRCLKEN_IN1 among the owners, and
++ * its control on/off. The software enable LK set stays as it is.
++ */
++static void md_rf_ldos_hw(struct ccci_md *md)
++{
++	const struct md_supply_regs *s;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(md_rf_ldos); i++) {
++		s = &md_rf_ldos[i];
++		regmap_set_bits(md->pmic, s->op_en, LDO_OP_SRCLKEN1);
++		regmap_clear_bits(md->pmic, s->op_cfg, LDO_OP_SRCLKEN1);
++	}
++}
++
++/*
++ * The PMIC before MD1 powers up, as Samsung's kernel did it: VMODEM back
++ * at what LK had set (Samsung's kernel recorded it at its boot), and the
++ * DCXO's baseband low-power mode off. LK leaves VMODEM at 0 (0.5 V) on
++ * this phone with the MD off; the MD then gets VMODEM_DEFAULT_VOSEL, the
++ * voltage the preloader's reset log shows for a running MD.
++ */
++static void md_pmic_on(struct ccci_md *md)
++{
++	u32 vosel = md->lk_vmodem_vosel, v;
++	int i;
++
++	if (!md->pmic)
++		return;
++	if (!vosel && md->vmodem_vosel <= MT6358_VOSEL_MASK)
++		vosel = md->vmodem_vosel;
++	if (vosel) {
++		regmap_update_bits(md->pmic, MT6358_VMODEM_ELR0, MT6358_VOSEL_MASK, vosel);
++		for (i = 0; i < 20; i++) {
++			usleep_range(500, 1000);
++			regmap_read(md->pmic, MT6358_VMODEM_DBG0, &v);
++			if ((v & MT6358_VOSEL_MASK) == vosel)
++				break;
++		}
++		if (i == 20)
++			dev_warn(md->dev, "VMODEM does not reach %u uV\n", VOSEL_UV(vosel));
++	}
++	regmap_read(md->pmic, MT6358_DCXO_CW23, &v);
++	if (v & DCXO_XO_BB_LPM_CEL)
++		regmap_clear_bits(md->pmic, MT6358_DCXO_CW23, DCXO_XO_BB_LPM_CEL);
++	log_supplies(md, "MD supplies");
++	log_rf_supplies(md, "RF supplies as LK left them");
++	if (md->rf_ldo_hw) {
++		md_rf_ldos_hw(md);
++		log_rf_supplies(md, "RF supplies for the MD");
++	}
++}
++
++/* SCP finds its share with the MD through CCIF2's SRAM: key and address */
++static void scp_smem_notify(struct ccci_md *md)
++{
++	u64 addr = md->smem_phys + SMEM_CCISM_SCP;
++
++	writel(lower_32_bits(SCP_SMEM_KEY), md->ccif2_ap + CCIF2_SRAM);
++	writel(upper_32_bits(SCP_SMEM_KEY), md->ccif2_ap + CCIF2_SRAM + 4);
++	writel(lower_32_bits(addr), md->ccif2_ap + CCIF2_SRAM + 8);
++	writel(upper_32_bits(addr), md->ccif2_ap + CCIF2_SRAM + 12);
++}
++
++static int md_power_on(struct ccci_md *md)
++{
++	int ret;
++
++	md_pmic_on(md);
++	/* powered from the first write on: a failure powers it off again */
++	md->powered = true;
++	regmap_clear_bits(md->topckgen, TOP_CLK_MODE, TOP_MD_CLK_GATED);
++	ret = md_mtcmos_on(md);
++	if (ret)
++		return ret;
++
++	/* the AP's window on the MD opens: the MD may not reach the AP */
++	regmap_clear_bits(md->infracfg, INFRA_AP2MD_DUMMY, AP2MD_DUMMY_MD_GO);
++	regmap_write(md->infracfg, INFRA_PROT1_SET, PROT1_MD2PERI);
++	ret = wait_bits(md->infracfg, INFRA_PROT1_STA, PROT1_MD2PERI, PROT1_MD2PERI);
++	if (ret) {
++		dev_err(md->dev, "bus protection, MD to AP: no ack\n");
++		return ret;
++	}
++	regmap_update_bits(md->infracfg, INFRA_MD_SRCCLKENA, 0xff, MD_SRCCLKENA_ON);
++
++	ret = md_pll_init(md);
++	if (ret)
++		return ret;
++	writel(MD_WDT_OFF, md->md_rgu + MD_RGU_WDT_MODE);
++	return 0;
++}
++
++static int md_let_go(struct ccci_md *md)
++{
++	int ret;
++
++	dev_info(md->dev, "secure shared memory: %#x\n", ccci_sec_smem_size(md));
++	writel(1, md->md_boot + MD_BOOT_VECTOR_EN);
++	md->let_go = true;
++
++	/* the AP's window closes, the MD's path into the AP opens */
++	regmap_write(md->infracfg, INFRA_PROT_SET, PROT_PERI2MD);
++	ret = wait_bits(md->infracfg, INFRA_PROT_STA, PROT_PERI2MD, PROT_PERI2MD);
++	if (ret)
++		dev_err(md->dev, "bus protection, AP to MD: no ack\n");
++	regmap_write(md->infracfg, INFRA_PROT1_CLR, PROT1_MD2PERI);
++	if (wait_bits(md->infracfg, INFRA_PROT1_STA, PROT1_MD2PERI, 0))
++		dev_err(md->dev, "bus protection, MD to AP: still on\n");
++	regmap_set_bits(md->infracfg, INFRA_AP2MD_DUMMY, AP2MD_DUMMY_MD_GO);
++	return ret;
++}
++
++static void md_power_off(struct ccci_md *md)
++{
++	md_mtcmos_off(md);
++	regmap_update_bits(md->infracfg, INFRA_MD_SRCCLKENA, 0xff, 0);
++	regmap_set_bits(md->topckgen, TOP_CLK_MODE, TOP_MD_CLK_GATED);
++	md->powered = false;
++	md->let_go = false;
++}
++
++/* ---- start and stop ---- */
++
++static void clear_smem(struct ccci_md *md)
++{
++	void *c;
++
++	/*
++	 * Cleared: the exception area, the runtime data, the DBM, SCP's
++	 * area, NETD and USB, the big data areas, DFD. Kept: the CCB
++	 * control (filled anew), the speech parameters (a13-speechd's), the
++	 * rings (built anew).
++	 */
++	memset(md->smem, 0, SMEM_CCB_CTRL);
++	memset(md->smem + SMEM_NETD, 0, SMEM_AUDIO - SMEM_NETD);
++	memset(md->smem + SMEM_BIGDATA, 0, 0x800);
++	memset(md->smem + SMEM_DFD, 0, SMEM_DFD_SIZE);
++
++	/* the cacheable part at the first start: the CCB data and DHL's */
++	if (!md->first_start)
++		return;
++	if (!md->csmem_ap_rw) {
++		dev_info(md->dev, "cacheable shared memory left as it is\n");
++		return;
++	}
++	c = memremap(md->csmem_phys, md->csmem_size, MEMREMAP_WC);
++	if (!c) {
++		dev_warn(md->dev, "cacheable shared memory: no mapping\n");
++		return;
++	}
++	memset(c, 0, md->csmem_size);
++	memunmap(c);
++}
++
++/*
++ * The diagnostic sampler, with sample_log on (off by default: it logs a
++ * line for every change and wakes the CPU some 200 times a second). After
++ * the let-go: VMODEM and the SPM's DVFS registers, every 1-2 ms
++ * for 5 s and every 5 ms after that (VMODEM every 20 ms after a minute),
++ * and the RF supplies every 20 ms,
++ * each change logged with its time, next to the packet trace, for
++ * sample_s seconds or until the MD leaves READY (an exception, a stop)
++ * or the AP goes to sleep. The VMODEM guard is not its job any more
++ * (vmodem_guard_fast() and vmodem_guard_slow() below). The MD's DVFS
++ * requests (MD2SPM) show its activity: 1 once booted, 2 with the radio
++ * on, 8 while it uses the radio more (a connection). With pin_probe on,
++ * a burst of fast reads of the RF pins at each VPA-on sample and twice a
++ * second without it counts their edges;
++ * with tx_timeline on, 40 ms timelines of them (tx_timeline()) every
++ * 250 ms at most while VPA is on, and a few without it.
++ */
++static void sampler_work(struct work_struct *work)
++{
++	struct ccci_md *md = container_of(work, struct ccci_md, sampler);
++	ktime_t start = ktime_get(), end = ktime_add_ms(start, 1000ULL * md->sample_s);
++	ktime_t rf_next = start;
++	u32 now[13], last[13], rf, rf_last = 0;
++	const u32 vpa_on_bit = BIT(2 * (ARRAY_SIZE(md_rf_ldos) + ARRAY_SIZE(md_watched)) - 1);
++	struct vpa_sample vs, vs_last;
++	struct pin_activity pa, pa_tx, pa_idle;
++	ktime_t idle_next = start, txt_next = start;
++	unsigned int tx_logs = 0, idle_logs = 0, txt_tx = 0, txt_idle = 0;
++	u32 vpa_min = MT6358_VPA_VOSEL_MASK, vpa_max = 0;
++	unsigned int vpa_pulses = 0, vpa_logs = 0, acks = 0;
++	bool first = true, rf_first = true, pmic, vpa_was = false;
++	enum ccci_md_state state;
++	int i;
++
++	memset(now, 0, sizeof(now));
++	memset(&pa_tx, 0, sizeof(pa_tx));
++	memset(&pa_idle, 0, sizeof(pa_idle));
++	while (ktime_before(ktime_get(), end) && md->let_go && !READ_ONCE(md->sample_stop)) {
++		state = ccci_get_state(md);
++		if (state != MD_STATE_BOOT_HS1 && state != MD_STATE_BOOT_HS2 &&
++		    state != MD_STATE_READY)
++			break;
++		/* the PMIC (over its wrapper, which the MD uses too) less often later */
++		pmic = md->pmic && (ktime_ms_delta(ktime_get(), start) < 60000 ||
++				    !ktime_before(ktime_get(), rf_next));
++		if (pmic) {
++			now[0] = now[1] = 0;
++			regmap_read(md->pmic, MT6358_VMODEM_DBG0, &now[0]);
++			regmap_read(md->pmic, MT6358_VMODEM_ELR0, &now[1]);
++			now[0] &= MT6358_VOSEL_MASK;
++			now[1] &= MT6358_VOSEL_MASK;
++		}
++		regmap_read(md->spm, SPM_MD2SPM_DVFS_CON, &now[2]);
++		regmap_read(md->spm, SPM_SPM2MD_DVFS_CON, &now[3]);
++		if (md->spm2md_ack && now[2] != now[3]) {
++			regmap_write(md->spm, SPM_SPM2MD_DVFS_CON, now[2]);
++			if (acks++ < 20 || !(acks % 100))
++				dev_info(md->dev, "SPM2MD %#x -> %#x (the MD's request, %u times)\n",
++					 now[3], now[2], acks);
++			regmap_read(md->spm, SPM_SPM2MD_DVFS_CON, &now[3]);
++		}
++		regmap_read(md->spm, SPM_DVS_LEVEL, &now[4]);
++		for (i = 0; i < 8; i++)
++			now[5 + i] = readl(md->sleep_md + 4 * i);
++		if (first || memcmp(now, last, sizeof(now))) {
++			dev_info(md->dev, "sample: VMODEM out %#x set %#x; MD2SPM %#x SPM2MD %#x DVS %#x; MD cmds %08x %08x %08x %08x %08x %08x %08x %08x\n",
++				 now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7],
++				 now[8], now[9], now[10], now[11], now[12]);
++			memcpy(last, now, sizeof(now));
++			first = false;
++		}
++		if (md->pmic && !ktime_before(ktime_get(), rf_next)) {
++			rf = rf_supplies_bits(md);
++			if (rf_first || rf != rf_last) {
++				log_rf_bits(md, rf);
++				rf_last = rf;
++				rf_first = false;
++			}
++			/* VPA on: the PA's voltage, the DCXO trim, the RF pins */
++			if (rf & vpa_on_bit) {
++				read_vpa_sample(md, &vs);
++				vpa_min = min(vpa_min, vs.out);
++				vpa_max = max(vpa_max, vs.out);
++				if (!vpa_was)
++					vpa_pulses++;
++				if ((!vpa_was || memcmp(&vs, &vs_last, sizeof(vs))) &&
++				    vpa_logs++ < 400)
++					log_vpa_sample(md, vpa_was ? "vpa" : "vpa on", &vs);
++				vs_last = vs;
++				vpa_was = true;
++				/* the MD transmits: what its RF buses do now */
++				if (md->pin_probe && md->gpio_din) {
++					pin_burst(md, &pa, &pa_tx);
++					if (tx_logs++ < 60)
++						log_pin_activity(md, "with VPA on", &pa);
++				}
++				/* and in time, every 250 ms at most */
++				if (md->tx_timeline && md->gpio_din && txt_tx < 60 &&
++				    !ktime_before(ktime_get(), txt_next)) {
++					tx_timeline(md, "with VPA on");
++					txt_tx++;
++					txt_next = ktime_add_ms(ktime_get(), 250);
++				}
++			} else {
++				if (vpa_was) {
++					read_vpa_sample(md, &vs);
++					if (vpa_logs++ < 400)
++						log_vpa_sample(md, "vpa off", &vs);
++					vpa_was = false;
++				}
++				/*
++				 * and without TX, twice a second, after the
++				 * first 5 s (the VMODEM guard's fast part)
++				 */
++				if (md->pin_probe && md->gpio_din &&
++				    ktime_ms_delta(ktime_get(), start) >= 5000 &&
++				    !ktime_before(ktime_get(), idle_next)) {
++					pin_burst(md, &pa, &pa_idle);
++					if (idle_logs++ < 40 || !(idle_logs % 20))
++						log_pin_activity(md, "with VPA off", &pa);
++					/* a few without TX, before and after it, to compare */
++					if (md->tx_timeline && !(idle_logs % 8) &&
++					    txt_idle < (vpa_pulses ? 7 : 3)) {
++						tx_timeline(md, vpa_pulses ? "with VPA off, after TX" :
++							    "with VPA off, before TX");
++						txt_idle++;
++					}
++					idle_next = ktime_add_ms(ktime_get(), 500);
++				}
++			}
++			rf_next = ktime_add_ms(ktime_get(), 20);
++		}
++		if (ktime_ms_delta(ktime_get(), start) < 5000)
++			usleep_range(1000, 2000);
++		else
++			usleep_range(5000, 6000);
++	}
++	log_rf_supplies(md, "RF supplies at the end of sampling");
++	if (md->pmic) {
++		read_vpa_sample(md, &vs);
++		log_vpa_sample(md, "at the end of sampling", &vs);
++	}
++	if (md->pin_probe && md->gpio_din) {
++		log_pin_activity(md, "in all, VPA on", &pa_tx);
++		log_pin_activity(md, "in all, VPA off", &pa_idle);
++	}
++	dev_info(md->dev, "sampling done, VMODEM put back %u times so far; VPA on %u times (%u-%u mV); SPM2MD answered %u times\n",
++		 md->guard_restores, vpa_pulses, vpa_pulses ? VPA_VOSEL_MV(vpa_min) : 0,
++		 vpa_pulses ? VPA_VOSEL_MV(vpa_max) : 0, acks);
++}
++
++/*
++ * The VMODEM guard. The MD sets VMODEM's setting to 0 (0.5 V) once, some
++ * 70 ms after it starts, 3.5 ms after it has read the runtime data, and
++ * dies unless it is put back at once to the voltage it started with; it
++ * then lives. So the guard looks every 1-2 ms for the first 5 s after a
++ * start and every 5 ms until 10 s (the fast part, on the driver's
++ * workqueue), then every 2 s for as long as the MD runs (the slow part, a
++ * deferrable timer on the freezable workqueue: it never wakes an idle CPU
++ * and stops while the AP sleeps). It logs only when it acts, and one line
++ * at the end of its fast part.
++ */
++#define GUARD_FAST_MS			10000
++#define GUARD_SLOW_S			2
++#define GUARD_MAX_RESTORES		1000
++
++static bool md_running(struct ccci_md *md)
++{
++	enum ccci_md_state state = ccci_get_state(md);
++
++	return md->let_go && (state == MD_STATE_BOOT_HS1 || state == MD_STATE_BOOT_HS2 ||
++			      state == MD_STATE_READY);
++}
++
++static void vmodem_guard_check(struct ccci_md *md)
++{
++	u32 v = 0;
++
++	if (!md->pmic || !md->vmodem_guard || !md->guard_vosel ||
++	    md->guard_restores >= GUARD_MAX_RESTORES)
++		return;
++	if (regmap_read(md->pmic, MT6358_VMODEM_ELR0, &v) || (v & MT6358_VOSEL_MASK))
++		return;
++	regmap_update_bits(md->pmic, MT6358_VMODEM_ELR0, MT6358_VOSEL_MASK, md->guard_vosel);
++	md->guard_restores++;
++	if (md->guard_restores == 1 || !(md->guard_restores % 100))
++		dev_warn(md->dev, "VMODEM set to 0 by the MD: back to %#x (%u times), %lld ms after the start\n",
++			 md->guard_vosel, md->guard_restores,
++			 ktime_ms_delta(ktime_get(), md->started));
++	if (md->guard_restores == GUARD_MAX_RESTORES)
++		dev_err(md->dev, "VMODEM: the MD keeps setting 0, the guard gives up\n");
++}
++
++static void vmodem_guard_fast(struct work_struct *work)
++{
++	struct ccci_md *md = container_of(work, struct ccci_md, guard_fast);
++	s64 ms;
++
++	while (md_running(md) && (ms = ktime_ms_delta(ktime_get(), md->started)) < GUARD_FAST_MS) {
++		vmodem_guard_check(md);
++		if (ms < 5000)
++			usleep_range(1000, 2000);
++		else
++			usleep_range(5000, 6000);
++	}
++	if (md_running(md)) {
++		dev_info(md->dev, "VMODEM guard: put back %u times in the first %u s; from now on every %u s\n",
++			 md->guard_restores, GUARD_FAST_MS / 1000, GUARD_SLOW_S);
++		queue_delayed_work(system_freezable_wq, &md->guard_slow, GUARD_SLOW_S * HZ);
++	}
++	WRITE_ONCE(md->guard_fast_done, true);
++}
++
++static void vmodem_guard_slow(struct work_struct *work)
++{
++	struct ccci_md *md = container_of(to_delayed_work(work), struct ccci_md, guard_slow);
++
++	if (!md_running(md))
++		return;
++	vmodem_guard_check(md);
++	queue_delayed_work(system_freezable_wq, &md->guard_slow, GUARD_SLOW_S * HZ);
++}
++
++/* the SPM's DVFS firmware, through the secure world, as Samsung's kernel */
++static void spm_vcorefs_start(struct ccci_md *md)
++{
++	struct arm_smccc_res res;
++	u32 pcm, flag;
++
++	regmap_read(md->spm, SPM_PCM_REG15_DATA, &pcm);
++	if (pcm) {
++		dev_info(md->dev, "SPM firmware runs already (%#x)\n", pcm);
++		return;
++	}
++	arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, VCOREFS_SMC_INIT, 0, 0, 0, 0, 0, 0, &res);
++	dev_info(md->dev, "SPM DVFS firmware init: %ld\n", (long)res.a0);
++	arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, VCOREFS_SMC_GO, SPM_VCOREFS_FLAGS, 0, 0, 0, 0, 0,
++		      &res);
++	regmap_read(md->spm, SPM_PCM_REG15_DATA, &pcm);
++	regmap_read(md->spm, SPM_SW_FLAG, &flag);
++	dev_info(md->dev, "SPM DVFS firmware go (flags %#lx): %ld; PCM_REG15 %#x, SW_FLAG %#x\n",
++		 SPM_VCOREFS_FLAGS, (long)res.a0, pcm, flag);
++}
++
++static void boot_watch(struct work_struct *work)
++{
++	struct ccci_md *md = container_of(to_delayed_work(work), struct ccci_md, boot_watch);
++	enum ccci_md_state state = ccci_get_state(md);
++	u32 sram[16];
++	int i;
++
++	if (state == MD_STATE_BOOT_HS1)
++		dev_err(md->dev, "no HS1 from the MD yet\n");
++	else if (state == MD_STATE_BOOT_HS2)
++		dev_err(md->dev, "no HS2 from the MD yet\n");
++	else
++		return;
++	/* both sides of CCIF: what each raised and the other has not taken */
++	dev_err(md->dev, "CCIF AP busy %#x start %#x rchnum %#x; MD busy %#x start %#x rchnum %#x\n",
++		readl(md->ccif_ap + 0x04), readl(md->ccif_ap + 0x08), readl(md->ccif_ap + 0x10),
++		readl(md->ccif_md + 0x04), readl(md->ccif_md + 0x08), readl(md->ccif_md + 0x10));
++	log_supplies(md, "stalled");
++	for (i = 0; i < ARRAY_SIZE(sram); i++)
++		sram[i] = readl(md->ccif_md + 0x100 + 4 * i);
++	print_hex_dump(KERN_ERR, "ccci: MD SRAM: ", DUMP_PREFIX_OFFSET, 16, 4, sram,
++		       sizeof(sram), false);
++	queue_delayed_work(md->wq, &md->boot_watch, 60 * HZ);
++}
++
++int ccci_md_start(struct ccci_md *md)
++{
++	int ret;
++
++	mutex_lock(&md->lock);
++	if (!md->tags_ok) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (md->powered || ccci_get_state(md) != MD_STATE_GATED) {
++		ret = -EBUSY;
++		goto out;
++	}
++	dev_info(md->dev, "starting the modem\n");
++
++	clear_smem(md);
++	ccci_fill_ccb_ctrl(md);
++	ccci_ports_reset(md);
++	md->ccif_pending = 0;
++
++	ret = clk_bulk_prepare_enable(md->num_clks, md->clks);
++	if (ret)
++		goto out;
++	scp_smem_notify(md);
++	ccci_rings_init(md);
++	ccci_ccif_hw_reset(md);
++	regmap_write(md->infracfg, INFRA_RST0_AO, INFRA_RST_AO_CLDMA);
++	regmap_write(md->infracfg, INFRA_RST1_AO, INFRA_RST_AO_CLDMA);
++	regmap_write(md->infracfg, INFRA_RST0_PD, INFRA_RST_PD_CLDMA);
++	regmap_write(md->infracfg, INFRA_RST1_PD, INFRA_RST_PD_CLDMA);
++	md->peer_wakeups = 0;
++	if (md->cldma_rx)
++		ccci_cldma_start(md);
++	enable_irq(md->irq_ccif0);
++	enable_irq(md->irq_ccif1);
++
++	if (md->spm_vcorefs)
++		spm_vcorefs_start(md);
++	md->guard_vosel = md->lk_vmodem_vosel;
++	if (!md->guard_vosel && md->vmodem_vosel <= MT6358_VOSEL_MASK)
++		md->guard_vosel = md->vmodem_vosel;
++	md->guard_restores = 0;
++	md->guard_fast_done = false;
++	md->started = ktime_get();
++	ccci_set_state(md, MD_STATE_BOOT_HS1);
++	ret = md_power_on(md);
++	if (ret)
++		goto fail;
++	ret = md_let_go(md);
++	if (ret)
++		goto fail;
++	enable_irq(md->irq_wdt);
++	queue_work(md->wq, &md->guard_fast);
++	if (md->sample_log) {
++		WRITE_ONCE(md->sample_stop, false);
++		queue_work(md->wq, &md->sampler);
++	}
++	md->first_start = false;
++	queue_delayed_work(md->wq, &md->boot_watch, 20 * HZ);
++	dev_info(md->dev, "the modem runs\n");
++	goto out;
++
++fail:
++	/* before the let-go the MD may still be switched off cleanly */
++	if (md->powered)
++		md_power_off(md);
++	disable_irq(md->irq_ccif0);
++	disable_irq(md->irq_ccif1);
++	ccci_cldma_stop(md);
++	clk_bulk_disable_unprepare(md->num_clks, md->clks);
++	ccci_set_state(md, MD_STATE_GATED);
++out:
++	mutex_unlock(&md->lock);
++	return ret;
++}
++
++int ccci_md_stop(struct ccci_md *md)
++{
++	mutex_lock(&md->lock);
++	if (!md->powered) {
++		mutex_unlock(&md->lock);
++		return 0;
++	}
++	dev_info(md->dev, "stopping the modem\n");
++	ccci_set_state(md, MD_STATE_STOPPING);
++	if (md->let_go)
++		disable_irq(md->irq_wdt);
++	disable_irq(md->irq_ccif0);
++	disable_irq(md->irq_ccif1);
++	cancel_delayed_work_sync(&md->boot_watch);
++	md->let_go = false;
++	cancel_work_sync(&md->sampler);
++	cancel_work_sync(&md->guard_fast);
++	cancel_delayed_work_sync(&md->guard_slow);
++	flush_workqueue(md->wq);
++	ccci_cldma_stop(md);
++	md_power_off(md);
++	ccci_ccif_hw_reset(md);
++	clk_bulk_disable_unprepare(md->num_clks, md->clks);
++	ccci_set_state(md, MD_STATE_GATED);
++	mutex_unlock(&md->lock);
++	return 0;
++}
++
++static irqreturn_t md_wdt_irq(int irq, void *data)
++{
++	struct ccci_md *md = data;
++
++	dev_err(md->dev, "the MD's watchdog fired\n");
++	ccci_set_state(md, MD_STATE_EXCEPTION);
++	return IRQ_HANDLED;
++}
++
++/* ---- the AP's sleep ---- */
++
++#define CCIF_AP_CON			0x00
++
++#ifdef CONFIG_PM_SLEEP
++/*
++ * Suspend to idle (s2idle) keeps the MD running: the AP's cores only wait
++ * in WFI, nothing the MD depends on (its power domain, the CCIF clocks
++ * held here, SRCCLKENA, VMODEM, the 26 MHz) changes, and the MD is not
++ * told: Samsung's kernel did not tell it either. The MD's watchdog and
++ * CCIF line 1 (its exceptions) wake the AP; CCIF line 0 (the data) stays
++ * enabled through the sleep and wakes the AP only for a packet worth it
++ * (ccci_asleep_rx()). Suspend to RAM ("deep", PSCI SYSTEM_SUSPEND) is
++ * refused while the MD runs: the secure world and the SPM would take the
++ * SoC down under it, and Samsung's kernel rebooted once doing that here.
++ */
++static int ccci_suspend(struct device *dev)
++{
++	struct ccci_md *md = dev_get_drvdata(dev);
++
++	if (!md->let_go)
++		return 0;
++	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
++		dev_err(dev, "the modem runs: only suspend to idle (s2idle) keeps it, not this sleep\n");
++		return -EBUSY;
++	}
++	if (!READ_ONCE(md->guard_fast_done)) {
++		dev_warn(dev, "the modem is starting: no sleep yet\n");
++		return -EBUSY;
++	}
++	/* the diagnostics would keep the CPU busy all through the sleep */
++	WRITE_ONCE(md->sample_stop, true);
++	cancel_work_sync(&md->sampler);
++	/* no line about the last sleep's wake-up after this one (aborted) */
++	md->woke = false;
++	md->modem_woke = false;
++	md->ccif_con = readl(md->ccif_ap + CCIF_AP_CON);
++	md->wake_armed = 0;
++	if (device_may_wakeup(dev)) {
++		if (!enable_irq_wake(md->irq_ccif1))
++			md->wake_armed |= BIT(0);
++		if (!enable_irq_wake(md->irq_wdt))
++			md->wake_armed |= BIT(1);
++	}
++	return 0;
++}
++
++static int ccci_suspend_noirq(struct device *dev)
++{
++	struct ccci_md *md = dev_get_drvdata(dev);
++	unsigned long flags;
++	int i;
++
++	if (!md->let_go)
++		return 0;
++	spin_lock_irqsave(&md->sleep_lock, flags);
++	md->asleep_ch = 0;
++	md->woke = false;
++	md->walk_valid = 0;
++	memset(&md->why, 0, sizeof(md->why));
++	WRITE_ONCE(md->asleep, true);
++	spin_unlock_irqrestore(&md->sleep_lock, flags);
++	/* the receive works stop at their next packet */
++	for (i = 0; i < CCIF_QUEUES; i++)
++		flush_work(&md->q[i].rx_work);
++	md->sleeps++;
++	/* what waits already, from where the works stopped */
++	spin_lock_irqsave(&md->sleep_lock, flags);
++	md->walk_valid = 0;
++	spin_unlock_irqrestore(&md->sleep_lock, flags);
++	ccci_asleep_rx(md, GENMASK(CCIF_QUEUES - 1, 0), false);
++	return 0;
++}
++
++/*
++ * The AP is waking, whatever woke it: from here to the resume the CCIF
++ * interrupt only remembers the channels, and the resume's line names the
++ * modem only if it was the modem.
++ */
++static int ccci_resume_noirq(struct device *dev)
++{
++	struct ccci_md *md = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	if (!READ_ONCE(md->asleep))
++		return 0;
++	spin_lock_irqsave(&md->sleep_lock, flags);
++	md->modem_woke = md->woke;
++	md->woke = true;
++	spin_unlock_irqrestore(&md->sleep_lock, flags);
++	return 0;
++}
++
++static const char * const wake_reasons[] = {
++	[WAKE_NONE] = "nothing",
++	[WAKE_PACKET] = "a packet",
++	[WAKE_RING] = "a ring half full",
++	[WAKE_BROKEN] = "a broken ring",
++	[WAKE_HS] = "the SRAM channel",
++};
++
++static int ccci_resume(struct device *dev)
++{
++	struct ccci_md *md = dev_get_drvdata(dev);
++	u32 con, pwr = 0, clk = 0, ch;
++	unsigned long flags;
++
++	if (md->wake_armed & BIT(0))
++		disable_irq_wake(md->irq_ccif1);
++	if (md->wake_armed & BIT(1))
++		disable_irq_wake(md->irq_wdt);
++	md->wake_armed = 0;
++	/*
++	 * Awake again: the receive works take what waits in the rings. Only
++	 * here, with the other devices (the PMIC's wrapper for the RPC
++	 * answers) resumed; until now the CCIF interrupt still reads in place.
++	 */
++	if (READ_ONCE(md->asleep)) {
++		spin_lock_irqsave(&md->sleep_lock, flags);
++		WRITE_ONCE(md->asleep, false);
++		ch = md->asleep_ch;
++		spin_unlock_irqrestore(&md->sleep_lock, flags);
++		ccci_kick_rx(md);
++		if (ch & BIT(CCIF_CH_SRAM))
++			queue_work(md->wq, &md->hs1_work);
++	}
++	if (!md->let_go)
++		return 0;
++	/* Samsung's kernel set CCIF_CON again after its sleep (to RAM) */
++	con = readl(md->ccif_ap + CCIF_AP_CON);
++	if (con != md->ccif_con) {
++		dev_warn(dev, "CCIF_CON %#x after the sleep, %#x before: put back\n", con,
++			 md->ccif_con);
++		writel(md->ccif_con, md->ccif_ap + CCIF_AP_CON);
++	}
++	regmap_read(md->spm, SPM_PWR_STATUS, &pwr);
++	regmap_read(md->infracfg, INFRA_MD_SRCCLKENA, &clk);
++	if (!(pwr & PWR_STATUS_MD1) || (clk & 0xff) != MD_SRCCLKENA_ON)
++		dev_err(dev, "after the sleep: MD1 power %s, SRCCLKENA %#x\n",
++			pwr & PWR_STATUS_MD1 ? "on" : "OFF", clk & 0xff);
++	if (md->modem_woke)
++		dev_info(dev, "woken by the modem: %s on q%u ch %u (%s), IPC %04x type %u; %lu quiet packets and %lu interrupts asleep so far\n",
++			 wake_reasons[md->why.reason], md->why.q, md->why.ch,
++			 md->why.port ?: "-", md->why.ipc, md->why.type, md->asleep_quiet,
++			 md->asleep_irqs);
++	/* VMODEM looked at once the freezable workqueue runs again */
++	if (READ_ONCE(md->guard_fast_done) && md_running(md))
++		mod_delayed_work(system_freezable_wq, &md->guard_slow, 0);
++	return 0;
++}
++#endif
++
++static const struct dev_pm_ops ccci_pm_ops = {
++#ifdef CONFIG_PM_SLEEP
++	.suspend = ccci_suspend,
++	.resume = ccci_resume,
++	.suspend_noirq = ccci_suspend_noirq,
++	.resume_noirq = ccci_resume_noirq,
++#endif
++};
++
++/*
++ * Airplane mode: a soft WWAN rfkill. GNOME's airplane mode (and `rfkill
++ * block wwan`) blocks it, systemd-rfkill keeps its state across boots;
++ * the kernel does nothing to the MD itself: the RIL (a13-ril) watches
++ * /dev/rfkill and turns the radio off and on with Samsung IPC.
++ */
++static int ccci_rfkill_set_block(void *data, bool blocked)
++{
++	struct ccci_md *md = data;
++
++	dev_info(md->dev, "airplane mode %s (rfkill): the RIL turns the radio %s\n",
++		 blocked ? "on" : "off", blocked ? "off" : "on");
++	return 0;
++}
++
++static const struct rfkill_ops ccci_rfkill_ops = {
++	.set_block = ccci_rfkill_set_block,
++};
++
++/*
++ * Off by default: with the WWAN rfkill registered, the first system sleep
++ * after a boot stalled 120 s before the freezer (systemd-rfkill timed out
++ * at the same moment); without it the same sleep went straight on. Until
++ * that is understood, mtk_ccci_mt6768.rfkill=1 on the command line brings
++ * it back for the test that finds the cause.
++ */
++static bool ccci_rfkill_on;
++module_param_named(rfkill, ccci_rfkill_on, bool, 0444);
++MODULE_PARM_DESC(rfkill, "register the modem's WWAN rfkill (airplane mode)");
++
++static void ccci_rfkill_init(struct ccci_md *md)
++{
++	int ret;
++
++	if (!ccci_rfkill_on)
++		return;
++	md->rfkill = rfkill_alloc("modem", md->dev, RFKILL_TYPE_WWAN, &ccci_rfkill_ops, md);
++	if (!md->rfkill)
++		return;
++	rfkill_init_sw_state(md->rfkill, false);
++	ret = rfkill_register(md->rfkill);
++	if (ret) {
++		dev_warn(md->dev, "rfkill: %d\n", ret);
++		rfkill_destroy(md->rfkill);
++		md->rfkill = NULL;
++	}
++}
++
++static void ccci_rfkill_exit(struct ccci_md *md)
++{
++	if (!md->rfkill)
++		return;
++	rfkill_unregister(md->rfkill);
++	rfkill_destroy(md->rfkill);
++	md->rfkill = NULL;
++}
++
++/* ---- sysfs: /sys/kernel/ccci, as Samsung's kernel had it ---- */
++
++static struct ccci_md *ccci_the_md;
++
++static ssize_t boot_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "md1:%d\n", ccci_get_state(ccci_the_md));
++}
++
++static ssize_t md1_postfix_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s\n", ccci_the_md->postfix);
++}
++
++/*
++ * The Samsung IPC indications (group << 8 | index, in hex) that never
++ * wake the AP from its sleep: they wait in the ring for the next wake-up.
++ * The RIL may set its own list; an empty write clears it.
++ */
++static ssize_t ipc_quiet_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct ccci_md *md = ccci_the_md;
++	int i, n = 0;
++
++	for (i = 0; i < md->num_ipc_quiet; i++)
++		n += sysfs_emit_at(buf, n, "%s%04x", i ? " " : "", md->ipc_quiet[i]);
++	n += sysfs_emit_at(buf, n, "\n");
++	return n;
++}
++
++static ssize_t ipc_quiet_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct ccci_md *md = ccci_the_md;
++	u16 list[CCCI_IPC_QUIET_MAX];
++	char *copy, *p, *tok;
++	int i, n = 0, ret = 0;
++
++	copy = kstrndup(buf, count, GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++	p = strim(copy);
++	while ((tok = strsep(&p, " \t,")) != NULL) {
++		if (!*tok)
++			continue;
++		if (n == CCCI_IPC_QUIET_MAX) {
++			ret = -E2BIG;
++			break;
++		}
++		ret = kstrtou16(tok, 16, &list[n]);
++		if (ret)
++			break;
++		n++;
++	}
++	kfree(copy);
++	if (ret)
++		return ret;
++	/* the interrupt reads it without a lock: shrink, fill, grow */
++	WRITE_ONCE(md->num_ipc_quiet, 0);
++	for (i = 0; i < n; i++)
++		WRITE_ONCE(md->ipc_quiet[i], list[i]);
++	WRITE_ONCE(md->num_ipc_quiet, n);
++	return count;
++}
++
++static struct kobj_attribute boot_attr = __ATTR_RO(boot);
++static struct kobj_attribute postfix_attr = __ATTR_RO(md1_postfix);
++static struct kobj_attribute ipc_quiet_attr = __ATTR_RW(ipc_quiet);
++
++static struct attribute *ccci_attrs[] = {
++	&boot_attr.attr,
++	&postfix_attr.attr,
++	&ipc_quiet_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group ccci_attr_group = {
++	.attrs = ccci_attrs,
++};
++
++/* ---- debugfs ---- */
++
++static int state_show(struct seq_file *s, void *unused)
++{
++	struct ccci_md *md = s->private;
++	u32 pwr, sta, sta2, prot, prot1, dummy;
++
++	regmap_read(md->spm, SPM_MD1_PWR_CON, &pwr);
++	regmap_read(md->spm, SPM_PWR_STATUS, &sta);
++	regmap_read(md->spm, SPM_PWR_STATUS_2ND, &sta2);
++	regmap_read(md->infracfg, INFRA_PROT_STA, &prot);
++	regmap_read(md->infracfg, INFRA_PROT1_STA, &prot1);
++	regmap_read(md->infracfg, INFRA_AP2MD_DUMMY, &dummy);
++	seq_printf(s, "state %d, powered %d, let go %d, tags %s\n", ccci_get_state(md),
++		   md->powered, md->let_go, md->tags_ok ? "ok" : "bad");
++	seq_printf(s, "MD1_PWR_CON %#x, PWR_STATUS %#x/%#x\n", pwr, sta, sta2);
++	seq_printf(s, "bus protection %#x/%#x, AP2MD dummy %#x\n", prot, prot1, dummy);
++	seq_printf(s, "image %pa, %#x bytes; postfix %s\n", &md->img_phys, md->img_size,
++		   md->postfix);
++	seq_printf(s, "cacheable shared memory writable by the AP: %d\n", md->csmem_ap_rw);
++	seq_printf(s, "runtime data %u bytes\n", md->rt_len);
++	seq_printf(s, "peer wake-ups from the MD: %lu\n", md->peer_wakeups);
++	seq_printf(s, "packets for channels without a port: %lu\n", md->noport_packets);
++	seq_printf(s, "sleeps %lu, woken by the modem %lu, interrupts asleep %lu, quiet packets left asleep %lu; wakeup %s\n",
++		   md->sleeps, md->modem_wakes, md->asleep_irqs, md->asleep_quiet,
++		   device_may_wakeup(md->dev) ? "enabled" : "disabled");
++	seq_printf(s, "VMODEM guard: put back %u times, %s\n", md->guard_restores,
++		   md->guard_fast_done ? "slow part" : "fast part");
++	ccci_cldma_show(md, s);
++	if (md->powered) {
++		int i;
++
++		seq_printf(s, "CCIF busy %#x, start %#x, rchnum %#x\n",
++			   readl(md->ccif_ap + 0x04), readl(md->ccif_ap + 0x08),
++			   readl(md->ccif_ap + 0x10));
++		for (i = 0; i < CCIF_QUEUES; i++) {
++			struct ccci_ring *r = md->q[i].cur;
++
++			seq_printf(s, "q%d rx %u/%u of %u, tx %u/%u of %u\n", i,
++				   le32_to_cpu(READ_ONCE(r->ctl->rx_read)),
++				   le32_to_cpu(READ_ONCE(r->ctl->rx_write)), r->rx_len,
++				   le32_to_cpu(READ_ONCE(r->ctl->tx_read)),
++				   le32_to_cpu(READ_ONCE(r->ctl->tx_write)), r->tx_len);
++		}
++	}
++	for (int i = 0; i < md->num_ports; i++)
++		if (md->ports[i].dropped)
++			seq_printf(s, "%s: %lu packets dropped\n", md->ports[i].name,
++				   md->ports[i].dropped);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(state);
++
++static int tags_show(struct seq_file *s, void *unused)
++{
++	struct ccci_md *md = s->private;
++	int i;
++	u32 j;
++
++	for (i = 0; i < md->num_tags; i++) {
++		seq_printf(s, "%-24s %#06x %5u:", md->tag[i].name, md->tag[i].off, md->tag[i].size);
++		for (j = 0; j < md->tag[i].size && j < 32; j += 4)
++			seq_printf(s, " %08x", get_unaligned_le32(md->tags + md->tag[i].off + j));
++		seq_putc(s, '\n');
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(tags);
++
++static ssize_t start_write(struct file *f, const char __user *buf, size_t n, loff_t *ppos)
++{
++	struct ccci_md *md = f->private_data;
++	int ret = ccci_md_start(md);
++
++	return ret ? ret : n;
++}
++
++static const struct file_operations start_fops = {
++	.open = simple_open,
++	.write = start_write,
++};
++
++static ssize_t stop_write(struct file *f, const char __user *buf, size_t n, loff_t *ppos)
++{
++	struct ccci_md *md = f->private_data;
++	int ret = ccci_md_stop(md);
++
++	return ret ? ret : n;
++}
++
++static const struct file_operations stop_fops = {
++	.open = simple_open,
++	.write = stop_write,
++};
++
++static struct debugfs_blob_wrapper ee_blob, rt_blob, query_blob;
++
++static void ccci_debugfs_init(struct ccci_md *md)
++{
++	md->debugfs = debugfs_create_dir("mtk-ccci", NULL);
++	debugfs_create_file("state", 0400, md->debugfs, md, &state_fops);
++	debugfs_create_file("tags", 0400, md->debugfs, md, &tags_fops);
++	debugfs_create_file("start", 0200, md->debugfs, md, &start_fops);
++	debugfs_create_file("stop", 0200, md->debugfs, md, &stop_fops);
++	debugfs_create_bool("trace", 0600, md->debugfs, &md->trace);
++	/* VMODEM's step (0.5 V + 6.25 mV each) if LK left 0; 0: leave it */
++	debugfs_create_u32("vmodem_vosel", 0600, md->debugfs, &md->vmodem_vosel);
++	/* 1: put VMODEM back when the MD sets it to 0 (on by default) */
++	debugfs_create_bool("vmodem_guard", 0600, md->debugfs, &md->vmodem_guard);
++	/* 1: have the secure world start the SPM's DVFS firmware first */
++	debugfs_create_bool("spm_vcorefs", 0600, md->debugfs, &md->spm_vcorefs);
++	/* 1: the RF LDOs also to the MD's SRCLKEN_IN1 at a start (default) */
++	debugfs_create_bool("rf_ldo_hw", 0600, md->debugfs, &md->rf_ldo_hw);
++	/* 1: run the diagnostic sampler at the next start (off by default) */
++	debugfs_create_bool("sample_log", 0600, md->debugfs, &md->sample_log);
++	/* how long the sampler watches the MD after a start, in seconds */
++	debugfs_create_u32("sample_s", 0600, md->debugfs, &md->sample_s);
++	/* 1: the sampler answers the MD's DVFS requests in SPM2MD itself */
++	debugfs_create_bool("spm2md_ack", 0600, md->debugfs, &md->spm2md_ack);
++	/* 1 (default): the sampler counts the RF pins' edges in fast bursts */
++	debugfs_create_bool("pin_probe", 0600, md->debugfs, &md->pin_probe);
++	/* 1 (default): 40 ms timelines of the RF pins while the MD transmits */
++	debugfs_create_bool("tx_timeline", 0600, md->debugfs, &md->tx_timeline);
++	/* 1 (default): start the CLDMA's receive queue with the MD */
++	debugfs_create_bool("cldma_rx", 0600, md->debugfs, &md->cldma_rx);
++	/* the exception area: MDCCCI_DBG, MDSS_DBG (the boot trace), ... */
++	ee_blob.data = md->smem;
++	ee_blob.size = SMEM_EE_SIZE;
++	debugfs_create_blob("smem-ee", 0400, md->debugfs, &ee_blob);
++	rt_blob.data = md->smem + SMEM_RUNTIME;
++	rt_blob.size = 0x1000;
++	debugfs_create_blob("runtime-data", 0400, md->debugfs, &rt_blob);
++	query_blob.data = md->md_query;
++	query_blob.size = sizeof(md->md_query);
++	debugfs_create_blob("md-query", 0400, md->debugfs, &query_blob);
++}
++
++/* ---- probe ---- */
++
++static int map_region(struct ccci_md *md, const char *name, struct resource *res)
++{
++	int ret = of_reserved_mem_region_to_resource_byname(md->dev->of_node, name, res);
++
++	if (ret)
++		dev_err(md->dev, "memory region %s: %d\n", name, ret);
++	return ret;
++}
++
++static int ccci_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct device_node *pwrap_np;
++	struct resource res, *pins;
++	struct ccci_md *md;
++	u32 pwr;
++	int i, ret;
++
++	if (ccci_the_md)
++		return -EBUSY;
++	md = devm_kzalloc(dev, sizeof(*md), GFP_KERNEL);
++	if (!md)
++		return -ENOMEM;
++	md->dev = dev;
++	mutex_init(&md->lock);
++	spin_lock_init(&md->state_lock);
++	md->state = MD_STATE_GATED;
++	md->first_start = true;
++	spin_lock_init(&md->sleep_lock);
++	/* the signal level and icons, the RRC state: every second or so */
++	md->ipc_quiet[0] = 0x0701;
++	md->ipc_quiet[1] = 0x0706;
++	md->ipc_quiet[2] = 0x0d19;
++	md->ipc_quiet[3] = 0x0f36;
++	md->num_ipc_quiet = 4;
++	md->boot_data[2] = ~0u;
++
++	md->infracfg = syscon_regmap_lookup_by_phandle(np, "mediatek,infracfg");
++	md->topckgen = syscon_regmap_lookup_by_phandle(np, "mediatek,topckgen");
++	md->spm = syscon_regmap_lookup_by_phandle(np, "mediatek,scpsys");
++	md->apmixed = syscon_regmap_lookup_by_phandle(np, "mediatek,apmixedsys");
++	if (IS_ERR(md->infracfg) || IS_ERR(md->topckgen) || IS_ERR(md->spm) ||
++	    IS_ERR(md->apmixed))
++		return dev_err_probe(dev, -ENODEV, "syscons\n");
++
++	md->ccif_ap = devm_platform_ioremap_resource_byname(pdev, "ccif-ap");
++	md->ccif_md = devm_platform_ioremap_resource_byname(pdev, "ccif-md");
++	md->ccif2_ap = devm_platform_ioremap_resource_byname(pdev, "ccif2-ap");
++	md->sleep_md = devm_platform_ioremap_resource_byname(pdev, "sleep-md");
++	md->md_boot = devm_platform_ioremap_resource_byname(pdev, "md-boot");
++	md->md_rgu = devm_platform_ioremap_resource_byname(pdev, "md-rgu");
++	md->md_pll = devm_platform_ioremap_resource_byname(pdev, "md-pll");
++	md->md_clksw = devm_platform_ioremap_resource_byname(pdev, "md-clksw");
++	if (IS_ERR(md->ccif_ap) || IS_ERR(md->ccif_md) || IS_ERR(md->ccif2_ap) ||
++	    IS_ERR(md->sleep_md) ||
++	    IS_ERR(md->md_boot) ||
++	    IS_ERR(md->md_rgu) || IS_ERR(md->md_pll) || IS_ERR(md->md_clksw))
++		return dev_err_probe(dev, -ENODEV, "registers\n");
++
++	/* the pins' input levels, read only: the pin controller owns the block */
++	pins = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gpio-din");
++	if (pins)
++		md->gpio_din = devm_ioremap(dev, pins->start, resource_size(pins));
++
++	/* the CLDMA's receive side (optional: older DTs lack it) */
++	ret = ccci_cldma_probe(md, pdev);
++	if (ret)
++		return dev_err_probe(dev, ret, "CLDMA\n");
++
++	/* the PMIC through its wrapper's regmap; waited for if not there yet */
++	pwrap_np = of_parse_phandle(np, "mediatek,pwrap", 0);
++	if (pwrap_np) {
++		struct platform_device *pwrap = of_find_device_by_node(pwrap_np);
++
++		of_node_put(pwrap_np);
++		md->pmic = pwrap ? dev_get_regmap(&pwrap->dev, NULL) : NULL;
++		if (pwrap)
++			put_device(&pwrap->dev);
++		if (!md->pmic)
++			return dev_err_probe(dev, -EPROBE_DEFER, "PMIC wrapper\n");
++		regmap_read(md->pmic, MT6358_VMODEM_ELR0, &md->lk_vmodem_vosel);
++		md->lk_vmodem_vosel &= MT6358_VOSEL_MASK;
++	}
++	md->vmodem_vosel = VMODEM_DEFAULT_VOSEL;
++	md->vmodem_guard = true;
++	md->rf_ldo_hw = true;
++	/* the sampler only on request, and for a minute */
++	md->sample_log = false;
++	md->sample_s = 60;
++	/* the RF pins' diagnostics: off unless asked for (debugfs) */
++	md->pin_probe = false;
++	md->tx_timeline = false;
++	md->cldma_rx = true;
++
++	ret = devm_clk_bulk_get_all(dev, &md->clks);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "clocks\n");
++	md->num_clks = ret;
++
++	/* the shared memory: only the part the AP may touch is mapped */
++	ret = map_region(md, "smem", &res);
++	if (ret)
++		return ret;
++	md->smem_phys = res.start;
++	md->smem_size = SMEM_AP_SIZE;
++	md->smem_md_size = resource_size(&res);
++	if (resource_size(&res) < SMEM_AP_SIZE)
++		return dev_err_probe(dev, -EINVAL, "shared memory too small\n");
++	md->smem = devm_memremap(dev, md->smem_phys, md->smem_size, MEMREMAP_WC);
++	if (IS_ERR(md->smem))
++		return dev_err_probe(dev, PTR_ERR(md->smem), "shared memory\n");
++	ret = map_region(md, "csmem", &res);
++	if (ret)
++		return ret;
++	md->csmem_phys = res.start;
++	md->csmem_size = resource_size(&res);
++	ret = map_region(md, "image", &res);
++	if (ret)
++		return ret;
++	md->img_phys = res.start;
++	ret = map_region(md, "lk-tags", &res);
++	if (ret)
++		return ret;
++	md->tags_size = resource_size(&res);
++	md->tags = devm_memremap(dev, res.start, md->tags_size, MEMREMAP_WC);
++	if (IS_ERR(md->tags))
++		return dev_err_probe(dev, PTR_ERR(md->tags), "LK's tags\n");
++	parse_tags(md);
++	log_supplies(md, "at probe");
++
++	/* MD1 must be off: what LK left is all we know how to start from */
++	regmap_read(md->spm, SPM_PWR_STATUS, &pwr);
++	if (pwr & PWR_STATUS_MD1) {
++		dev_err(dev, "MD1 is powered already: not touched\n");
++		md->state = MD_STATE_INVALID;
++	}
++
++	md->wq = alloc_workqueue("ccci", WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
++	if (!md->wq)
++		return -ENOMEM;
++	for (i = 0; i < CCIF_QUEUES; i++) {
++		md->q[i].md = md;
++		md->q[i].index = i;
++		spin_lock_init(&md->q[i].lock);
++		INIT_WORK(&md->q[i].rx_work, ccci_rx_work);
++	}
++	INIT_WORK(&md->hs1_work, ccci_hs1_work);
++	INIT_WORK(&md->ee_work, ccci_ee_work);
++	INIT_DELAYED_WORK(&md->boot_watch, boot_watch);
++	INIT_WORK(&md->sampler, sampler_work);
++	INIT_WORK(&md->guard_fast, vmodem_guard_fast);
++	INIT_DEFERRABLE_WORK(&md->guard_slow, vmodem_guard_slow);
++
++	md->irq_ccif0 = platform_get_irq_byname(pdev, "ccif0");
++	md->irq_ccif1 = platform_get_irq_byname(pdev, "ccif1");
++	md->irq_wdt = platform_get_irq_byname(pdev, "mdwdt");
++	if (md->irq_ccif0 < 0 || md->irq_ccif1 < 0 || md->irq_wdt < 0) {
++		ret = -ENODEV;
++		goto err_wq;
++	}
++	/*
++	 * Not before the CCIF clocks are on, nor the MD running. Line 0 stays
++	 * on while the AP sleeps and decides itself whether to wake it.
++	 */
++	ret = devm_request_irq(dev, md->irq_ccif0, ccci_ccif_irq0,
++			       IRQF_NO_AUTOEN | IRQF_NO_SUSPEND, "ccif0", md);
++	if (!ret)
++		ret = devm_request_irq(dev, md->irq_ccif1, ccci_ccif_irq1, IRQF_NO_AUTOEN,
++				       "ccif1", md);
++	if (!ret)
++		ret = devm_request_threaded_irq(dev, md->irq_wdt, NULL, md_wdt_irq,
++						IRQF_NO_AUTOEN | IRQF_ONESHOT, "mdwdt", md);
++	if (ret)
++		goto err_wq;
++
++	ret = ccci_ports_init(md);
++	if (ret)
++		goto err_wq;
++
++	ccci_the_md = md;
++	/* the modem wakes the AP for calls and messages (power/wakeup) */
++	device_init_wakeup(dev, true);
++	ccci_rfkill_init(md);
++	md->kobj = kobject_create_and_add("ccci", kernel_kobj);
++	if (md->kobj && sysfs_create_group(md->kobj, &ccci_attr_group))
++		dev_warn(dev, "sysfs\n");
++	ccci_debugfs_init(md);
++	platform_set_drvdata(pdev, md);
++	dev_info(dev, "MD1 %s, %d tags from LK%s\n", md->state == MD_STATE_GATED ? "off" : "on",
++		 md->num_tags, md->tags_ok ? "" : ", not usable");
++	return 0;
++
++err_wq:
++	destroy_workqueue(md->wq);
++	return ret;
++}
++
++static void ccci_remove(struct platform_device *pdev)
++{
++	struct ccci_md *md = platform_get_drvdata(pdev);
++
++	ccci_md_stop(md);
++	debugfs_remove_recursive(md->debugfs);
++	if (md->kobj)
++		kobject_put(md->kobj);
++	ccci_rfkill_exit(md);
++	device_init_wakeup(&pdev->dev, false);
++	ccci_ports_exit(md);
++	destroy_workqueue(md->wq);
++	ccci_the_md = NULL;
++}
++
++static const struct of_device_id ccci_of_match[] = {
++	{ .compatible = "mediatek,mt6768-ccci" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ccci_of_match);
++
++static struct platform_driver ccci_driver = {
++	.probe = ccci_probe,
++	.remove = ccci_remove,
++	.driver = {
++		.name = "mtk-ccci-mt6768",
++		.of_match_table = ccci_of_match,
++		.pm = pm_sleep_ptr(&ccci_pm_ops),
++		/* a running modem cannot be unbound safely */
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(ccci_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6768 modem (CCCI over CCIF)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/ccci/port.c b/drivers/soc/mediatek/ccci/port.c
+new file mode 100644
+index 000000000..d744280b9
+--- /dev/null
++++ b/drivers/soc/mediatek/ccci/port.c
+@@ -0,0 +1,1101 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek CCCI on the MT6768: the ports
++ *
++ * The character devices keep the interface Samsung's kernel gave its
++ * user space, which our tools (a13-mdinit, a13-ipc, a13-ril, a13-speechd)
++ * were written against:
++ *
++ *   ccci_fs        the MD's file system requests (its NVRAM), served by
++ *                  a13-mdinit; the user reads and writes the CCCI header,
++ *                  and starts the MD here (CCCI_IOC_DO_START_MD)
++ *   ttyC0          AT commands, payload only
++ *   ccci_aud       speech control, with the header; what the MD sends
++ *                  while nobody has it open is kept for the next reader
++ *                  (its "MD alive" comes at the boot, long before a call)
++ *   umts_ipc0/1    Samsung IPC for SIM 1 and 2, payload only; poll()
++ *                  says POLLHUP once when the MD leaves READY
++ *   ccci_ipc_5     MediaTek IPC (ILM) for the AP's task 5 (CCCIIPC):
++ *                  the time service
++ *   ccci_ccb_ctrl  the CCB control region, mmap and its ioctls
++ *   ccci_raw_audio the speech parameters' region, mmap
++ *
++ * The control, system, status and RPC channels are handled here.
++ */
++
++#include <linux/fs.h>
++#include <linux/of.h>
++#include <linux/gpio/consumer.h>
++#include <linux/ioctl.h>
++#include <linux/mm.h>
++#include <linux/poll.h>
++#include <linux/device.h>
++#include <linux/random.h>
++#include <linux/slab.h>
++#include <linux/timekeeping.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++
++#include "ccci.h"
++
++#define RXQ_MAX			256
++
++/* ioctls on every char port, as Samsung's kernel numbers them */
++#define CCCI_IOC_MAGIC			'C'
++#define CCCI_IOC_GET_MD_STATE		_IOR(CCCI_IOC_MAGIC, 1, unsigned int)
++#define CCCI_IOC_DO_START_MD		_IO(CCCI_IOC_MAGIC, 13)
++#define CCCI_IOC_SET_BOOT_DATA		_IOW(CCCI_IOC_MAGIC, 47, unsigned int[16])
++
++/* the CCB control region */
++struct ccb_config {
++	u32 user_id;
++	u8 core_id;
++	u32 dl_page_size, ul_page_size, dl_buff_size, ul_buff_size;
++};
++
++struct ccb_ctrl_info {
++	u32 user_id, ctrl_offset, ctrl_addr, ctrl_length;
++};
++
++#define CCCI_IOC_GET_CCB_CONFIG_LENGTH	_IOR(CCCI_IOC_MAGIC, 63, unsigned int)
++#define CCCI_IOC_GET_CCB_CONFIG		_IOWR(CCCI_IOC_MAGIC, 64, struct ccb_config)
++#define CCCI_IOC_CCB_CTRL_INFO		_IOWR(CCCI_IOC_MAGIC, 71, struct ccb_ctrl_info)
++
++/* the time service on ccci_ipc_5 */
++#define CCCI_IPC_UPDATE_TIME		_IO('P', 4)
++#define CCCI_IPC_UPDATE_TIMEZONE	_IO('P', 6)
++
++/*
++ * The CCB buffers, in the order of the control region: the MD's DHL
++ * logger (control, exception, PS, three hardware loggers, eleven dummies
++ * and a padding one), its monitor (MDM) and META. Page size and size of
++ * each direction (DL: the MD's, UL: the AP's). A user's first buffer is
++ * its slot in the control region.
++ */
++#define CCB_USER_DHL		1
++#define CCB_USER_MDM		2
++#define CCB_USER_META		3
++#define MD_HW_PAGE		512
++
++static const struct {
++	u8 user;
++	u32 dl_page, ul_page, dl_size, ul_size;
++} ccb_buffers[] = {
++	{ CCB_USER_DHL, 1024, 1024, 1024 * 32, 1024 * 32 },
++	{ CCB_USER_DHL, 20 * 1024, 128, 20 * 1024 * 6, 128 },
++	{ CCB_USER_DHL, MD_HW_PAGE, 1024, MD_HW_PAGE * 72, 1024 * 32 },
++	{ CCB_USER_DHL, MD_HW_PAGE, 128, MD_HW_PAGE * 64, 128 },
++	{ CCB_USER_DHL, MD_HW_PAGE, 128, MD_HW_PAGE * 64, 128 },
++	{ CCB_USER_DHL, MD_HW_PAGE, 128, MD_HW_PAGE * 256, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128, 128 },
++	{ CCB_USER_DHL, 128, 128, 128 * 5, 128 },
++	{ CCB_USER_MDM, MD_HW_PAGE, 1024, MD_HW_PAGE * 32, 1024 * 16 },
++	{ CCB_USER_META, 65 * 1024, 63 * 1024, 65 * 1024 * 8, 63 * 1024 * 8 },
++};
++
++static int ccb_first_slot(u32 user)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ccb_buffers); i++)
++		if (ccb_buffers[i].user == user)
++			return i;
++	return -1;
++}
++
++/*
++ * The control region, before every start: for buffer i, at i * 64, a DL
++ * then an UL slot of 32 bytes, 0xddbbccaa, four zero words, page size,
++ * buffer size, 0xeeff0011. The MD's buffer manager reads the sizes
++ * there; nothing else clears the region.
++ */
++void ccci_fill_ccb_ctrl(struct ccci_md *md)
++{
++	__le32 *c = (__le32 *)(md->smem + SMEM_CCB_CTRL);
++	int i, d;
++
++	memset(c, 0, SMEM_CCB_CTRL_SIZE);
++	for (i = 0; i < ARRAY_SIZE(ccb_buffers); i++) {
++		u32 sz[2][2] = {
++			{ ccb_buffers[i].dl_page, ccb_buffers[i].dl_size },
++			{ ccb_buffers[i].ul_page, ccb_buffers[i].ul_size },
++		};
++
++		for (d = 0; d < 2; d++) {
++			__le32 *s = c + i * 16 + d * 8;
++
++			s[0] = cpu_to_le32(0xddbbccaa);
++			s[5] = cpu_to_le32(sz[d][0]);
++			s[6] = cpu_to_le32(sz[d][1]);
++			s[7] = cpu_to_le32(0xeeff0011);
++		}
++	}
++	wmb();
++}
++
++/* ---- the ports ---- */
++
++#define KPORT(_name, _rx, _tx, _q, _recv) \
++	{ .name = _name, .kind = PORT_KERNEL, .rx_ch = _rx, .tx_ch = _tx, \
++	  .txq = _q, .recv = _recv }
++
++static void ctrl_recv(struct ccci_port *port, struct sk_buff *skb);
++static void sys_recv(struct ccci_port *port, struct sk_buff *skb);
++static void status_recv(struct ccci_port *port, struct sk_buff *skb);
++/*
++ * GET_GPIO_ADC: the MD names up to 3 (157-byte request) or 10 (425
++ * bytes) GPIOs and asks for their numbers (bit 0 of the mask) and values
++ * (bit 1), and maybe an ADC channel (bits 4, 5). The answer: the pins'
++ * numbers as the MD sees them (the AP's), their values, the ADC's number
++ * and sum, 0x0f in every byte not known. On this board the MD reads the
++ * FDD band detection pins to pick its RF settings ("DRDI"): unanswered,
++ * its RF check asserts with 0x0f0f0f0f.
++ */
++static const char * const md_gpio_names[][2] = {
++	/* as the MD names them, as LK's device tree does */
++	{ "GPIO_FDD_Band_Support_Detection_1", "GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_2", "GPIO_FDD_BAND_SUPPORT_DETECT_2ND_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_3", "GPIO_FDD_BAND_SUPPORT_DETECT_3RD_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_4", "GPIO_FDD_BAND_SUPPORT_DETECT_4TH_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_5", "GPIO_FDD_BAND_SUPPORT_DETECT_5TH_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_6", "GPIO_FDD_BAND_SUPPORT_DETECT_6TH_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_7", "GPIO_FDD_BAND_SUPPORT_DETECT_7TH_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_8", "GPIO_FDD_BAND_SUPPORT_DETECT_8TH_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_9", "GPIO_FDD_BAND_SUPPORT_DETECT_9TH_PIN" },
++	{ "GPIO_FDD_Band_Support_Detection_A", "GPIO_FDD_BAND_SUPPORT_DETECT_ATH_PIN" },
++};
++
++static const char *md_gpio_dt_name(const char *name)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(md_gpio_names); i++)
++		if (!strcmp(name, md_gpio_names[i][0]))
++			return md_gpio_names[i][1];
++	return name;
++}
++
++/* the readable GPIO of that name (an index of md_gpio), or -1 */
++static int md_gpio_find(struct ccci_md *md, const char *name)
++{
++	const char *dt = md_gpio_dt_name(name);
++	int i;
++
++	for (i = 0; i < md->num_md_gpios; i++)
++		if (!strcmp(dt, md->md_gpio_name[i]))
++			return i;
++	return -1;
++}
++
++/* the pin number of that name, readable or not, or -1 */
++static int md_pin_find(struct ccci_md *md, const char *name)
++{
++	const char *dt = md_gpio_dt_name(name);
++	int i = md_gpio_find(md, name);
++
++	if (i >= 0)
++		return md->md_gpio_pin[i];
++	for (i = 0; i < md->num_md_pins; i++)
++		if (!strcmp(dt, md->md_pin_name[i]))
++			return md->md_pin[i];
++	return -1;
++}
++
++static u32 rpc_gpio_adc(struct ccci_md *md, const u8 *in, u32 len, u8 *out)
++{
++	unsigned int n, i, req, valid, name_len = 34;
++	const u8 *names;
++	__le32 *num, *val;
++	char name[35];
++
++	if (!in || (len != 157 && len != 425)) {
++		dev_info(md->dev, "rpc: GPIO/ADC request of %u bytes\n", len);
++		return 0;
++	}
++	if (len == 157) {
++		n = 3;
++		req = in[0];
++		valid = in[1];
++		names = in + 2;
++	} else {
++		n = 10;
++		req = get_unaligned_le16(in);
++		valid = get_unaligned_le16(in + 2);
++		names = in + 4;
++	}
++	num = (__le32 *)out;
++	val = num + n;
++	memset(out, 0xf, (2 * n + 2) * 4);
++	for (i = 0; i < n; i++) {
++		int k, pin, v = -1;
++
++		if (!(valid & BIT(i)))
++			continue;
++		memcpy(name, names + i * name_len, name_len);
++		name[name_len] = 0;
++		k = md_gpio_find(md, name);
++		pin = md_pin_find(md, name);
++		if (pin >= 0 && (req & BIT(0)))
++			put_unaligned_le32(pin, &num[i]);
++		if (k >= 0 && (req & BIT(1)) && md->md_gpio[k]) {
++			v = gpiod_get_raw_value(md->md_gpio[k]);
++			if (v >= 0)
++				put_unaligned_le32(v, &val[i]);
++		}
++		dev_info(md->dev, "rpc: GPIO %s: %s, pin %d, value %d\n", name,
++			 pin >= 0 ? "known" : "unknown", pin, v);
++	}
++	if (req & (BIT(4) | BIT(5)))
++		dev_info(md->dev, "rpc: ADC %.33s asked: not known\n",
++			 (const char *)names + n * name_len + n * 4);
++	return (2 * n + 2) * 4;
++}
++
++static void rpc_recv(struct ccci_port *port, struct sk_buff *skb);
++
++static const struct ccci_port port_table[] = {
++	KPORT("ctrl", CH_CONTROL_RX, CH_CONTROL_TX, 0, ctrl_recv),
++	KPORT("sys", CH_SYSTEM_RX, CH_SYSTEM_TX, 0, sys_recv),
++	KPORT("status", CH_STATUS_RX, CH_STATUS_TX, 0, status_recv),
++	KPORT("rpc", CH_RPC_RX, CH_RPC_TX, 1, rpc_recv),
++	{ .name = "ccci_fs", .kind = PORT_CHAR_HDR, .rx_ch = CH_FS_RX, .tx_ch = CH_FS_TX,
++	  .txq = 4 },
++	{ .name = "ttyC0", .kind = PORT_CHAR, .rx_ch = CH_UART2_RX, .tx_ch = CH_UART2_TX,
++	  .txq = 5 },
++	{ .name = "ccci_aud", .kind = PORT_CHAR_HDR, .rx_ch = CH_PCM_RX, .tx_ch = CH_PCM_TX,
++	  .txq = 0, .keep_closed = 1 },
++	{ .name = "umts_ipc0", .kind = PORT_CHAR, .rx_ch = CH_RIL_IPC0_RX,
++	  .tx_ch = CH_RIL_IPC0_TX, .txq = 1, .hup_on_reset = 1, .sipc = 1 },
++	{ .name = "umts_ipc1", .kind = PORT_CHAR, .rx_ch = CH_RIL_IPC1_RX,
++	  .tx_ch = CH_RIL_IPC1_TX, .txq = 1, .hup_on_reset = 1, .sipc = 1 },
++	{ .name = "ccci_ipc_5", .kind = PORT_IPC, .rx_ch = CH_IPC_RX, .tx_ch = CH_IPC_TX,
++	  .txq = 1, .ipc_task = 5 },
++	{ .name = "ccci_ccb_ctrl", .kind = PORT_SMEM, .smem_off = SMEM_CCB_CTRL,
++	  .smem_size = SMEM_CCB_CTRL_SIZE },
++	{ .name = "ccci_raw_audio", .kind = PORT_SMEM, .smem_off = SMEM_AUDIO,
++	  .smem_size = SMEM_AUDIO_SIZE },
++};
++
++#define AP_UNIFY_ID		BIT(31)
++
++static struct ccci_port *ipc_port_for(struct ccci_md *md, u32 unify_id)
++{
++	int i;
++
++	if (!(unify_id & AP_UNIFY_ID))
++		return NULL;
++	for (i = 0; i < md->num_ports; i++)
++		if (md->ports[i].kind == PORT_IPC &&
++		    md->ports[i].ipc_task == (unify_id & ~AP_UNIFY_ID))
++			return &md->ports[i];
++	return NULL;
++}
++
++/* an ILM: the header of a MediaTek IPC message, local parameters follow */
++struct ccci_ilm {
++	__le32 src, dest, sap, msg, local_para, peer_buff;
++} __packed;
++
++/*
++ * An IPC message to an AP task nobody serves (3, WMT, the connectivity
++ * side's LTE coexistence, which Samsung's kernel bridged to the Wi-Fi
++ * driver): its ILM header and the length of its local parameters only,
++ * never the data.
++ */
++static void ipc_log_dropped(struct ccci_md *md, struct sk_buff *skb)
++{
++	struct ccci_header *h = (struct ccci_header *)skb->data;
++	struct ccci_ilm *ilm;
++	u16 lp_len = 0;
++
++	if (skb->len < CCCI_HDR_LEN + sizeof(*ilm))
++		return;
++	ilm = (struct ccci_ilm *)(skb->data + CCCI_HDR_LEN);
++	if (skb->len >= CCCI_HDR_LEN + sizeof(*ilm) + 4)
++		lp_len = get_unaligned_le16(skb->data + CCCI_HDR_LEN + sizeof(*ilm) + 2);
++	dev_info_ratelimited(md->dev,
++			     "ipc to AP task %#x: from MD module %#x to %#x, sap %#x, msg %#x, local %#x (%u bytes), peer %#x\n",
++			     le32_to_cpu(h->reserved), le32_to_cpu(ilm->src), le32_to_cpu(ilm->dest),
++			     le32_to_cpu(ilm->sap), le32_to_cpu(ilm->msg),
++			     le32_to_cpu(ilm->local_para), lp_len, le32_to_cpu(ilm->peer_buff));
++}
++
++/*
++ * Whether a packet from the MD is worth waking the AP for: not when nobody
++ * will read it (a channel without a port, a closed port that drops it),
++ * nor for the Samsung IPC indications on the quiet list (by default the
++ * signal level and icons, 0706 and 0701, which come every second or so
++ * while registered, and the RRC state, 0d19 and 0f36); a packet for a
++ * reader or for a kernel port (the MD waits for RPC answers) is. Called
++ * from the CCIF interrupt while the AP sleeps, with the header and the
++ * first bytes of the payload read in place, and for every packet that
++ * reaches a reader. @why gets the channel and the IPC numbers (never data).
++ */
++bool ccci_rx_wakes(struct ccci_md *md, const struct ccci_header *h, const u8 *payload,
++		   u32 len, struct ccci_wake_why *why)
++{
++	u16 ch = le16_to_cpu(h->channel);
++	struct ccci_port *port = ch < CH_NUM ? md->by_ch[ch] : NULL;
++	int i, n;
++
++	if (port && port->kind == PORT_IPC)
++		port = ipc_port_for(md, le32_to_cpu(h->reserved));
++	if (!port)
++		return false;
++	if (port->kind != PORT_KERNEL && !atomic_read(&port->users) && !port->keep_closed)
++		return false;
++	why->reason = WAKE_PACKET;
++	why->ch = ch;
++	why->port = port->name;
++	why->ipc = 0;
++	why->type = 0;
++	if (port->sipc && len >= SIPC_HDR_LEN) {
++		why->ipc = payload[4] << 8 | payload[5];
++		why->type = payload[6];
++		n = min(READ_ONCE(md->num_ipc_quiet), CCCI_IPC_QUIET_MAX);
++		if (why->type == SIPC_TYPE_NOTI)
++			for (i = 0; i < n; i++)
++				if (READ_ONCE(md->ipc_quiet[i]) == why->ipc)
++					return false;
++	}
++	return true;
++}
++
++/*
++ * A packet from the MD, to its port. -EAGAIN leaves it in the ring: the
++ * port's reader is behind and kicks the rings again when it has read.
++ */
++int ccci_port_recv(struct ccci_md *md, struct sk_buff *skb)
++{
++	struct ccci_header *h = (struct ccci_header *)skb->data;
++	u16 ch = le16_to_cpu(h->channel);
++	struct ccci_port *port = ch < CH_NUM ? md->by_ch[ch] : NULL;
++	bool ipc = port && port->kind == PORT_IPC;
++	struct ccci_wake_why why;
++
++	if (ipc)
++		port = ipc_port_for(md, le32_to_cpu(h->reserved));
++	if (!port) {
++		/* the first of each channel logged, the rest counted (state) */
++		md->noport_packets++;
++		if (ch < CH_NUM && !test_and_set_bit(ch, md->noport_logged)) {
++			dev_info(md->dev, "rx ch %u: no port (%08x %08x %08x), not logged again\n",
++				 ch, le32_to_cpu(h->data[0]), le32_to_cpu(h->data[1]),
++				 le32_to_cpu(h->reserved));
++			if (ipc)
++				ipc_log_dropped(md, skb);
++		}
++		kfree_skb(skb);
++		return 0;
++	}
++	if (port->kind == PORT_KERNEL) {
++		port->recv(port, skb);
++		return 0;
++	}
++	/*
++	 * Nobody listens: dropped, as Samsung's kernel does, except on the
++	 * ports it keeps them for (speech control here); those never hold
++	 * the receive ring up: once their queue is full, newer ones go.
++	 */
++	if (!atomic_read(&port->users) &&
++	    (!port->keep_closed || skb_queue_len(&port->rxq) >= RXQ_MAX)) {
++		port->dropped++;
++		kfree_skb(skb);
++		return 0;
++	}
++	if (skb_queue_len(&port->rxq) >= RXQ_MAX) {
++		kfree_skb(skb);
++		return -EAGAIN;
++	}
++	/*
++	 * A reader gets it: a suspend in progress (user space frozen already)
++	 * is aborted for it, unless it is a quiet indication. No-op while the
++	 * device may not wake the system (power/wakeup disabled).
++	 */
++	if (ccci_rx_wakes(md, h, skb->data + CCCI_HDR_LEN, skb->len - CCCI_HDR_LEN, &why))
++		pm_wakeup_dev_event(md->dev, CCCI_WAKE_MS, true);
++	if (port->kind == PORT_CHAR || port->kind == PORT_IPC)
++		skb_pull(skb, CCCI_HDR_LEN);
++	else if (le32_to_cpu(h->data[0]) == CCCI_MAGIC_NUM)
++		skb_trim(skb, CCCI_HDR_LEN);	/* a message: the header alone */
++	skb_queue_tail(&port->rxq, skb);
++	wake_up_interruptible(&port->wq);
++	return 0;
++}
++
++void ccci_ports_state_changed(struct ccci_md *md, enum ccci_md_state state)
++{
++	int i;
++
++	for (i = 0; i < md->num_ports; i++) {
++		struct ccci_port *port = &md->ports[i];
++
++		if (port->hup_on_reset && state != MD_STATE_READY)
++			port->hup = true;
++		wake_up_interruptible(&port->wq);
++	}
++}
++
++/* at a start: what the last run of the MD left unread is dropped */
++void ccci_ports_reset(struct ccci_md *md)
++{
++	int i;
++
++	for (i = 0; i < md->num_ports; i++)
++		skb_queue_purge(&md->ports[i].rxq);
++}
++
++static int port_send(struct ccci_port *port, struct sk_buff *skb, bool blocking)
++{
++	return ccci_send(port->md, port->txq, skb, blocking);
++}
++
++/* a header-only message, as the control channel's answers are */
++static int send_msg(struct ccci_port *port, u32 msg, u32 reserved)
++{
++	struct sk_buff *skb = alloc_skb(CCCI_HDR_LEN, GFP_KERNEL);
++	struct ccci_header *h;
++
++	if (!skb)
++		return -ENOMEM;
++	h = skb_put_zero(skb, CCCI_HDR_LEN);
++	h->data[0] = cpu_to_le32(CCCI_MAGIC_NUM);
++	h->data[1] = cpu_to_le32(msg);
++	h->channel = cpu_to_le16(port->tx_ch);
++	h->reserved = cpu_to_le32(reserved);
++	return port_send(port, skb, true);
++}
++
++/* ---- the kernel's ports ---- */
++
++static void ctrl_recv(struct ccci_port *port, struct sk_buff *skb)
++{
++	struct ccci_md *md = port->md;
++	struct ccci_header *h = (struct ccci_header *)skb->data;
++	u32 msg = le32_to_cpu(h->data[1]), res = le32_to_cpu(h->reserved);
++
++	switch (msg) {
++	case CTRL_MSG_BOOT:
++		if (res == MD_INIT_CHK_ID) {
++			dev_warn(md->dev, "HS1 on the control channel: ignored\n");
++		} else if (ccci_get_state(md) == MD_STATE_BOOT_HS2) {
++			dev_info(md->dev, "HS2: the modem is ready\n");
++			ccci_set_state(md, MD_STATE_READY);
++		} else {
++			dev_warn(md->dev, "HS2 in state %d\n", ccci_get_state(md));
++		}
++		break;
++	case CTRL_MSG_EX:
++		dev_err(md->dev, "exception message (%08x)\n", res);
++		ccci_set_state(md, MD_STATE_EXCEPTION);
++		if (res == MD_EX_CHK_ID)
++			send_msg(port, CTRL_MSG_EX, MD_EX_CHK_ID);
++		break;
++	case CTRL_MSG_EX_REC_OK:
++		/* the MD's exception record follows the header */
++		dev_err(md->dev, "exception record, %u bytes\n", skb->len);
++		print_hex_dump(KERN_ERR, "ccci: EE: ", DUMP_PREFIX_OFFSET, 16, 1, skb->data,
++			       min_t(u32, skb->len, 512), true);
++		break;
++	case CTRL_MSG_EX_PASS:
++		dev_err(md->dev, "exception handled by the MD\n");
++		break;
++	default:
++		dev_info(md->dev, "control message %#x (%08x)\n", msg, res);
++		break;
++	}
++	kfree_skb(skb);
++}
++
++/* system messages (channel 2/3) */
++#define SYS_MD_TX_POWER			0x10e
++#define SYS_MD_TX_POWER_REQ		0x110
++#define SYS_MD_CARKIT_STATUS		0x126
++#define SWTP_DO_TX_POWER		0
++
++static void sys_recv(struct ccci_port *port, struct sk_buff *skb)
++{
++	struct ccci_header *h = (struct ccci_header *)skb->data;
++	u32 msg = le32_to_cpu(h->data[1]);
++
++	dev_info(port->md->dev, "system message %#x (%08x), %u bytes\n",
++		 msg, le32_to_cpu(h->reserved), skb->len);
++	kfree_skb(skb);
++	/*
++	 * The MD asks for its TX power mode (Samsung's SWTP, antenna
++	 * proximity): this board has no SWTP pins, and Samsung's kernel
++	 * answered "do TX power" twice, as the mode and the car kit status.
++	 */
++	if (msg == SYS_MD_TX_POWER_REQ) {
++		send_msg(port, SYS_MD_TX_POWER, SWTP_DO_TX_POWER);
++		send_msg(port, SYS_MD_CARKIT_STATUS, SWTP_DO_TX_POWER);
++	}
++}
++
++static void status_recv(struct ccci_port *port, struct sk_buff *skb)
++{
++	struct ccci_header *h = (struct ccci_header *)skb->data;
++
++	dev_dbg(port->md->dev, "status %08x %08x\n", le32_to_cpu(h->data[0]),
++		le32_to_cpu(h->data[1]));
++	kfree_skb(skb);
++}
++
++/*
++ * RPC: the MD asks the AP about its board. A request is the header, an
++ * operation, a count of arguments, then each as a length and its data
++ * padded to 4 bytes; the answer is the same with the operation ORed with
++ * 0xffff0000, its first argument the result. What this board needs is
++ * answered with the values LK's device tree gives; the rest with "no such
++ * operation", and logged.
++ */
++#define RPC_GET_TDD_EINT_NUM	0x4001
++#define RPC_GET_GPIO_NUM	0x4002
++#define RPC_GET_ADC_NUM		0x4003
++#define RPC_GET_EINT_ATTR	0x4005
++#define RPC_FUNC_FAIL		-5
++#define RPC_GET_GPIO_ADC	0x4009
++#define RPC_DTSI_QUERY		0x400e
++#define RPC_TRNG		0x4012
++#define RPC_RESP		0xffff0000
++#define RPC_MAX_ARGS		6
++#define RPC_NO_OP		-1
++#define RPC_PARAM_ERROR		-2
++
++/* the SIM hot plug EINT attributes, by type: number, debounce (ms),
++ * polarity, sensitivity, socket type, dedicated, source pin */
++static const int sim1_eint[7] = { 0, 10, 0, 0, 0, 0, 1 };
++/*
++ * MediaTek's errors for this query count up from -13 (no buffer): -12 a
++ * type without a value, -11 no such SIM (or no value for it), which is
++ * what Samsung's kernel answered for SIM 2-4 here.
++ */
++#define ERR_SIM_HOT_PLUG_QUERY_STRING	-11
++
++struct rpc_out {
++	int n;
++	u32 len[RPC_MAX_ARGS];
++	const void *data[RPC_MAX_ARGS];
++};
++
++static void rpc_put(struct rpc_out *o, const void *data, u32 len)
++{
++	if (o->n < RPC_MAX_ARGS) {
++		o->len[o->n] = len;
++		o->data[o->n++] = data;
++	}
++}
++
++static void rpc_recv(struct ccci_port *port, struct sk_buff *skb)
++{
++	struct ccci_md *md = port->md;
++	const u8 *p = skb->data + CCCI_HDR_LEN, *end = skb->data + skb->len;
++	u32 op, argc, alen[RPC_MAX_ARGS] = { 0 };
++	const u8 *arg[RPC_MAX_ARGS] = { NULL };
++	struct rpc_out o = { 0 };
++	struct ccci_header *h;
++	struct sk_buff *ans;
++	static u8 dtsi_out[68];
++	static u8 gpio_out[88];
++	__le32 v[2];
++	u32 i, size;
++
++	if (skb->len < CCCI_HDR_LEN + 8)
++		goto out;
++	op = get_unaligned_le32(p);
++	argc = get_unaligned_le32(p + 4);
++	p += 8;
++	for (i = 0; i < argc && i < RPC_MAX_ARGS; i++) {
++		if (p + 4 > end)
++			break;
++		alen[i] = get_unaligned_le32(p);
++		arg[i] = p + 4;
++		if (alen[i] > end - arg[i])
++			goto out;
++		p += 4 + ALIGN(alen[i], 4);
++	}
++
++	switch (op) {
++	case RPC_GET_TDD_EINT_NUM:
++	case RPC_GET_GPIO_NUM:
++	case RPC_GET_ADC_NUM: {
++		/* a number by name (and its length): the answer twice */
++		char name[64] = "";
++		int num = RPC_FUNC_FAIL;
++
++		if (arg[0] && alen[0]) {
++			memcpy(name, arg[0], min_t(u32, alen[0], sizeof(name) - 1));
++			if (op == RPC_GET_GPIO_NUM) {
++				num = md_pin_find(md, name);
++				if (num < 0)
++					num = RPC_FUNC_FAIL;
++			}
++		}
++		v[0] = v[1] = cpu_to_le32(num);
++		rpc_put(&o, &v[0], 4);
++		rpc_put(&o, &v[1], 4);
++		dev_info(md->dev, "rpc: %s number of %s: %d\n",
++			 op == RPC_GET_GPIO_NUM ? "GPIO" : op == RPC_GET_ADC_NUM ? "ADC" : "TDD EINT",
++			 name, num);
++		break;
++	}
++	case RPC_GET_EINT_ATTR: {
++		/* name, its length, the attribute's type */
++		u32 type = arg[2] && alen[2] >= 4 ? get_unaligned_le32(arg[2]) : ~0u;
++		bool sim1 = arg[0] && alen[0] >= 22 &&
++			    !strncmp(arg[0], "MD1_SIM1_HOT_PLUG_EINT", 22);
++
++		if (sim1 && type < ARRAY_SIZE(sim1_eint)) {
++			v[0] = 0;
++			v[1] = cpu_to_le32(sim1_eint[type]);
++		} else {
++			v[0] = v[1] = cpu_to_le32(ERR_SIM_HOT_PLUG_QUERY_STRING);
++		}
++		rpc_put(&o, &v[0], 4);
++		rpc_put(&o, &v[1], 4);
++		dev_info(md->dev, "rpc: EINT %.*s type %u: %d\n", arg[0] ? (int)min(alen[0], 32u) : 0,
++			 arg[0] ? (const char *)arg[0] : "", type, (int)le32_to_cpu(v[1]));
++		break;
++	}
++	case RPC_GET_GPIO_ADC:
++		/* the board's GPIOs, by name; no ADC: the rest 0xf.. */
++		v[0] = 0;
++		rpc_put(&o, &v[0], 4);
++		size = rpc_gpio_adc(md, arg[0], alen[0], gpio_out);
++		if (size)
++			rpc_put(&o, gpio_out, size);
++		break;
++	case RPC_DTSI_QUERY:
++		/* what LK's md_attr_node says: 0x0f0f0f0f for each */
++		v[0] = 0;
++		memset(dtsi_out, 0xf, sizeof(dtsi_out));
++		rpc_put(&o, &v[0], 4);
++		rpc_put(&o, dtsi_out, sizeof(dtsi_out));
++		dev_info(md->dev, "rpc: DTSI query %.*s\n", arg[0] && alen[0] > 2 ?
++			 (int)min(alen[0] - 2, 64u) : 0, arg[0] ? (const char *)arg[0] + 2 : "");
++		break;
++	case RPC_TRNG:
++		v[0] = 0;
++		v[1] = cpu_to_le32(get_random_u32());
++		rpc_put(&o, &v[0], 4);
++		rpc_put(&o, &v[1], 4);
++		break;
++	default:
++		v[0] = cpu_to_le32(RPC_NO_OP);
++		rpc_put(&o, &v[0], 4);
++		dev_info(md->dev, "rpc: operation %#x (%u arguments) not supported\n", op, argc);
++		break;
++	}
++
++	size = CCCI_HDR_LEN + 8;
++	for (i = 0; i < o.n; i++)
++		size += 4 + ALIGN(o.len[i], 4);
++	ans = alloc_skb(size, GFP_KERNEL);
++	if (!ans)
++		goto out;
++	h = skb_put_data(ans, skb->data, CCCI_HDR_LEN);
++	h->channel = cpu_to_le16(CH_RPC_TX);
++	h->data[1] = cpu_to_le32(size);
++	put_unaligned_le32(op | RPC_RESP, skb_put(ans, 4));
++	put_unaligned_le32(o.n, skb_put(ans, 4));
++	for (i = 0; i < o.n; i++) {
++		put_unaligned_le32(o.len[i], skb_put(ans, 4));
++		skb_put_data(ans, o.data[i], o.len[i]);
++		skb_put_zero(ans, ALIGN(o.len[i], 4) - o.len[i]);
++	}
++	port_send(port, ans, true);
++out:
++	kfree_skb(skb);
++}
++
++/* ---- the time, to the MD's CCCIIPC task ---- */
++
++#define MD_TASK_CCCIIPC			7
++#define IPC_MSG_CLIB_TIME_REQ		0x80000061
++
++static int ipc_send_time(struct ccci_port *port)
++{
++	struct ccci_md *md = port->md;
++	struct timespec64 ts;
++	struct ccci_header *h;
++	struct ccci_ilm *ilm;
++	struct sk_buff *skb;
++	u8 *lp;
++	u32 len = CCCI_HDR_LEN + sizeof(*ilm) + 20;
++
++	skb = alloc_skb(len, GFP_KERNEL);
++	if (!skb)
++		return -ENOMEM;
++	h = skb_put_zero(skb, CCCI_HDR_LEN);
++	h->data[1] = cpu_to_le32(len);
++	h->channel = cpu_to_le16(port->tx_ch);
++	h->reserved = cpu_to_le32(MD_TASK_CCCIIPC);
++	ilm = skb_put_zero(skb, sizeof(*ilm));
++	ilm->src = cpu_to_le32(AP_UNIFY_ID | port->ipc_task);
++	ilm->dest = cpu_to_le32(MD_TASK_CCCIIPC);
++	ilm->msg = cpu_to_le32(IPC_MSG_CLIB_TIME_REQ);
++	ilm->local_para = cpu_to_le32(1);	/* "there is one" */
++	/* the local parameters: u8 ref count, u8, u16 length (with these 4) */
++	lp = skb_put_zero(skb, 20);
++	put_unaligned_le16(20, lp + 2);
++	ktime_get_real_ts64(&ts);
++	put_unaligned_le32(lower_32_bits(ts.tv_sec), lp + 4);
++	put_unaligned_le32(upper_32_bits(ts.tv_sec), lp + 8);
++	put_unaligned_le32(md->tz_minutes_west, lp + 12);
++	return port_send(port, skb, true);
++}
++
++/* ---- the character devices ---- */
++
++static struct ccci_port *file_port(struct file *f)
++{
++	return container_of(f->private_data, struct ccci_port, misc);
++}
++
++static int port_open(struct inode *inode, struct file *f)
++{
++	struct ccci_port *port = file_port(f);
++
++	atomic_inc(&port->users);
++	port->hup = false;
++	return stream_open(inode, f);
++}
++
++static int port_release(struct inode *inode, struct file *f)
++{
++	struct ccci_port *port = file_port(f);
++
++	if (atomic_dec_and_test(&port->users))
++		skb_queue_purge(&port->rxq);
++	return 0;
++}
++
++static ssize_t port_read(struct file *f, char __user *buf, size_t count, loff_t *ppos)
++{
++	struct ccci_port *port = file_port(f);
++	struct sk_buff *skb;
++	size_t n;
++	int ret;
++
++	if (port->kind == PORT_SMEM)
++		return -EINVAL;
++	if (mutex_lock_interruptible(&port->read_lock))
++		return -ERESTARTSYS;
++	while (!(skb = skb_peek(&port->rxq))) {
++		mutex_unlock(&port->read_lock);
++		if (f->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(port->wq, !skb_queue_empty(&port->rxq) ||
++					       (port->hup_on_reset && port->hup));
++		if (ret)
++			return ret;
++		if (skb_queue_empty(&port->rxq))
++			return 0;
++		if (mutex_lock_interruptible(&port->read_lock))
++			return -ERESTARTSYS;
++	}
++	n = min(count, (size_t)skb->len);
++	if (copy_to_user(buf, skb->data, n)) {
++		mutex_unlock(&port->read_lock);
++		return -EFAULT;
++	}
++	/* a packet is read in one piece unless the buffer is too small */
++	if (n < skb->len) {
++		skb_pull(skb, n);
++	} else {
++		skb_unlink(skb, &port->rxq);
++		kfree_skb(skb);
++	}
++	mutex_unlock(&port->read_lock);
++	if (skb_queue_len(&port->rxq) == RXQ_MAX - 1)
++		ccci_kick_rx(port->md);
++	return n;
++}
++
++static ssize_t port_write(struct file *f, const char __user *buf, size_t count, loff_t *ppos)
++{
++	struct ccci_port *port = file_port(f);
++	struct ccci_md *md = port->md;
++	enum ccci_md_state state = ccci_get_state(md);
++	struct ccci_header *h;
++	struct sk_buff *skb;
++	size_t max;
++	int ret;
++
++	if (port->kind == PORT_SMEM)
++		return -EINVAL;
++	/* while the MD boots only its file system and RPC may talk */
++	if (state != MD_STATE_READY &&
++	    !((state == MD_STATE_BOOT_HS1 || state == MD_STATE_BOOT_HS2) &&
++	      port->tx_ch == CH_FS_TX))
++		return -ENODEV;
++
++	if (port->kind == PORT_CHAR_HDR) {
++		max = CCCI_MTU + CCCI_HDR_LEN + (port->tx_ch == CH_FS_TX ? 4 : 0);
++		if (count < CCCI_HDR_LEN || count > max)
++			return -EINVAL;
++		skb = alloc_skb(count, GFP_KERNEL);
++		if (!skb)
++			return -ENOMEM;
++		if (copy_from_user(skb_put(skb, count), buf, count)) {
++			kfree_skb(skb);
++			return -EFAULT;
++		}
++		h = (struct ccci_header *)skb->data;
++		if (count == CCCI_HDR_LEN)
++			h->data[0] = cpu_to_le32(CCCI_MAGIC_NUM);
++		else
++			h->data[1] = cpu_to_le32(count);
++	} else {
++		count = min_t(size_t, count, CCCI_MTU);
++		skb = alloc_skb(CCCI_HDR_LEN + count, GFP_KERNEL);
++		if (!skb)
++			return -ENOMEM;
++		h = skb_put_zero(skb, CCCI_HDR_LEN);
++		h->data[1] = cpu_to_le32(CCCI_HDR_LEN + count);
++		if (copy_from_user(skb_put(skb, count), buf, count)) {
++			kfree_skb(skb);
++			return -EFAULT;
++		}
++		/* MediaTek IPC: the MD's task is the destination of the ILM */
++		if (port->kind == PORT_IPC) {
++			if (count < sizeof(struct ccci_ilm)) {
++				kfree_skb(skb);
++				return -EINVAL;
++			}
++			h->reserved = ((struct ccci_ilm *)(skb->data + CCCI_HDR_LEN))->dest;
++			if (le32_to_cpu(h->reserved) > 13) {
++				kfree_skb(skb);
++				return -EINVAL;
++			}
++		}
++	}
++	h->channel = cpu_to_le16(port->tx_ch);
++	ret = port_send(port, skb, !(f->f_flags & O_NONBLOCK));
++	return ret ? ret : count;
++}
++
++static __poll_t port_poll(struct file *f, poll_table *wait)
++{
++	struct ccci_port *port = file_port(f);
++	__poll_t mask = 0;
++
++	poll_wait(f, &port->wq, wait);
++	if (!skb_queue_empty(&port->rxq))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (ccci_get_state(port->md) == MD_STATE_READY || port->tx_ch == CH_FS_TX)
++		mask |= EPOLLOUT | EPOLLWRNORM;
++	if (port->hup_on_reset && port->hup) {
++		port->hup = false;
++		mask |= EPOLLHUP;
++	}
++	return mask;
++}
++
++static long ccb_ioctl(struct ccci_port *port, unsigned int cmd, unsigned long arg)
++{
++	void __user *u = (void __user *)arg;
++	struct ccb_config cfg;
++	struct ccb_ctrl_info ci;
++	u32 idx;
++	int slot;
++
++	switch (cmd) {
++	case CCCI_IOC_GET_CCB_CONFIG_LENGTH:
++		return put_user((unsigned int)ARRAY_SIZE(ccb_buffers), (unsigned int __user *)u);
++	case CCCI_IOC_GET_CCB_CONFIG:
++		if (copy_from_user(&cfg, u, sizeof(cfg)))
++			return -EFAULT;
++		/* in: the buffer's index; out: its user and sizes */
++		idx = cfg.user_id;
++		if (idx >= ARRAY_SIZE(ccb_buffers))
++			return -EINVAL;
++		memset(&cfg, 0, sizeof(cfg));
++		cfg.user_id = ccb_buffers[idx].user;
++		cfg.dl_page_size = ccb_buffers[idx].dl_page;
++		cfg.ul_page_size = ccb_buffers[idx].ul_page;
++		cfg.dl_buff_size = ccb_buffers[idx].dl_size;
++		cfg.ul_buff_size = ccb_buffers[idx].ul_size;
++		return copy_to_user(u, &cfg, sizeof(cfg)) ? -EFAULT : 0;
++	case CCCI_IOC_CCB_CTRL_INFO:
++		/* the user counts from the first CCB user, 0 for DHL */
++		if (copy_from_user(&ci, u, sizeof(ci)))
++			return -EFAULT;
++		slot = ccb_first_slot(ci.user_id + CCB_USER_DHL);
++		if (slot < 0)
++			return -EINVAL;
++		ci.ctrl_offset = slot;
++		ci.ctrl_addr = port->md->smem_phys + SMEM_CCB_CTRL;
++		ci.ctrl_length = SMEM_CCB_CTRL_SIZE;
++		return copy_to_user(u, &ci, sizeof(ci)) ? -EFAULT : 0;
++	}
++	return -ENOTTY;
++}
++
++static long port_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	struct ccci_port *port = file_port(f);
++	struct ccci_md *md = port->md;
++	u32 boot[16];
++
++	switch (cmd) {
++	case CCCI_IOC_GET_MD_STATE:
++		return put_user((unsigned int)ccci_user_state(md), (unsigned int __user *)arg);
++	case CCCI_IOC_SET_BOOT_DATA:
++		if (copy_from_user(boot, (void __user *)arg, sizeof(boot)))
++			return -EFAULT;
++		mutex_lock(&md->lock);
++		memcpy(md->boot_data, boot, sizeof(boot));
++		mutex_unlock(&md->lock);
++		return 0;
++	case CCCI_IOC_DO_START_MD:
++		if (!capable(CAP_SYS_ADMIN))
++			return -EPERM;
++		return ccci_md_start(md);
++	}
++	if (port->kind == PORT_SMEM && port->smem_off == SMEM_CCB_CTRL)
++		return ccb_ioctl(port, cmd, arg);
++	if (port->kind == PORT_IPC) {
++		switch (cmd) {
++		case CCCI_IPC_UPDATE_TIMEZONE:
++			md->tz_minutes_west = arg;
++			return 0;
++		case CCCI_IPC_UPDATE_TIME:
++			md->tz_minutes_west = arg;
++			if (ccci_get_state(md) != MD_STATE_READY)
++				return -ENODEV;
++			return ipc_send_time(port);
++		}
++	}
++	return -ENOTTY;
++}
++
++static int port_mmap(struct file *f, struct vm_area_struct *vma)
++{
++	struct ccci_port *port = file_port(f);
++	unsigned long len = vma->vm_end - vma->vm_start;
++
++	if (port->kind != PORT_SMEM || vma->vm_pgoff || len > PAGE_ALIGN(port->smem_size))
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
++	return remap_pfn_range(vma, vma->vm_start,
++			       (port->md->smem_phys + port->smem_off) >> PAGE_SHIFT,
++			       len, vma->vm_page_prot);
++}
++
++static const struct file_operations port_fops = {
++	.owner = THIS_MODULE,
++	.open = port_open,
++	.release = port_release,
++	.read = port_read,
++	.write = port_write,
++	.poll = port_poll,
++	.unlocked_ioctl = port_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++	.mmap = port_mmap,
++};
++
++/*
++ * The GPIOs the MD may read: "md-gpios", named by "md-gpio-names" as
++ * LK's device tree names them. Taken as they are (no direction change):
++ * LK leaves them inputs.
++ */
++static int md_gpios_init(struct ccci_md *md)
++{
++	struct device_node *np = md->dev->of_node;
++	struct of_phandle_args args;
++	int i, n;
++
++	n = of_property_count_strings(np, "md-gpio-names");
++	if (n <= 0)
++		return 0;
++	n = min(n, CCCI_MD_GPIOS);
++	for (i = 0; i < n; i++) {
++		struct gpio_desc *d;
++
++		if (of_property_read_string_index(np, "md-gpio-names", i, &md->md_gpio_name[i]) ||
++		    of_parse_phandle_with_args(np, "md-gpios", "#gpio-cells", i, &args))
++			break;
++		of_node_put(args.np);
++		md->md_gpio_pin[i] = args.args[0];
++		d = devm_gpiod_get_index(md->dev, "md", i, GPIOD_ASIS);
++		if (IS_ERR(d))
++			return dev_err_probe(md->dev, PTR_ERR(d), "md-gpios %d\n", i);
++		md->md_gpio[i] = d;
++	}
++	md->num_md_gpios = i;
++
++	/* numbers only: "md-pins" with "md-pin-names" */
++	n = of_property_count_strings(np, "md-pin-names");
++	n = min(n, CCCI_MD_PINS);
++	for (i = 0; i < n; i++)
++		if (of_property_read_string_index(np, "md-pin-names", i, &md->md_pin_name[i]) ||
++		    of_property_read_u32_index(np, "md-pins", i, &md->md_pin[i]))
++			break;
++	md->num_md_pins = max(i, 0);
++	return 0;
++}
++
++int ccci_ports_init(struct ccci_md *md)
++{
++	int i, ret;
++
++	ret = md_gpios_init(md);
++	if (ret)
++		return ret;
++
++	md->num_ports = ARRAY_SIZE(port_table);
++	md->ports = devm_kmemdup(md->dev, port_table, sizeof(port_table), GFP_KERNEL);
++	if (!md->ports)
++		return -ENOMEM;
++	for (i = 0; i < md->num_ports; i++) {
++		struct ccci_port *port = &md->ports[i];
++
++		port->md = md;
++		skb_queue_head_init(&port->rxq);
++		init_waitqueue_head(&port->wq);
++		mutex_init(&port->read_lock);
++		atomic_set(&port->users, 0);
++		if (port->kind != PORT_SMEM && !md->by_ch[port->rx_ch])
++			md->by_ch[port->rx_ch] = port;
++		if (port->kind == PORT_KERNEL)
++			continue;
++		port->misc.minor = MISC_DYNAMIC_MINOR;
++		port->misc.name = port->name;
++		port->misc.fops = &port_fops;
++		port->misc.mode = 0600;
++		ret = misc_register(&port->misc);
++		if (ret) {
++			dev_err(md->dev, "%s: %d\n", port->name, ret);
++			ccci_ports_exit(md);
++			return ret;
++		}
++		port->registered = true;
++	}
++	return 0;
++}
++
++void ccci_ports_exit(struct ccci_md *md)
++{
++	int i;
++
++	for (i = 0; i < md->num_ports; i++) {
++		struct ccci_port *port = &md->ports[i];
++
++		if (port->registered)
++			misc_deregister(&port->misc);
++		port->registered = false;
++		skb_queue_purge(&port->rxq);
++	}
++}
+-- 
+2.53.0
+

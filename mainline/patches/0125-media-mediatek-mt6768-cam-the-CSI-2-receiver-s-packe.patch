@@ -1,0 +1,205 @@
+From 1ce57e6e92ba73605ba4f33778f1572e4dfed119 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 125/131] media: mediatek: mt6768-cam: the CSI-2 receiver's
+ packet filter
+
+SENINF's CSI-2 receiver passes every long packet to the image while its
+packet filter is at reset. The filter, as the vendor's sensor-interface
+library sets it when a sensor sends PDAF data: a channel per byte of the
+DI/DI_EXT registers (virtual channel in bits 1:0, data type in 7:2), a
+control byte each in DI_CTRL/DI_CTRL_EXT (bit 0 and 1 in bits 2:1 when in
+use); the image's mux (source 8) reads channel 0, the vendor's PDAF mux
+(source 10) channel 2.
+
+A parameter, csi_vc_filter, read at stream start: 0 (the default) leaves
+the filter off as before; 1 sets channel 0 to virtual channel 0 with the
+stream's data type; 2 also sends virtual channel 1 of that type to
+channel 2, the vendor's layout. The registers are written at every
+stream, zero when off. Whether channel 0's filter alone drops the other
+packets is not known yet.
+
+The stream's end log adds the filter's registers, the mux's status and
+its last frame's size (0x0d18: the widest line and the line count, read
+as 800x600 for the front camera, 4080x6128 for the rear one with its
+PDAF data; inferred), and the stream's start the filter mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 84 +++++++++++++++++--
+ 1 file changed, 78 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 36aae5c68..676d1d2fe 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -27,8 +27,15 @@
+  * the analog registers are touched only while they are open.
+  *
+  * Both ports run a pixel a clock into CAMSV's TG, whose clock (546 MHz) is
+- * then the most a link may carry at its peak: a sensor's link must stay
+- * below that (CSI-2 at 4 lanes: 1365 Mbit/s a lane for RAW10).
++ * then about the most a link may carry at its peak (CSI-2 at 4 lanes: 1365
++ * Mbit/s a lane for RAW10). The rear camera's link runs 2% above that
++ * (1391 Mbit/s) in a line's burst, its average far below; the mux's FIFO
++ * is taken to absorb the difference (not yet shown).
++ *
++ * The receiver passes every long packet to the image unless its packet
++ * filter is set (the csi_vc_filter parameter). A sensor's other data, such
++ * as phase-detection lines on another virtual channel, then come in as
++ * image lines: the sensors here are set not to send any.
+  *
+  * The TG must see lines after the generator's window in every frame (see
+  * below); with a sensor its vertical blanking is enough (tried with the
+@@ -152,6 +159,26 @@
+ #define SENINF_CSI2_DGB			0x0a1c	/* the debug port (inferred) */
+ #define SENINF_CSI2_SPARE0		0x0a20
+ #define SENINF_CSI2_LNRC_FSM		0x0a28	/* the clock lane's state */
++/*
++ * The receiver's packet filter: channels 0-3 a byte each in DI/DI_CTRL,
++ * 4-5 in DI_EXT/DI_CTRL_EXT; a channel's DI byte is its virtual channel
++ * (1:0) and data type (7:2), its control byte as the vendor sets it for a
++ * channel in use (bit 0, and 1 in bits 2:1). Mux source 8 (MIPI) reads
++ * channel 0; the vendor routes PDAF data to channel 2, read by another
++ * mux (source 10). All zero, as at reset: no filter, every long packet
++ * goes to the image.
++ */
++#define SENINF_CSI2_DI			0x0a3c
++#define SENINF_CSI2_DI_CTRL		0x0a44
++#define SENINF_CSI2_DI_EXT		0x0af0
++#define SENINF_CSI2_DI_CTRL_EXT		0x0af4
++#define SENINF_CSI2_DI_VC		GENMASK(1, 0)
++#define SENINF_CSI2_DI_DT		GENMASK(7, 2)
++#define SENINF_CSI2_DI_CH(n)		(8 * (n))
++#define SENINF_CSI2_DI_CTRL_ON		(BIT(0) | FIELD_PREP(GENMASK(2, 1), 1))
++#define SENINF_CSI2_DT_RAW8		0x2a	/* RAW10 0x2b, RAW12 0x2c ... */
++#define SENINF_CSI2_PD_CH		2	/* the vendor's PDAF channel */
++#define SENINF_CSI2_PD_VC		1
+ #define SENINF_CSI2_HS_TRAIL		0x0a40
+ #define SENINF_CSI2_HS_TRAIL_PARAM	GENMASK(7, 0)
+ #define SENINF_CSI2_HS_TRAIL_VAL	0x0a
+@@ -192,7 +219,10 @@
+ #define SENINF_MUX_PIX_SEL		BIT(8)
+ #define SENINF_SRC_MIPI			8
+ #define SENINF_MUX_EN			BIT(31)
++#define SENINF_MUX_INTSTA		0x0d08	/* bit 0: overrun */
+ #define SENINF_MUX_SIZE			0x0d0c
++#define SENINF_MUX_DBG2			0x0d14	/* width, lines: inferred */
++#define SENINF_MUX_DBG3			0x0d18	/* last frame: inferred */
+ #define SENINF_MUX_SPARE		0x0d2c
+ #define SENINF_MUX_SPARE_VAL		0x000e2000
+ #define SENINF_MUX_CROP			0x0d38
+@@ -403,6 +433,18 @@ MODULE_PARM_DESC(sensor_pad_lines, "the sensor's lines below the TG's window, 0-
+ 
+ #define MTK_CAM_SENSOR_PAD_MAX		64
+ 
++/*
++ * Which long packets a CSI-2 port passes to the image. With every packet
++ * (0) a sensor's other data on the link, such as the rear camera's PDAF
++ * lines on virtual channel 1, comes in as image lines. 1: channel 0 takes
++ * only virtual channel 0 with the stream's data type; 2: the same, and
++ * virtual channel 1 of that type goes to channel 2, as the vendor sets the
++ * receiver up when the sensor sends PDAF data.
++ */
++static unsigned int csi_vc_filter;
++module_param(csi_vc_filter, uint, 0644);
++MODULE_PARM_DESC(csi_vc_filter, "the CSI-2 receiver's packet filter: 0 off (every packet to the image), 1 virtual channel 0 of the stream's type only, 2 as 1 plus virtual channel 1 to the vendor's PDAF channel (read at stream start; default 0)");
++
+ #define MTK_CAM_MIN_W			64
+ #define MTK_CAM_MIN_H			64
+ #define MTK_CAM_MAX_W			4096
+@@ -610,6 +652,7 @@ struct mtk_cam {
+ 	/* the stream's settings and the interrupt guard, under irqlock */
+ 	bool fbc;		/* the fbc parameter, read at stream start */
+ 	bool pad;		/* the tpg_pad parameter, read at stream start */
++	u32 vc_filter;		/* csi_vc_filter, read at stream start */
+ 	bool storm;		/* the budget ran out: interrupts off */
+ 	u32 int_en;		/* the sources armed now */
+ 	u32 int_en_all;		/* the sources armed at a frame start */
+@@ -902,6 +945,28 @@ static void mtk_csi_phy_off(struct mtk_cam *cam,
+  * enabled and cleared), then mux 1 from it, as the vendor's mux setup for
+  * a MIPI source: one pixel a clock, the FIFO's full-write mode 2.
+  */
++static void mtk_seninf_csi_filter(struct mtk_cam *cam, void __iomem *in)
++{
++	u32 dt = SENINF_CSI2_DT_RAW8 + (cam->cfmt->bpp - 8) / 2;
++	u32 di = 0, ctrl = 0;
++
++	if (cam->vc_filter >= 1) {
++		di |= FIELD_PREP(SENINF_CSI2_DI_DT, dt) << SENINF_CSI2_DI_CH(0);
++		ctrl |= SENINF_CSI2_DI_CTRL_ON << SENINF_CSI2_DI_CH(0);
++	}
++	if (cam->vc_filter >= 2) {
++		di |= (FIELD_PREP(SENINF_CSI2_DI_VC, SENINF_CSI2_PD_VC) |
++		       FIELD_PREP(SENINF_CSI2_DI_DT, dt)) <<
++		      SENINF_CSI2_DI_CH(SENINF_CSI2_PD_CH);
++		ctrl |= SENINF_CSI2_DI_CTRL_ON <<
++			SENINF_CSI2_DI_CH(SENINF_CSI2_PD_CH);
++	}
++	mtk_cam_wr(cam, in, SENINF_CSI2_DI, di);
++	mtk_cam_wr(cam, in, SENINF_CSI2_DI_EXT, 0);
++	mtk_cam_wr(cam, in, SENINF_CSI2_DI_CTRL, ctrl);
++	mtk_cam_wr(cam, in, SENINF_CSI2_DI_CTRL_EXT, 0);
++}
++
+ static void mtk_seninf_start_csi(struct mtk_cam *cam,
+ 				 const struct mtk_cam_csi_port *port)
+ {
+@@ -957,6 +1022,7 @@ static void mtk_seninf_start_csi(struct mtk_cam *cam,
+ 	mtk_cam_wr(cam, in, SENINF_CSI2_INT_EN, 0xffffffff);
+ 	mtk_cam_wr(cam, in, SENINF_CSI2_INT_STATUS, 0xffffffff);
+ 	mtk_cam_wr(cam, in, SENINF_CSI2_B10, 0x1f);
++	mtk_seninf_csi_filter(cam, in);
+ 
+ 	/* mux 1 from the input; every consumer, CAMSV1 among them, mux 1 */
+ 	val = SENINF_MUX_EN | FIELD_PREP(SENINF_MUX_SRC_SEL, SENINF_SRC_MIPI) |
+@@ -989,7 +1055,7 @@ static void mtk_seninf_csi_report(struct mtk_cam *cam,
+ 	void __iomem *in = cam->seninf + port->seninf;
+ 
+ 	dev_info(cam->dev,
+-		 "%s CSI-2: status 0x%08x, debug port 0x%08x, clock lane 0x%08x, lanes 0x%08x 0x%08x 0x%08x 0x%08x; mux 0x%08x 0x%08x; TG frame 0x%08x\n",
++		 "%s CSI-2: status 0x%08x, debug port 0x%08x, clock lane 0x%08x, lanes 0x%08x 0x%08x 0x%08x 0x%08x, filter 0x%08x 0x%08x; mux 0x%08x 0x%08x, last frame 0x%08x, status 0x%08x; TG frame 0x%08x\n",
+ 		 port->name, mtk_cam_rd(cam, in, SENINF_CSI2_INT_STATUS),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_DGB),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_LNRC_FSM),
+@@ -997,8 +1063,12 @@ static void mtk_seninf_csi_report(struct mtk_cam *cam,
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_LNRC_FSM + 8),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_LNRC_FSM + 12),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_LNRC_FSM + 16),
++		 mtk_cam_rd(cam, in, SENINF_CSI2_DI),
++		 mtk_cam_rd(cam, in, SENINF_CSI2_DI_CTRL),
+ 		 mtk_cam_rd(cam, cam->seninf, 0x0d10),
+-		 mtk_cam_rd(cam, cam->seninf, 0x0d14),
++		 mtk_cam_rd(cam, cam->seninf, SENINF_MUX_DBG2),
++		 mtk_cam_rd(cam, cam->seninf, SENINF_MUX_DBG3),
++		 mtk_cam_rd(cam, cam->seninf, SENINF_MUX_INTSTA),
+ 		 mtk_cam_rd(cam, cam->camsv, CAMSV_TG_FRMSIZE_ST));
+ }
+ 
+@@ -1903,6 +1973,7 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	memset(&cam->stats, 0, sizeof(cam->stats));
+ 	cam->fbc = READ_ONCE(fbc);
+ 	cam->pad = READ_ONCE(tpg_pad);
++	cam->vc_filter = READ_ONCE(csi_vc_filter);
+ 	cam->storm = false;
+ 	cam->frame_errors = 0;
+ 	cam->bad_frames = 0;
+@@ -1918,12 +1989,13 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 		goto err_camsv;
+ 
+ 	if (cam->input != MTK_CAM_INPUT_TPG)
+-		dev_info(cam->dev, "streaming %ux%u %p4cc from %s on %s, %s, %u sensor lines below the window\n",
++		dev_info(cam->dev, "streaming %ux%u %p4cc from %s on %s, %s, %u sensor lines below the window, packet filter %u\n",
+ 			 cam->fmt.width, cam->fmt.height, &cam->fmt.pixelformat,
+ 			 mtk_cam_input_sensor(cam, cam->input)->sd->name,
+ 			 mtk_cam_input_port(cam->input)->name,
+ 			 cam->fbc ? "buffers through the FBC" :
+-			 "buffers by base address", cam->pad_lines);
++			 "buffers by base address", cam->pad_lines,
++			 cam->vc_filter);
+ 	else
+ 		dev_info(cam->dev, "streaming %ux%u %p4cc, %s, generator %u lines past the window\n",
+ 			 cam->fmt.width, cam->fmt.height,
+-- 
+2.53.0
+

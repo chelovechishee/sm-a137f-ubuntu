@@ -1,0 +1,18 @@
+# The boot count of boot/initramfs (/.boot-attempt; two counted boots in a
+# row start the rescue system): a boot that reached multi-user and then
+# shuts down or restarts cleanly removes it here. A panic (oops=panic,
+# panic=10) restarts without a shutdown and keeps it; a13-boot-ok.timer
+# removes it once a boot has run for two minutes
+[Unit]
+Description=Clear the boot count at a clean shutdown
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/rm -f /.boot-attempt
+
+[Install]
+WantedBy=multi-user.target
+Also=a13-boot-ok.timer

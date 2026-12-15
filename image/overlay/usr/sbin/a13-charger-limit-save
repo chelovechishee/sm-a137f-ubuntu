@@ -1,0 +1,66 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-charger-limit-save: keep the charge limit chosen in Ubuntu ("Preserve
+# battery health" in Settings, Power) where the charging screen of the
+# initramfs can read it while the phone is off: /var/lib/a13-charger/limit,
+# one line, "START END" (charging up to END %, again below START %) or
+# "off". boot/initramfs/init reads it from the root mounted read-only and
+# writes the battery's thresholds; anything else in it is ignored there.
+#
+# The choice is UPower's: it keeps the toggle in
+# /var/lib/upower/charging-threshold-status ("1" on, else off; 1.91), and
+# takes the thresholds from the battery's udev property CHARGE_LIMIT
+# ("75,80", 61-a13-battery.rules). This follows that file, not the sysfs
+# thresholds: UPower writes the file first, the thresholds a moment later.
+# a13-charger-limit.path runs it when the file changes; it runs at each
+# boot too. The record is rewritten only when it changes (atomically).
+#
+# A13_ROOT=DIR (tests on the PC) puts every path below DIR; A13_UDEV_LIMIT
+# stands in for the udev property there.
+set -u
+R=${A13_ROOT:-}
+STATE=$R/var/lib/upower/charging-threshold-status
+BAT=$R/sys/class/power_supply/sm5714-battery
+DIR=$R/var/lib/a13-charger
+OUT=$DIR/limit
+
+# START END, if they make a limit the battery takes (end 50..99, start below)
+valid() {
+	case "$1/$2" in
+	[0-9]/[5-9][0-9] | [1-9][0-9]/[5-9][0-9]) [ "$1" -lt "$2" ] ;;
+	*) return 1 ;;
+	esac
+}
+
+want=off
+# exactly "1", as UPower reads it
+if printf 1 | cmp -s - "$STATE"; then
+	if [ -n "${A13_UDEV_LIMIT+x}" ]; then
+		lim=$A13_UDEV_LIMIT
+	else
+		lim=$(udevadm info --query=property --property=CHARGE_LIMIT --value "$BAT" 2>/dev/null)
+	fi
+	s=${lim%%,*}
+	e=${lim#*,}
+	if valid "$s" "$e"; then
+		want="$s $e"
+	else
+		# no udev property yet (early in a boot): the thresholds UPower
+		# set, else the record's own numbers, else the rule's 75 80
+		s=$(cat "$BAT/charge_control_start_threshold" 2>/dev/null)
+		e=$(cat "$BAT/charge_control_end_threshold" 2>/dev/null)
+		valid "$s" "$e" || read -r s e 2>/dev/null < "$OUT"
+		valid "$s" "$e" || { s=75; e=80; }
+		want="$s $e"
+		echo "no CHARGE_LIMIT for the battery from udev (\"$lim\"): $want"
+	fi
+fi
+
+[ "$(cat "$OUT" 2>/dev/null)" = "$want" ] && exit 0
+mkdir -p "$DIR" || exit 1
+printf '%s\n' "$want" > "$OUT.new" && sync "$OUT.new" && mv -f "$OUT.new" "$OUT" && sync "$DIR" || {
+	echo "cannot write $OUT"
+	rm -f "$OUT.new"
+	exit 1
+}
+echo "the charging screen's charge limit: $want"

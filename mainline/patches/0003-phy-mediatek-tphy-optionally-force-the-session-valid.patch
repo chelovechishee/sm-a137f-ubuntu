@@ -1,0 +1,79 @@
+From 15156ddb18d4e41f3393c2289f0f65d9916768bc Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:52:42 +0000
+Subject: [PATCH 03/14] phy: mediatek: tphy: optionally force the session valid
+ in device mode
+
+On phones such as the Galaxy A13 VBUS is sensed by the charger, not by
+the PHY, and the USB device controller never sees a session. With
+"mediatek,force-vbus" on a USB2 port, device mode forces VBUSVALID,
+AVALID, BVALID, the ID pull-up and the end of SESSEND, as MediaTek's
+vendor kernels do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/phy/mediatek/phy-mtk-tphy.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
+index acf506529..f8aead4e0 100644
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -111,11 +111,18 @@
+ 
+ #define U3P_U2PHYDTM1		0x06C
+ #define P2C_RG_UART_EN			BIT(16)
++#define P2C_FORCE_VBUSVALID		BIT(13)
++#define P2C_FORCE_SESSEND		BIT(12)
++#define P2C_FORCE_BVALID		BIT(11)
++#define P2C_FORCE_AVALID		BIT(10)
+ #define P2C_FORCE_IDDIG		BIT(9)
++#define P2C_FORCE_IDPULLUP		BIT(8)
+ #define P2C_RG_VBUSVALID		BIT(5)
+ #define P2C_RG_SESSEND			BIT(4)
++#define P2C_RG_BVALID			BIT(3)
+ #define P2C_RG_AVALID			BIT(2)
+ #define P2C_RG_IDDIG			BIT(1)
++#define P2C_RG_IDPULLUP		BIT(0)
+ 
+ #define U3P_U2PHYBC12C		0x080
+ #define P2C_RG_CHGDT_EN		BIT(0)
+@@ -334,6 +341,7 @@ struct mtk_phy_instance {
+ 	int pre_emphasis;
+ 	bool bc12_en;
+ 	bool type_force_mode;
++	bool force_vbus;
+ };
+ 
+ struct mtk_tphy {
+@@ -934,6 +942,19 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 	switch (mode) {
+ 	case PHY_MODE_USB_DEVICE:
+ 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
++		/*
++		 * No VBUS detection wired to the PHY (it is the charger's):
++		 * a cable is taken to be there, the session valid, as the
++		 * vendor kernels of such phones force it
++		 */
++		if (instance->force_vbus) {
++			tmp &= ~P2C_RG_SESSEND;
++			tmp |= P2C_RG_VBUSVALID | P2C_RG_AVALID | P2C_RG_BVALID |
++			       P2C_RG_IDPULLUP;
++			tmp |= P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND |
++			       P2C_FORCE_BVALID | P2C_FORCE_AVALID |
++			       P2C_FORCE_IDPULLUP;
++		}
+ 		break;
+ 	case PHY_MODE_USB_HOST:
+ 		tmp |= P2C_FORCE_IDDIG;
+@@ -1133,6 +1154,7 @@ static void phy_parse_property(struct mtk_tphy *tphy,
+ 		return;
+ 
+ 	instance->bc12_en = device_property_read_bool(dev, "mediatek,bc12");
++	instance->force_vbus = device_property_read_bool(dev, "mediatek,force-vbus");
+ 	device_property_read_u32(dev, "mediatek,eye-src",
+ 				 &instance->eye_src);
+ 	device_property_read_u32(dev, "mediatek,eye-vrt",
+-- 
+2.53.0
+

@@ -1,0 +1,80 @@
+From e900785a7de40c04421dcaf442be70532bdf4c8c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 44/84] soc: mediatek: mutex: mtk_mutex_clear(); no mutex
+ before the driver binds
+
+mtk_mutex_clear() empties a mutex: no modules, no start of frame source,
+disabled. A bootloader that ran a display may have left modules in the
+mutex the kernel claims; added to them, the new path would wait for
+engines that no longer get any input.
+
+mtk_mutex_get() on a device whose driver has not bound yet (everything
+built in, the order is the probe's) dereferenced its missing data: it
+returns -EPROBE_DEFER now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-mutex.c       | 26 ++++++++++++++++++++++++++
+ include/linux/soc/mediatek/mtk-mutex.h |  1 +
+ 2 files changed, 27 insertions(+)
+
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+index c943bb703..8552d609d 100644
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -882,6 +882,10 @@ struct mtk_mutex *mtk_mutex_get(struct device *dev)
+ 	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+ 	int i;
+ 
++	/* the driver not bound (yet) */
++	if (!mtx)
++		return ERR_PTR(-EPROBE_DEFER);
++
+ 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
+ 		if (!mtx->mutex[i].claimed) {
+ 			mtx->mutex[i].claimed = true;
+@@ -911,6 +915,28 @@ int mtk_mutex_prepare(struct mtk_mutex *mutex)
+ }
+ EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
+ 
++/**
++ * mtk_mutex_clear() - Empty a mutex: no modules, no start of frame source
++ * @mutex: The mutex, prepared and disabled
++ *
++ * A bootloader that ran a display may have left modules in the mutex the
++ * kernel claims; added to them, the new path would wait for engines that
++ * no longer get any input.
++ */
++void mtk_mutex_clear(struct mtk_mutex *mutex)
++{
++	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
++						 mutex[mutex->id]);
++
++	writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
++	writel(0, mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
++	if (mtx->data->mutex_mod1_reg)
++		writel(0, mtx->regs + DISP_REG_MUTEX_MOD(mtx, 32, mutex->id));
++	writel(0, mtx->regs + DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg,
++						  mutex->id));
++}
++EXPORT_SYMBOL_GPL(mtk_mutex_clear);
++
+ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
+ {
+ 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+diff --git a/include/linux/soc/mediatek/mtk-mutex.h b/include/linux/soc/mediatek/mtk-mutex.h
+index 635218e3a..1d6d4bea7 100644
+--- a/include/linux/soc/mediatek/mtk-mutex.h
++++ b/include/linux/soc/mediatek/mtk-mutex.h
+@@ -69,6 +69,7 @@ enum mtk_mutex_sof_index {
+ 
+ struct mtk_mutex *mtk_mutex_get(struct device *dev);
+ int mtk_mutex_prepare(struct mtk_mutex *mutex);
++void mtk_mutex_clear(struct mtk_mutex *mutex);
+ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
+ 			enum mtk_ddp_comp_id id);
+ void mtk_mutex_enable(struct mtk_mutex *mutex);
+-- 
+2.53.0
+

@@ -1,0 +1,222 @@
+From 91920cf63e941d96089c8bcdea9864497de55c11 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 21:43:30 +0000
+Subject: [PATCH 152/174] iio: common: st_sensors: keep sampling while event
+ functions are on
+
+Some ST accelerometers detect motion and tilt by themselves and raise an
+interrupt for it, but only while they sample. The st_sensors core powers
+a sensor down after every direct read and at the end of a buffer, which
+would stop those functions.
+
+Add the description of such functions to the sensor settings (struct
+st_sensor_events: the low-power rate they run at and their registers)
+and st_sensors_set_events() for a driver to say they are on. While they
+are:
+- the sensor samples at their rate (pw_value) instead of being powered
+  down; a buffer still runs it at its own ODR and gives it back to them
+  at the end;
+- a direct read takes the latest sample, without changing the rate
+  (which would disturb them) and without the wait for fresh samples
+  after power-up.
+
+Nothing changes for sensors without events.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../iio/common/st_sensors/st_sensors_core.c   | 59 ++++++++++++++++++-
+ include/linux/iio/common/st_sensors.h         | 57 ++++++++++++++++++
+ 2 files changed, 114 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/iio/common/st_sensors/st_sensors_core.c b/drivers/iio/common/st_sensors/st_sensors_core.c
+index 76f91696f..82c0e4e3e 100644
+--- a/drivers/iio/common/st_sensors/st_sensors_core.c
++++ b/drivers/iio/common/st_sensors/st_sensors_core.c
+@@ -190,10 +190,13 @@ int st_sensors_set_enable(struct iio_dev *indio_dev, bool enable)
+ 		if (found)
+ 			sdata->odr = odr_out.hz;
+ 	} else {
++		/* event functions on: back to their sampling, not off */
++		tmp_value = sdata->events_on ?
++			    sdata->sensor_settings->events->pw_value :
++			    sdata->sensor_settings->pw.value_off;
+ 		err = st_sensors_write_data_with_mask(indio_dev,
+ 				sdata->sensor_settings->pw.addr,
+-				sdata->sensor_settings->pw.mask,
+-				sdata->sensor_settings->pw.value_off);
++				sdata->sensor_settings->pw.mask, tmp_value);
+ 		if (err < 0)
+ 			goto set_enable_error;
+ 
+@@ -205,6 +208,47 @@ int st_sensors_set_enable(struct iio_dev *indio_dev, bool enable)
+ }
+ EXPORT_SYMBOL_NS(st_sensors_set_enable, "IIO_ST_SENSORS");
+ 
++/**
++ * st_sensors_set_events() - keep the sensor sampling for its event functions
++ * @indio_dev: IIO device reference.
++ * @on: true while any event function is on.
++ *
++ * While on and nothing else has the sensor on, it samples at the event
++ * functions' rate (struct st_sensor_events @pw_value, usually a low-power
++ * mode) instead of being powered down, and direct reads take its latest
++ * sample. A data read or a buffer still turns it to its own ODR and back.
++ * Called with odr_lock held.
++ *
++ * Return: 0 on success, a negative error code otherwise.
++ */
++int st_sensors_set_events(struct iio_dev *indio_dev, bool on)
++{
++	struct st_sensor_data *sdata = iio_priv(indio_dev);
++	const struct st_sensor_settings *settings = sdata->sensor_settings;
++	int err = 0;
++
++	lockdep_assert_held(&sdata->odr_lock);
++
++	if (!settings->events)
++		return -EOPNOTSUPP;
++	if (sdata->events_on == on)
++		return 0;
++
++	if (!sdata->enabled) {
++		u8 value = on ? settings->events->pw_value : settings->pw.value_off;
++
++		err = st_sensors_write_data_with_mask(indio_dev, settings->pw.addr,
++						      settings->pw.mask, value);
++	}
++	if (err < 0)
++		return err;
++
++	sdata->events_on = on;
++
++	return 0;
++}
++EXPORT_SYMBOL_NS(st_sensors_set_events, "IIO_ST_SENSORS");
++
+ int st_sensors_set_axis_enable(struct iio_dev *indio_dev, u8 axis_enable)
+ {
+ 	struct st_sensor_data *sdata = iio_priv(indio_dev);
+@@ -540,6 +584,17 @@ int st_sensors_read_info_raw(struct iio_dev *indio_dev,
+ 
+ 	mutex_lock(&sdata->odr_lock);
+ 
++	/*
++	 * Sampling already for the event functions: the latest sample, with
++	 * no change of rate (which would disturb the event functions).
++	 */
++	if (sdata->events_on) {
++		err = st_sensors_read_axis_data(indio_dev, ch, val);
++		if (err >= 0)
++			*val = *val >> ch->scan_type.shift;
++		goto out;
++	}
++
+ 	err = st_sensors_set_enable(indio_dev, true);
+ 	if (err < 0)
+ 		goto out;
+diff --git a/include/linux/iio/common/st_sensors.h b/include/linux/iio/common/st_sensors.h
+index 1ba496f0f..0ece643a3 100644
+--- a/include/linux/iio/common/st_sensors.h
++++ b/include/linux/iio/common/st_sensors.h
+@@ -184,6 +184,48 @@ struct st_sensor_data_ready_irq {
+ 	} ig1;
+ };
+ 
++/**
++ * struct st_sensor_reg - a register field
++ * @addr: address of the register.
++ * @mask: the field within it.
++ */
++struct st_sensor_reg {
++	u8 addr;
++	u8 mask;
++};
++
++/**
++ * struct st_sensor_events - a sensor's wake-up and tilt event functions
++ * @pw_value: value of the power/ODR field that keeps the sensor sampling
++ *	for its event functions while nothing else keeps it on.
++ * @latch: latched mode of the event interrupts.
++ * @wake_ths: threshold of the wake-up (slope) function.
++ * @wake_dur: duration field of the wake-up function.
++ * @wake_dur_value: samples the slope must stay above the threshold.
++ * @wake_int: routing of the wake-up event to the interrupt line.
++ * @wake_src: wake-up source register: @wake_ia is the event, @wake_axis
++ *	the X, Y and Z bits (in that order); reading it clears the event.
++ * @wake_ia: the wake-up event bit of @wake_src.
++ * @wake_axis: the X, Y and Z bits of @wake_src.
++ * @tilt_on: enable of the tilt function.
++ * @tilt_int: routing of the tilt event to the interrupt line.
++ * @tilt_src: the tilt event bit; reading the register clears it.
++ */
++struct st_sensor_events {
++	u8 pw_value;
++	struct st_sensor_reg latch;
++	struct st_sensor_reg wake_ths;
++	struct st_sensor_reg wake_dur;
++	u8 wake_dur_value;
++	struct st_sensor_reg wake_int;
++	u8 wake_src;
++	u8 wake_ia;
++	u8 wake_axis[3];
++	struct st_sensor_reg tilt_on;
++	struct st_sensor_reg tilt_int;
++	struct st_sensor_reg tilt_src;
++};
++
+ /**
+  * struct st_sensor_settings - ST specific sensor settings
+  * @wai: Contents of WhoAmI register.
+@@ -201,6 +243,7 @@ struct st_sensor_data_ready_irq {
+  * @sim: SPI serial interface mode register of the sensor.
+  * @multi_read_bit: Use or not particular bit for [I2C/SPI] multi-read.
+  * @bootime: samples to discard when sensor passing from power-down to power-up.
++ * @events: the sensor's event functions, if the driver offers them.
+  */
+ struct st_sensor_settings {
+ 	u8 wai;
+@@ -218,6 +261,7 @@ struct st_sensor_settings {
+ 	struct st_sensor_sim sim;
+ 	bool multi_read_bit;
+ 	unsigned int bootime;
++	const struct st_sensor_events *events;
+ };
+ 
+ /**
+@@ -238,6 +282,12 @@ struct st_sensor_settings {
+  * @hw_timestamp: Latest timestamp from the interrupt handler, when in use.
+  * @buffer_data: Data used by buffer part.
+  * @odr_lock: Local lock for preventing concurrent ODR accesses/changes
++ * @events_on: event functions are on: the sensor keeps sampling at
++ *	@sensor_settings->events->pw_value while otherwise off, and direct
++ *	reads take its latest sample.
++ * @ev_enabled: the event functions turned on (driver-defined bits).
++ * @ev_wake_ths: the wake-up threshold, in the register's units.
++ * @irq_wake: the interrupt is armed as a wakeup over a system sleep.
+  */
+ struct st_sensor_data {
+ 	struct iio_trigger *trig;
+@@ -261,6 +311,11 @@ struct st_sensor_data {
+ 
+ 	struct mutex odr_lock;
+ 
++	bool events_on;
++	u8 ev_enabled;
++	u8 ev_wake_ths;
++	bool irq_wake;
++
+ 	char buffer_data[ST_SENSORS_MAX_BUFFER_SIZE] __aligned(IIO_DMA_MINALIGN);
+ };
+ 
+@@ -288,6 +343,8 @@ int st_sensors_init_sensor(struct iio_dev *indio_dev,
+ 
+ int st_sensors_set_enable(struct iio_dev *indio_dev, bool enable);
+ 
++int st_sensors_set_events(struct iio_dev *indio_dev, bool on);
++
+ int st_sensors_set_axis_enable(struct iio_dev *indio_dev, u8 axis_enable);
+ 
+ int st_sensors_power_enable(struct iio_dev *indio_dev);
+-- 
+2.53.0
+

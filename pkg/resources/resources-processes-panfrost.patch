@@ -1,0 +1,588 @@
+Description: processes: GPU usage and memory of panfrost's clients
+ panfrost's fdinfo gives each client's memory (drm-resident-memory, else
+ drm-total-memory) always, and its busy time per job slot
+ (drm-engine-fragment, drm-engine-vertex-tiler) only while the driver's
+ profiling is on (a root-only sysfs switch). The usage is the busier slot's
+ share of the interval. Without profiling it is unknown, not zero: the
+ process and app lists and dialogs show N/A, and the GPU page does not
+ claim 0 %. Platform GPUs have no drm-pdev: the card is found through the
+ fd's device node (/dev/dri/renderD128 -> /sys/class/drm/renderD128/
+ device/drm/cardN), so the clients count for the right GPU.
+Author: SM-T510 and SM-A137F ports
+Forwarded: no
+Last-Update: 2026-12-14
+---
+ lib/process_data/src/gpu_usage.rs |  58 +++++++++++
+ lib/process_data/src/lib.rs       | 194 ++++++++++++++++++++++++++++++++++++
+ src/ui/dialogs/app_dialog.rs      |   3 +-
+ src/ui/dialogs/process_dialog.rs  |   3 +-
+ src/ui/pages/applications/mod.rs  |   3 +-
+ src/ui/pages/processes/mod.rs     |   3 +-
+ src/ui/window.rs                  |  23 +++--
+ src/utils/app.rs                  |  31 +++++-
+ src/utils/process.rs              |  28 ++++++
+ 9 files changed, 332 insertions(+), 14 deletions(-)
+
+diff --git a/lib/process_data/src/gpu_usage.rs b/lib/process_data/src/gpu_usage.rs
+index 2972664..103bc40 100644
+--- a/lib/process_data/src/gpu_usage.rs
++++ b/lib/process_data/src/gpu_usage.rs
+@@ -78,6 +78,13 @@ pub enum GpuUsageStats {
+         gfx_ns: u64,
+         mem_bytes: u64,
+     },
++    /// Arm Mali GPUs (panfrost): the busy time of the fragment and the vertex/tiler job slots is only reported while
++    /// the driver's profiling is on (`/sys/bus/platform/devices/<gpu>/profiling`, root only), else it is `None`
++    PanfrostStats {
++        fragment_ns: Option<u64>,
++        vertex_tiler_ns: Option<u64>,
++        mem_bytes: u64,
++    },
+     XeStats {
+         gfx_cycles: u64,
+         gfx_total_cycles: u64,
+@@ -128,6 +135,26 @@ impl GpuUsageStats {
+             (Self::NvidiaStats { gfx_percentage, .. }, Self::NvidiaStats { .. }) => {
+                 Some(gfx_percentage.fraction())
+             }
++            (
++                Self::PanfrostStats {
++                    fragment_ns: a_fragment_ns,
++                    vertex_tiler_ns: a_vertex_tiler_ns,
++                    ..
++                },
++                Self::PanfrostStats {
++                    fragment_ns: b_fragment_ns,
++                    vertex_tiler_ns: b_vertex_tiler_ns,
++                    ..
++                },
++            ) => Self::max_option(
++                // the two job slots run side by side: the busier one is the closest to the GPU's own usage
++                a_fragment_ns
++                    .zip(*b_fragment_ns)
++                    .and_then(|(a, b)| Self::delta_ns(a, b, time_delta)),
++                a_vertex_tiler_ns
++                    .zip(*b_vertex_tiler_ns)
++                    .and_then(|(a, b)| Self::delta_ns(a, b, time_delta)),
++            ),
+             (
+                 Self::XeStats {
+                     gfx_cycles: a_gfx_cycles,
+@@ -222,11 +249,26 @@ impl GpuUsageStats {
+             Self::AmdgpuStats { mem_bytes, .. }
+             | Self::NvidiaStats { mem_bytes, .. }
+             | Self::V3dStats { mem_bytes, .. }
++            | Self::PanfrostStats { mem_bytes, .. }
+             | Self::XeStats { mem_bytes, .. } => Some(*mem_bytes),
+             Self::I915Stats { .. } => None,
+         }
+     }
+ 
++    /// Whether the driver does not report this client's busy time at the moment (panfrost without profiling), so
++    /// that its usage is unknown rather than zero
++    #[must_use]
++    pub fn gfx_unavailable(&self) -> bool {
++        matches!(
++            self,
++            Self::PanfrostStats {
++                fragment_ns: None,
++                vertex_tiler_ns: None,
++                ..
++            }
++        )
++    }
++
+     #[must_use]
+     pub fn greater(&self, other: &Self) -> Self {
+         match (self, other) {
+@@ -294,6 +336,22 @@ impl GpuUsageStats {
+                 gfx_ns: *a_gfx_ns.max(b_gfx_ns),
+                 mem_bytes: *a_mem_bytes.max(b_mem_bytes),
+             },
++            (
++                Self::PanfrostStats {
++                    fragment_ns: a_fragment_ns,
++                    vertex_tiler_ns: a_vertex_tiler_ns,
++                    mem_bytes: a_mem_bytes,
++                },
++                Self::PanfrostStats {
++                    fragment_ns: b_fragment_ns,
++                    vertex_tiler_ns: b_vertex_tiler_ns,
++                    mem_bytes: b_mem_bytes,
++                },
++            ) => Self::PanfrostStats {
++                fragment_ns: (*a_fragment_ns).max(*b_fragment_ns),
++                vertex_tiler_ns: (*a_vertex_tiler_ns).max(*b_vertex_tiler_ns),
++                mem_bytes: *a_mem_bytes.max(b_mem_bytes),
++            },
+             (
+                 Self::XeStats {
+                     gfx_cycles: a_gfx_cycles,
+diff --git a/lib/process_data/src/lib.rs b/lib/process_data/src/lib.rs
+index 0ee6169..635302a 100644
+--- a/lib/process_data/src/lib.rs
++++ b/lib/process_data/src/lib.rs
+@@ -210,6 +210,63 @@ struct Fdinfo {
+     pub pid: libc::pid_t,
+     pub fdinfo_num: usize,
+     pub content: HashMap<String, String>,
++    /// what the fd points to (/dev/dri/renderD128, …)
++    pub target: Option<PathBuf>,
++}
++
++/// DRM card numbers (N of /sys/class/drm/cardN) of the device nodes seen so far
++static DRM_CARDS: LazyLock<RwLock<HashMap<PathBuf, Option<usize>>>> =
++    LazyLock::new(|| RwLock::new(HashMap::new()));
++
++/// The number N of the DRM card (`/sys/class/drm/cardN`, below `sys_class_drm`) that a DRM device node
++/// (`/dev/dri/renderD128`, `/dev/dri/card1`) belongs to: GPUs that are not on PCI have no drm-pdev in their fdinfo,
++/// and Resources tells them by their card number.
++fn drm_card_of_node(sys_class_drm: &Path, node: &Path) -> Option<usize> {
++    let name = node.file_name()?.to_str()?;
++
++    if let Some(number) = name.strip_prefix("card").and_then(|n| n.parse().ok()) {
++        return Some(number);
++    }
++
++    std::fs::read_dir(sys_class_drm.join(name).join("device/drm"))
++        .ok()?
++        .flatten()
++        .filter_map(|entry| {
++            entry
++                .file_name()
++                .to_str()?
++                .strip_prefix("card")?
++                .parse::<usize>()
++                .ok()
++        })
++        .min()
++}
++
++fn drm_card_of_node_cached(node: &Path) -> Option<usize> {
++    if let Some(card) = DRM_CARDS.read().ok().and_then(|cards| cards.get(node).copied()) {
++        return card;
++    }
++
++    let card = drm_card_of_node(Path::new("/sys/class/drm"), node);
++    if let Ok(mut cards) = DRM_CARDS.write() {
++        cards.insert(node.to_path_buf(), card);
++    }
++    card
++}
++
++/// A size of fdinfo's memory keys in bytes: "252388 KiB", "64 MiB" or "4096" (the kernel prints the largest unit that
++/// divides the size)
++fn parse_drm_size(value: &str) -> Option<u64> {
++    let mut parts = value.split_whitespace();
++    let number = parts.next()?.parse::<u64>().ok()?;
++    let factor = match parts.next() {
++        None => 1,
++        Some("KiB") => 1024,
++        Some("MiB") => 1024 * 1024,
++        Some("GiB") => 1024 * 1024 * 1024,
++        Some(_) => return None,
++    };
++    Some(number.saturating_mul(factor))
+ }
+ 
+ /// Data that could be transferred using `resources-processes`, separated from
+@@ -640,6 +697,7 @@ impl ProcessData {
+                 pid,
+                 fdinfo_num: fd_num,
+                 content: Self::parse_fdinfo(content),
++                target: symlink_target,
+             });
+         }
+ 
+@@ -757,6 +815,13 @@ impl ProcessData {
+                 .get(DRM_PDEV)
+                 .and_then(|field| PciSlot::from_str(field).ok())
+                 .map(GpuIdentifier::PciSlot)
++                .or_else(|| {
++                    fdinfo
++                        .target
++                        .as_deref()
++                        .and_then(drm_card_of_node_cached)
++                        .map(GpuIdentifier::Enumerator)
++                })
+                 .unwrap_or_default();
+ 
+             let stats = match driver.as_str() {
+@@ -838,6 +903,7 @@ impl ProcessData {
+                         })
+                         .unwrap_or_default(),
+                 },
++                "panfrost" => Self::panfrost_stats(fdinfo),
+                 _ => bail!("unable to read stats from driver"),
+             };
+ 
+@@ -847,6 +913,31 @@ impl ProcessData {
+         bail!("unable to find gpu information in this fdinfo");
+     }
+ 
++    /// panfrost: drm-engine-fragment and drm-engine-vertex-tiler (in ns) are only there while the driver's profiling
++    /// is on; the memory is the resident one (what the client's buffers take of the RAM now), or the total where the
++    /// kernel does not print a resident size
++    fn panfrost_stats(fdinfo: &Fdinfo) -> GpuUsageStats {
++        let engine_ns = |name: &str| {
++            fdinfo.content.get(name).and_then(|value| {
++                RE_DRM_TIME
++                    .captures(value)
++                    .and_then(|captures| captures.get(1))
++                    .and_then(|capture| capture.as_str().parse::<u64>().ok())
++            })
++        };
++
++        let mem_bytes = ["drm-resident-memory", "drm-total-memory"]
++            .iter()
++            .find_map(|name| fdinfo.content.get(*name).and_then(|value| parse_drm_size(value)))
++            .unwrap_or_default();
++
++        GpuUsageStats::PanfrostStats {
++            fragment_ns: engine_ns("drm-engine-fragment"),
++            vertex_tiler_ns: engine_ns("drm-engine-vertex-tiler"),
++            mem_bytes,
++        }
++    }
++
+     fn parse_drm_fields<T: FromStr + Sum, S: AsRef<str>>(
+         fdinfo: &Fdinfo,
+         field_names: &[S],
+@@ -987,3 +1078,106 @@ where
+         })
+         .with_context(|| format!("error parsing file {}", path.display()))
+ }
++
++#[cfg(test)]
++mod test {
++    use super::*;
++    use pretty_assertions::assert_eq;
++
++    // a client of panfrost (SM-T510's gnome-shell) without profiling, and the same with profiling on
++    const PANFROST_FDINFO: &str = "pos:\t0\nflags:\t0400002\nmnt_id:\t28\nino:\t214\ndrm-driver:\tpanfrost\n\
++drm-client-id:\t4\ndrm-maxfreq-fragment:\t845000000 Hz\ndrm-curfreq-fragment:\t343000000 Hz\n\
++drm-maxfreq-vertex-tiler:\t845000000 Hz\ndrm-curfreq-vertex-tiler:\t343000000 Hz\n\
++drm-total-memory:\t408640 KiB\ndrm-shared-memory:\t27228 KiB\ndrm-resident-memory:\t252388 KiB\n\
++drm-purgeable-memory:\t328 KiB\n";
++
++    const PANFROST_FDINFO_PROFILING: &str = "drm-driver:\tpanfrost\ndrm-client-id:\t4\n\
++drm-engine-fragment:\t1500000000 ns\ndrm-cycles-fragment:\t515000000\ndrm-maxfreq-fragment:\t845000000 Hz\n\
++drm-curfreq-fragment:\t343000000 Hz\ndrm-engine-vertex-tiler:\t200000000 ns\ndrm-cycles-vertex-tiler:\t68000000\n\
++drm-maxfreq-vertex-tiler:\t845000000 Hz\ndrm-curfreq-vertex-tiler:\t343000000 Hz\n\
++drm-total-memory:\t64 MiB\ndrm-shared-memory:\t0\n";
++
++    fn fdinfo(content: &str, target: &str) -> Fdinfo {
++        Fdinfo {
++            pid: 1,
++            fdinfo_num: 14,
++            content: ProcessData::parse_fdinfo(content),
++            target: Some(PathBuf::from(target)),
++        }
++    }
++
++    #[test]
++    fn drm_sizes() {
++        assert_eq!(parse_drm_size("252388 KiB"), Some(252388 * 1024));
++        assert_eq!(parse_drm_size("64 MiB"), Some(64 * 1024 * 1024));
++        assert_eq!(parse_drm_size("0"), Some(0));
++        assert_eq!(parse_drm_size("4095"), Some(4095));
++        assert_eq!(parse_drm_size("12 parsecs"), None);
++        assert_eq!(parse_drm_size(""), None);
++    }
++
++    #[test]
++    fn panfrost_without_profiling() {
++        let stats = ProcessData::panfrost_stats(&fdinfo(PANFROST_FDINFO, "/dev/dri/renderD128"));
++        assert_eq!(
++            stats,
++            GpuUsageStats::PanfrostStats {
++                fragment_ns: None,
++                vertex_tiler_ns: None,
++                mem_bytes: 252388 * 1024,
++            }
++        );
++        assert!(stats.gfx_unavailable());
++        assert_eq!(stats.gfx_fraction(&stats, 1000), None);
++        assert_eq!(stats.mem(), Some(252388 * 1024));
++    }
++
++    #[test]
++    fn panfrost_with_profiling() {
++        let new = ProcessData::panfrost_stats(&fdinfo(PANFROST_FDINFO_PROFILING, "/dev/dri/renderD128"));
++        assert_eq!(
++            new,
++            GpuUsageStats::PanfrostStats {
++                fragment_ns: Some(1_500_000_000),
++                vertex_tiler_ns: Some(200_000_000),
++                mem_bytes: 64 * 1024 * 1024,
++            }
++        );
++        assert!(!new.gfx_unavailable());
++
++        let old = GpuUsageStats::PanfrostStats {
++            fragment_ns: Some(1_000_000_000),
++            vertex_tiler_ns: Some(100_000_000),
++            mem_bytes: 0,
++        };
++        // 0.5 s of fragment jobs and 0.1 s of vertex/tiler jobs in 2 s: the busier slot
++        assert_eq!(new.gfx_fraction(&old, 2000), Some(0.25));
++
++        // profiling switched on between the two reads: nothing to compare yet
++        let before = ProcessData::panfrost_stats(&fdinfo(PANFROST_FDINFO, "/dev/dri/renderD128"));
++        assert_eq!(new.gfx_fraction(&before, 2000), None);
++
++        // the greater of two fds of one client keeps the known times
++        assert_eq!(before.greater(&new), new.greater(&before));
++    }
++
++    #[test]
++    fn non_pci_gpu_identifier() {
++        let root = std::env::temp_dir().join(format!("resources-test-drm-{}", std::process::id()));
++        // the tablet: card0 is the display controller, card1 and renderD128 the GPU
++        std::fs::create_dir_all(root.join("devices/gpu/drm/card1")).unwrap();
++        std::fs::create_dir_all(root.join("devices/gpu/drm/renderD128")).unwrap();
++        std::fs::create_dir_all(root.join("class")).unwrap();
++        std::os::unix::fs::symlink(root.join("devices/gpu/drm/renderD128"), root.join("class/renderD128"))
++            .unwrap();
++        std::os::unix::fs::symlink(root.join("devices/gpu"), root.join("devices/gpu/drm/renderD128/device"))
++            .unwrap();
++
++        let class = root.join("class");
++        assert_eq!(drm_card_of_node(&class, Path::new("/dev/dri/renderD128")), Some(1));
++        assert_eq!(drm_card_of_node(&class, Path::new("/dev/dri/card0")), Some(0));
++        assert_eq!(drm_card_of_node(&class, Path::new("/dev/dri/renderD129")), None);
++
++        std::fs::remove_dir_all(root).unwrap();
++    }
++}
+diff --git a/src/ui/dialogs/app_dialog.rs b/src/ui/dialogs/app_dialog.rs
+index 4f6cf27..dea100c 100644
+--- a/src/ui/dialogs/app_dialog.rs
++++ b/src/ui/dialogs/app_dialog.rs
+@@ -1,3 +1,4 @@
++use crate::utils::process::format_gpu_usage;
+ use crate::config::PROFILE;
+ use crate::i18n::i18n;
+ use crate::ui::pages::applications::application_entry::ApplicationEntry;
+@@ -186,7 +187,7 @@ impl ResAppDialog {
+             .set_subtitle(&convert_storage(app.write_total() as f64, false));
+ 
+         imp.gpu_usage
+-            .set_subtitle(&format!("{:.1} %", app.gpu_usage() * 100.0));
++            .set_subtitle(&format_gpu_usage(app.gpu_usage()));
+ 
+         imp.vram_usage
+             .set_subtitle(&convert_storage(app.gpu_mem_usage() as f64, false));
+diff --git a/src/ui/dialogs/process_dialog.rs b/src/ui/dialogs/process_dialog.rs
+index dddc4dc..4bcb418 100644
+--- a/src/ui/dialogs/process_dialog.rs
++++ b/src/ui/dialogs/process_dialog.rs
+@@ -2,6 +2,7 @@ use adw::{prelude::*, subclass::prelude::*};
+ use gtk::glib::{self, GString};
+ use log::trace;
+ 
++use crate::utils::process::format_gpu_usage;
+ use crate::config::PROFILE;
+ use crate::i18n::i18n;
+ use crate::ui::pages::processes::process_entry::ProcessEntry;
+@@ -196,7 +197,7 @@ impl ResProcessDialog {
+         }
+ 
+         imp.gpu_usage
+-            .set_subtitle(&format!("{:.1} %", process.gpu_usage() * 100.0));
++            .set_subtitle(&format_gpu_usage(process.gpu_usage()));
+ 
+         imp.vram_usage
+             .set_subtitle(&convert_storage(process.gpu_mem_usage() as f64, false));
+diff --git a/src/ui/pages/applications/mod.rs b/src/ui/pages/applications/mod.rs
+index 8a110ea..c5206df 100644
+--- a/src/ui/pages/applications/mod.rs
++++ b/src/ui/pages/applications/mod.rs
+@@ -13,6 +13,7 @@ use gtk::{
+     SortType, StringSorter, Widget, gio,
+ };
+ 
++use crate::utils::process::format_gpu_usage;
+ use crate::config::PROFILE;
+ use crate::i18n::{i18n, i18n_f};
+ use crate::ui::dialogs::app_dialog::ResAppDialog;
+@@ -1256,7 +1257,7 @@ impl ResApplications {
+                 item.property_expression("item")
+                     .chain_property::<ApplicationEntry>("gpu_usage")
+                     .chain_closure::<String>(closure!(|_: Option<Object>, gpu_usage: f32| {
+-                        format!("{:.1} %", gpu_usage * 100.0)
++                        format_gpu_usage(gpu_usage)
+                     }))
+                     .bind(&row, "text", Widget::NONE);
+ 
+diff --git a/src/ui/pages/processes/mod.rs b/src/ui/pages/processes/mod.rs
+index b04fa73..5cc498d 100644
+--- a/src/ui/pages/processes/mod.rs
++++ b/src/ui/pages/processes/mod.rs
+@@ -15,6 +15,7 @@ use gtk::{
+ };
+ use process_data::Niceness;
+ 
++use crate::utils::process::format_gpu_usage;
+ use crate::config::PROFILE;
+ use crate::i18n::{i18n, i18n_f, ni18n_f};
+ use crate::ui::dialogs::process_dialog::ResProcessDialog;
+@@ -1568,7 +1569,7 @@ impl ResProcesses {
+                 item.property_expression("item")
+                     .chain_property::<ProcessEntry>("gpu_usage")
+                     .chain_closure::<String>(closure!(|_: Option<Object>, gpu_usage: f32| {
+-                        format!("{:.1} %", gpu_usage * 100.0)
++                        format_gpu_usage(gpu_usage)
+                     }))
+                     .bind(&row, "text", Widget::NONE);
+ 
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index ac791c8..70f35c4 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -675,14 +675,21 @@ impl MainWindow {
+                     gpu_data.gpu_identifier
+                 );
+ 
+-                let drm_gpu_fraction = gpu_data.usage_fraction.unwrap_or(0.0);
+-                let processes_gpu_fraction = apps_context.gpu_fraction(gpu_data.gpu_identifier);
+-                let highest_gpu_fraction =
+-                    f64::max(drm_gpu_fraction, processes_gpu_fraction.into());
+-                trace!(
+-                    "DRM usage: {drm_gpu_fraction} · Process-based usage: {processes_gpu_fraction} · Using {highest_gpu_fraction}"
+-                );
+-                gpu_data.usage_fraction = Some(highest_gpu_fraction);
++                if gpu_data.usage_fraction.is_none()
++                    && apps_context.gpu_fraction_unavailable(gpu_data.gpu_identifier)
++                {
++                    // neither the GPU nor its clients tell how busy it is (e.g. panfrost while its profiling is off)
++                    trace!("No usage known for {}", gpu_data.gpu_identifier);
++                } else {
++                    let drm_gpu_fraction = gpu_data.usage_fraction.unwrap_or(0.0);
++                    let processes_gpu_fraction = apps_context.gpu_fraction(gpu_data.gpu_identifier);
++                    let highest_gpu_fraction =
++                        f64::max(drm_gpu_fraction, processes_gpu_fraction.into());
++                    trace!(
++                        "DRM usage: {drm_gpu_fraction} · Process-based usage: {processes_gpu_fraction} · Using {highest_gpu_fraction}"
++                    );
++                    gpu_data.usage_fraction = Some(highest_gpu_fraction);
++                }
+ 
+                 let drm_encode_fraction = gpu_data.encode_fraction.unwrap_or(0.0);
+                 let processes_encode_fraction =
+diff --git a/src/utils/app.rs b/src/utils/app.rs
+index 97e2ecd..c1fbf44 100644
+--- a/src/utils/app.rs
++++ b/src/utils/app.rs
+@@ -25,7 +25,7 @@ use futures::future::{FutureExt, LocalBoxFuture, Shared};
+ 
+ use super::{
+     boot_time,
+-    process::{Process, ProcessAction},
++    process::{GPU_USAGE_UNKNOWN, Process, ProcessAction},
+     snapd,
+ };
+ 
+@@ -424,9 +424,25 @@ impl App {
+         )
+     }
+ 
++    /// The sum of the processes' GPU usage; `GPU_USAGE_UNKNOWN` when it is unknown for some process and no other
++    /// process is known to have used a GPU
+     #[must_use]
+     pub fn gpu_usage(&self, apps: &AppsContext) -> f32 {
+-        self.processes_iter(apps).map(Process::gpu_usage).sum()
++        let mut sum = 0.0;
++        let mut unknown = false;
++        for usage in self.processes_iter(apps).map(Process::gpu_usage) {
++            if usage < 0.0 {
++                unknown = true;
++            } else {
++                sum += usage;
++            }
++        }
++
++        if unknown && sum == 0.0 {
++            GPU_USAGE_UNKNOWN
++        } else {
++            sum
++        }
+     }
+ 
+     #[must_use]
+@@ -495,6 +511,17 @@ impl AppsContext {
+         }
+     }
+ 
++    /// Whether processes use this GPU, but its driver reports none of their busy times (so that the process-based
++    /// usage of `gpu_fraction` means nothing)
++    pub fn gpu_fraction_unavailable(&self, gpu_identifier: GpuIdentifier) -> bool {
++        let mut stats = self
++            .processes_iter()
++            .filter_map(|process| process.data.gpu_usage_stats.get(&gpu_identifier))
++            .peekable();
++
++        stats.peek().is_some() && stats.all(GpuUsageStats::gfx_unavailable)
++    }
++
+     pub fn gpu_fraction(&self, gpu_identifier: GpuIdentifier) -> f32 {
+         self.processes_iter()
+             .map(|process| {
+diff --git a/src/utils/process.rs b/src/utils/process.rs
+index 2deff59..b10ac9b 100644
+--- a/src/utils/process.rs
++++ b/src/utils/process.rs
+@@ -64,6 +64,21 @@ static COMPANION_PROCESS: LazyLock<Mutex<(ChildStdin, ChildStdout)>> = LazyLock:
+ });
+ 
+ /// Represents a process that can be found within procfs.
++
++/// What `Process::gpu_usage` and `App::gpu_usage` return when the GPU's driver does not report how busy it is
++/// (shown as N/A)
++pub const GPU_USAGE_UNKNOWN: f32 = -1.0;
++
++/// The GPU usage as the lists and dialogs show it
++#[must_use]
++pub fn format_gpu_usage(fraction: f32) -> String {
++    if fraction < 0.0 {
++        crate::i18n::i18n("N/A")
++    } else {
++        format!("{:.1} %", fraction * 100.0)
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct Process {
+     pub data: ProcessData,
+@@ -401,11 +416,20 @@ impl Process {
+         }
+     }
+ 
++    /// The fraction of the GPU(s) this process used since the last refresh, or `GPU_USAGE_UNKNOWN` (negative) when
++    /// the process uses a GPU whose driver does not report the busy time at the moment
+     #[must_use]
+     pub fn gpu_usage(&self) -> f32 {
+         let mut returned_gpu_usage = 0.0;
++        let mut known = false;
++        let mut unknown = false;
+         for (gpu, usage) in &self.data.gpu_usage_stats {
+             if let Some(old_usage) = self.gpu_usage_stats_last.get(gpu) {
++                if usage.gfx_unavailable() {
++                    unknown = true;
++                    continue;
++                }
++                known = true;
+                 let time_delta = self.data.timestamp.saturating_sub(self.timestamp_last);
+                 returned_gpu_usage += usage
+                     .gfx_fraction(old_usage, time_delta)
+@@ -413,6 +437,10 @@ impl Process {
+             }
+         }
+ 
++        if unknown && !known {
++            return GPU_USAGE_UNKNOWN;
++        }
++
+         returned_gpu_usage.clamp(0.0, 1.0)
+     }
+ 

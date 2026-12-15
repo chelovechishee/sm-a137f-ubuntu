@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Wi-Fi on or off: MediaTek's driver over CONNSYS (a13-wmt.service), with
+# this phone's calibration (MAC address, transmit power) from nvdata.
+#
+#   a13-wifi on | off
+set -eu
+NVRAM=/nvdata/APCFG/APRDEB/WIFI
+case "${1:-}" in
+on)
+  modprobe wmt_chrdev_wifi
+  modprobe wlan_drv_gen4m
+  # the driver takes the calibration in one write, after "WR-BUF:NVRAM"
+  [ -s "$NVRAM" ] || { echo "a13-wifi: no $NVRAM"; exit 1; }
+  T=$(mktemp)
+  { printf 'WR-BUF:NVRAM'; cat "$NVRAM"; } > "$T"
+  # the MAC address in nvdata is zeros (the driver would make up a new one
+  # every boot): Samsung keeps the factory one in efs, as Android's
+  # macloader does it goes at offset 4 of the calibration. efs (keys,
+  # provisioning) is mounted only for this read.
+  E=$(mktemp -d)
+  if mount -o ro,nodev,nosuid,noexec /dev/disk/by-partlabel/efs "$E"; then
+    MAC=$(head -c 17 "$E/wifi/.mac.info" 2>/dev/null || true)
+    umount "$E"
+    if echo "$MAC" | grep -qxiE '([0-9a-f]{2}:){5}[0-9a-f]{2}'; then
+      B=
+      for h in $(echo "$MAC" | tr : ' '); do B="$B\\$(printf %03o "0x$h")"; done
+      printf "$B" | dd of="$T" bs=1 seek=$((12 + 4)) conv=notrunc status=none
+    else
+      echo "a13-wifi: no MAC in efs, the driver picks its own"
+    fi
+  fi
+  rmdir "$E"
+  dd if="$T" of=/dev/wmtWifi bs="$(stat -c %s "$T")" count=1 status=none
+  rm -f "$T"
+  echo 1 > /dev/wmtWifi
+  for i in $(seq 50); do
+    [ -e /sys/class/net/wlan0 ] && exit 0
+    sleep 0.2
+  done
+  echo "a13-wifi: wlan0 did not appear"
+  exit 1
+  ;;
+off)
+  [ -e /dev/wmtWifi ] && echo 0 > /dev/wmtWifi
+  ;;
+*)
+  echo "usage: a13-wifi on|off"
+  exit 2
+  ;;
+esac

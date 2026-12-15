@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# What used the battery, as a table (the numbers of Settings › «Батарея»):
+#   a13-battery-report [--today|--charge|--hours N] [--json]
+#   a13-battery-report --raw N     the last N records (the counters' deltas)
+#   a13-battery-report --fit       power_a13's figures fitted to the records
+#   a13-battery-report --panel     what Settings › «Батарея» shows (JSON, both periods)
+exec /usr/bin/python3 -I /usr/lib/a13-battery/batterylib.py report "$@"

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The Wi-Fi regulatory country follows the time zone (the release image's
+# /etc/default/a13-wifi takes it from there): set again whenever the time
+# zone changes (Settings, or the first run's automatic one)
+[Unit]
+Description=The Wi-Fi country again when the time zone changes
+
+[Path]
+PathChanged=/etc/localtime
+
+[Install]
+WantedBy=multi-user.target

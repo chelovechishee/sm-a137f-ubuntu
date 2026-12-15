@@ -1,0 +1,410 @@
+Description: Maps for the SM-A137F: say that the position is being found
+ With only the phone's GPS (no network geolocation) the first fix takes
+ minutes after a cold start outdoors and may never come indoors. Upstream
+ greys the location button until GeoClue's first position (GClue.Simple
+ finishes only then) and says nothing.
+ - geoclue.js: a "searching" property, true from start() until the first
+   position or a failure, and the time the search started. If Settings ›
+   Location is turned off meanwhile, GeoClue drops the client but
+   GClue.Simple would wait on: the pending start is cancelled, searching
+   ends and the state is DENIED, so a tap gives the usual toast.
+ - The location button stays active; its icon is dimmed while searching.
+   A tap shows a note at the top of the map, «Определяю местоположение…»,
+   after a minute of searching also «На улице быстрее: спутники не видны
+   в помещении»; the icon pulses while the note is up. When the position
+   comes the note goes and the map flies to it, unless the note was tapped
+   away or the map was moved meanwhile. A tap that starts GeoClue again
+   (after location was off) shows the note only after 0.5 s, so a denial's
+   toast comes without it.
+ - The pulse is a 10 Hz timer: the phone draws without a GPU and every
+   frame is a full-screen copy (a 60 fps animation took gnome-shell to
+   110 % CPU on the twin, this one 15 %). No spinner for the same reason.
+ - ru (pkg/gnome-maps/po-a13/ru.po): the two new strings.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-09
+
+diff -ruN a/data/gnome-maps.css b/data/gnome-maps.css
+--- a/data/gnome-maps.css
++++ b/data/gnome-maps.css
+@@ -167,3 +167,14 @@
+ .favorite.unstarred image {
+   animation: rotate_unstar 0.4s ease;
+ }
++
++/* a13: the note a tap on the location button shows while the first GPS
++ * fix is pending (mainWindow.js _initLocating)
++ */
++.a13-locating-note {
++    padding: 10px 18px 10px 14px;
++    border-radius: 18px;
++    background-color: var(--popover-bg-color);
++    color: var(--popover-fg-color);
++    box-shadow: 0 1px 3px 1px alpha(black, 0.12), 0 2px 8px 2px alpha(black, 0.12);
++}
+diff -ruN a/src/geoclue.js b/src/geoclue.js
+--- a/src/geoclue.js
++++ b/src/geoclue.js
+@@ -22,6 +22,7 @@
+ import GObject from 'gi://GObject';
+ import GClue from 'gi://Geoclue';
+ import Gio from 'gi://Gio';
++import GLib from 'gi://GLib';
+ 
+ import {Place} from './place.js';
+ import {Location} from './location.js';
+@@ -45,24 +46,81 @@
+         return this._state;
+     }
+ 
++    /* a13: true from start() until GeoClue gives the first position or
++     * fails. GClue.Simple only finishes at the first position, which with
++     * the phone's GPS alone takes minutes after a cold start.
++     */
++    get searching() {
++        return this._searching;
++    }
++
++    _setSearching(searching) {
++        if (searching)
++            this.searchStartTime = GLib.get_monotonic_time();
++        if (this._searching !== searching) {
++            this._searching = searching;
++            this.notify('searching');
++        }
++    }
++
+     constructor() {
+         super();
+         this.place = null;
+         this._state = State.INITIAL;
++        this._searching = false;
++        this.searchStartTime = 0;
++        this._startSerial = 0;
++        this._cancellable = null;
++
++        /* a13: Settings › Location turned off while the first position is
++         * pending: GeoClue drops the client, but GClue.Simple would go on
++         * waiting and Maps would go on saying it is looking
++         */
++        let schema = 'org.gnome.system.location';
++        if (Gio.SettingsSchemaSource.get_default().lookup(schema, true)) {
++            this._locationSettings = new Gio.Settings({ schema_id: schema });
++            this._locationSettings.connect('changed::enabled',
++                                           () => this._onLocationEnabledChanged());
++        }
+ 
+         this.start(null);
+     }
+ 
++    _onLocationEnabledChanged() {
++        if (this._locationSettings.get_boolean('enabled') || !this._searching)
++            return;
++
++        this._startSerial++;
++        this._cancellable?.cancel();
++        this._cancellable = null;
++        this._setSearching(false);
++        this.state = State.DENIED;
++    }
++
+     start(callback) {
+         let id = pkg.name;
+         let level = GClue.AccuracyLevel.EXACT;
++        let serial = ++this._startSerial;
++
++        this._setSearching(true);
++        this._cancellable = new Gio.Cancellable();
++        GClue.Simple.new(id, level, this._cancellable, (object, result) => {
++            // a13: given up when location was turned off meanwhile
++            if (serial !== this._startSerial) {
++                try {
++                    GClue.Simple.new_finish(result);
++                } catch (e) {
++                }
++                return;
++            }
++            this._cancellable = null;
+ 
+-        GClue.Simple.new(id, level, null, (object, result) => {
+             try {
+                 this._simple = GClue.Simple.new_finish(result);
+             }
+             catch (e) {
+                 Utils.debug("GeoClue2 service: " + e.message);
++                this._setSearching(false);
+                 if (e.matches(Gio.DBusError, Gio.DBusError.ACCESS_DENIED))
+                     this.state = State.DENIED;
+                 else
+@@ -82,7 +140,9 @@
+                 });
+             }
+ 
++            // a13: ON before searching ends: the window keeps its wish to fly
+             this.state = State.ON;
++            this._setSearching(false);
+             this._onLocationNotify(this._simple);
+             if (callback)
+                 callback(true);
+@@ -127,6 +187,9 @@
+                                        GObject.ParamFlags.WRITABLE,
+                                        State.INITIAL,
+                                        State.FAILED,
+-                                       State.INITIAL)
++                                       State.INITIAL),
++        'searching': GObject.ParamSpec.boolean('searching', '', '',
++                                               GObject.ParamFlags.READABLE,
++                                               false)
+     },
+ }, Geoclue);
+diff -ruN a/src/headerBar.js b/src/headerBar.js
+--- a/src/headerBar.js
++++ b/src/headerBar.js
+@@ -38,11 +38,16 @@
+     popdownLayersPopover() {
+         this._layersPopover.popdown();
+     }
++
++    // a13: dimmed and pulsing while the first GPS fix is pending (MainWindow)
++    set locationIconOpacity(opacity) {
++        this._gotoUserLocationButton.get_child().opacity = opacity;
++    }
+ }
+ 
+ GObject.registerClass({
+     Template: 'resource:///org/gnome/Maps/ui/headerbar-left.ui',
+-    InternalChildren: [ 'layersButton' ]
++    InternalChildren: [ 'layersButton', 'gotoUserLocationButton' ]
+ }, HeaderBarLeft);
+ 
+ export class HeaderBarRight extends Gtk.Box {
+diff -ruN a/src/mainWindow.js b/src/mainWindow.js
+--- a/src/mainWindow.js
++++ b/src/mainWindow.js
+@@ -48,6 +48,13 @@
+ 
+ const _CONFIGURE_ID_TIMEOUT = 100; // msecs
+ const _PLACE_ENTRY_MARGIN = 36;
++// a13: the location note (see _initLocating)
++const _LOCATING_NOTE_DELAY = 500; // msecs, a denial comes sooner
++const _LOCATING_HINT_AFTER = 60; // secs of searching
++const _LOCATING_MOVED = 48; // px the map may be moved before the note goes
++const _LOCATING_DIM = 0.55; // the location icon's opacity while searching
++const _LOCATING_PULSE_PERIOD = 2.4; // secs
++const _LOCATING_PULSE_STEP = 100; // msecs: a slow pulse needs few frames
+ 
+ export class MainWindow extends Adw.ApplicationWindow {
+ 
+@@ -103,6 +110,7 @@
+         this._restoreWindowGeometry();
+         this._initDND();
+         this._initPlaceBar();
++        this._initLocating();
+ 
+         this._splitView.sidebar = this._sidebar;
+         this._splitView.connect('notify::show-sidebar', () => {
+@@ -354,9 +362,170 @@
+     }
+ 
+     _updateLocationSensitivity() {
+-        let sensitive = Application.geoclue.state !== Geoclue.State.INITIAL;
++        /* a13: the button stays active while GeoClue looks for the first
++         * position: a tap then shows the locating note
++         */
++        this.lookup_action("goto-user-location").set_enabled(true);
++    }
++
++    /* a13: a calm state while the first GPS fix is pending (minutes after a
++     * cold start, maybe never indoors): the location icon is dimmed; a tap
++     * on it shows a note on the map, after a minute with a hint to go
++     * outside, and the icon pulses while the note is up. The map flies to
++     * the position when it comes, unless the note was tapped away or the
++     * map was moved meanwhile.
++     * The phone draws without a GPU and every frame is a full-screen copy,
++     * so the pulse is a 10 frames a second timer, not a 60 fps animation
++     * (GTK's own animations may be off there too), and no spinner.
++     */
++    _initLocating() {
++        this._locatingWanted = false;
++        this._locatingShowId = 0;
++        this._locatingHintId = 0;
++        this._locatingPulseId = 0;
++        this._locatingCenter = null;
++
++        this._locatingIcon =
++            new Gtk.Image({ icon_name: 'find-location-symbolic',
++                            valign: Gtk.Align.CENTER });
++        let label = new Gtk.Label({ label: _("Finding your location…"),
++                                    wrap: true,
++                                    xalign: 0,
++                                    max_width_chars: 24 });
++        this._locatingHint =
++            new Gtk.Label({ label: _("Faster outdoors: satellites are not visible indoors"),
++                            wrap: true,
++                            xalign: 0,
++                            max_width_chars: 24,
++                            visible: false,
++                            css_classes: ['dim-label'] });
++        let texts = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL,
++                                  valign: Gtk.Align.CENTER,
++                                  spacing: 4 });
++        texts.append(label);
++        texts.append(this._locatingHint);
++
++        let note = new Gtk.Box({ spacing: 12,
++                                 css_classes: ['a13-locating-note'] });
++        note.append(this._locatingIcon);
++        note.append(texts);
++
++        let click = new Gtk.GestureClick();
++        click.connect('released', () => this._cancelLocating());
++        note.add_controller(click);
++
++        this._locatingRevealer =
++            new Gtk.Revealer({ child: note,
++                               halign: Gtk.Align.CENTER,
++                               valign: Gtk.Align.START,
++                               margin_top: 12,
++                               margin_start: 12,
++                               margin_end: 12,
++                               transition_type: Gtk.RevealerTransitionType.CROSSFADE,
++                               transition_duration: 300 });
++        this._mapOverlay.add_overlay(this._locatingRevealer);
++
++        Application.geoclue.connect('notify::searching',
++                                    () => this._updateLocating());
++        Application.geoclue.connect('location-changed', () => {
++            if (this._locatingWanted &&
++                Application.geoclue.state === Geoclue.State.ON) {
++                this._locatingWanted = false;
++                this._mapView.gotoUserLocation(true);
++            }
++        });
++
++        let viewport = this._mapView.map.viewport;
++        viewport.connect('notify::latitude', () => this._onLocatingMapMoved());
++        viewport.connect('notify::longitude', () => this._onLocatingMapMoved());
++
++        this._updateLocating();
++    }
++
++    _setLocationIconOpacity(opacity) {
++        this._headerBarLeft.locationIconOpacity = opacity;
++        this._actionBarLeft.locationIconOpacity = opacity;
++        this._locatingIcon.opacity = opacity;
++    }
++
++    _updateLocating() {
++        if (Application.geoclue.searching)
++            this._setLocationIconOpacity(_LOCATING_DIM);
++        else if (Application.geoclue.state === Geoclue.State.ON)
++            this._hideLocatingNote();
++        else
++            this._cancelLocating(); // failed, or location was turned off
++    }
++
++    _showLocatingNote(delay) {
++        this._locatingWanted = true;
++        let viewport = this._mapView.map.viewport;
++        this._locatingCenter = [viewport.latitude, viewport.longitude];
++
++        if (this._locatingShowId)
++            GLib.source_remove(this._locatingShowId);
++        this._locatingShowId = GLib.timeout_add(null, delay, () => {
++            this._locatingShowId = 0;
++            if (!this._locatingWanted || !Application.geoclue.searching)
++                return GLib.SOURCE_REMOVE;
++
++            this._locatingRevealer.reveal_child = true;
++            if (!this._locatingPulseId) {
++                this._locatingPulseId =
++                    GLib.timeout_add(null, _LOCATING_PULSE_STEP, () => {
++                        let t = GLib.get_monotonic_time() / 1e6;
++                        let c = Math.cos(2 * Math.PI * t / _LOCATING_PULSE_PERIOD);
++
++                        if (this.get_mapped())
++                            this._setLocationIconOpacity(0.65 + 0.35 * c);
++                        return GLib.SOURCE_CONTINUE;
++                    });
++            }
++            if (!this._locatingHint.visible && !this._locatingHintId) {
++                let searched = (GLib.get_monotonic_time() -
++                                Application.geoclue.searchStartTime) / 1000;
++                let wait = Math.max(0, _LOCATING_HINT_AFTER * 1000 - searched);
++                this._locatingHintId = GLib.timeout_add(null, wait, () => {
++                    this._locatingHintId = 0;
++                    this._locatingHint.visible = true;
++                    return GLib.SOURCE_REMOVE;
++                });
++            }
++            return GLib.SOURCE_REMOVE;
++        });
++    }
++
++    _hideLocatingNote() {
++        for (let id of ['_locatingShowId', '_locatingHintId',
++                        '_locatingPulseId']) {
++            if (this[id]) {
++                GLib.source_remove(this[id]);
++                this[id] = 0;
++            }
++        }
++        this._locatingRevealer.reveal_child = false;
++        this._locatingHint.visible = false;
++        this._setLocationIconOpacity(Application.geoclue.searching ?
++                                     _LOCATING_DIM : 1.0);
++    }
+ 
+-        this.lookup_action("goto-user-location").set_enabled(sensitive);
++    _cancelLocating() {
++        this._locatingWanted = false;
++        this._hideLocatingNote();
++    }
++
++    _onLocatingMapMoved() {
++        if (!this._locatingWanted)
++            return;
++
++        let map = this._mapView.map;
++        let [lat, lon] = this._locatingCenter;
++        let [x, y] = map.viewport.location_to_widget_coords(map, lat, lon);
++        let dx = x - map.get_width() / 2;
++        let dy = y - map.get_height() / 2;
++
++        if (Math.hypot(dx, dy) > _LOCATING_MOVED)
++            this._cancelLocating();
+     }
+ 
+     _initHeaderbar() {
+@@ -470,13 +639,22 @@
+             return;
+         }
+ 
++        // a13: still looking for the first position: say so
++        if (Application.geoclue.searching) {
++            this._showLocatingNote(0);
++            return;
++        }
++
++        this._showLocatingNote(_LOCATING_NOTE_DELAY);
+         Application.geoclue.start(() => {
+             switch(Application.geoclue.state) {
+             case Geoclue.State.FAILED:
++                this._cancelLocating();
+                 this.showToast(_("Failed to connect to location service"));
+                 break;
+ 
+             case Geoclue.State.DENIED:
++                this._cancelLocating();
+                 let locationServiceToast =
+                     new Adw.Toast({ title: _("Turn on location services"),
+                                     button_label: _("Location Settings") });
+@@ -499,7 +677,7 @@
+                 break;
+ 
+             default:
+-                this._mapView.gotoUserLocation(true);
++                // a13: the location-changed handler of _initLocating flies there
+                 break;
+             }
+         });

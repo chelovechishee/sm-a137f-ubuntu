@@ -1,0 +1,158 @@
+From f527f32ced1912223a2e111308fc50b591ab8536 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:26:48 +0000
+Subject: [PATCH 94/94] arm64: dts: mediatek: a13ve: the PMIC's ADC; the PMIC
+ and PA temperatures
+
+The MT6358's AUXADC (mainline's mt6359-auxadc, which knows the MT6358)
+as the PMIC's "adc" child. Its probe resets the ADC, as Samsung's
+kernel does to unstick it; the modem, which also asks it for readings,
+is started later, by a13-mdinit.
+
+Two more thermal zones, both only a critical trip:
+- pmic-thermal: the PMIC's CHIP_TEMP channel. Samsung's formula with
+  this phone's efuse (O_VTS 1612 at DEGC 48, no slope trim):
+  T = 445.178 C - V / 1.681 mV, as generic-adc-thermal's table in the
+  ADC driver's units (its scale is 1800 for 12 bits: mV x 4096), points
+  10 C apart: the table's interpolation multiplies a step's temperature
+  span by its value span in an int, and one step from -40 to 150 C
+  overflowed (27 C read as -41 C). Power-off at 115 C.
+- pa-ntc-thermal: the modem's PA thermistor on the AP AUXADC's channel
+  0, Samsung's sec-pa-thermistor table converted as the AP NTC's
+  (raw x 1500 / 4096 mV). Power-off at 85 C.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/thermal/mt6768/src/mtk_pmic_efuse.c
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/a13ve_eur_open_w00_r00.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 93 +++++++++++++++++++
+ 1 file changed, 93 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index fdfc71201..361cc32dc 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -22,6 +22,7 @@
+ /dts-v1/;
+ #include "mt6768.dtsi"
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/iio/adc/mediatek,mt6358-auxadc.h>
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
+@@ -162,6 +163,55 @@ ap_ntc: thermal-sensor-ap-ntc {
+ 			85000 33	90000 27>;
+ 	};
+ 
++	/*
++	 * The power amplifier's thermistor: an NTC by the modem's PA on
++	 * AUXADC channel 0, Samsung's sec-pa-thermistor. Its table as the AP
++	 * NTC's: Samsung's raw steps in the AUXADC driver's millivolts.
++	 */
++	pa_ntc: thermal-sensor-pa-ntc {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 0>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <
++			(-20000) 1268	(-15000) 1144	(-10000) 1027
++			(-5000) 890	0 791		5000 675
++			10000 576	15000 488	20000 408
++			25000 339	30000 280	35000 230
++			40000 190	45000 158	50000 132
++			55000 110	60000 90	65000 74
++			70000 63	75000 52	80000 43
++			85000 36	90000 31>;
++	};
++
++	/*
++	 * The MT6358's own temperature: its CHIP_TEMP channel, a voltage
++	 * falling 1.681 mV per degree. Samsung's kernel calibrates it from
++	 * the PMIC's efuse: on this phone 708 mV (O_VTS 1612) at 24 C (DEGC
++	 * 48), no slope trim, so T = 445.178 C - V / 1.681 mV, a line: its
++	 * points 10 C apart here. The ADC driver's scale makes the values
++	 * millivolts times 4096; the lookup's interpolation multiplies a
++	 * step's temperature and value spans in 32 bits, so the steps stay
++	 * short (one step from -40 to 150 C overflowed: -41 C at 27 C).
++	 */
++	pmic_temp: thermal-sensor-pmic {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&pmic_adc MT6358_AUXADC_CHIP_TEMP>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <
++			(-40000) 3340632	(-30000) 3271778
++			(-20000) 3202925	(-10000) 3134071
++			0 3065217		10000 2996363
++			20000 2927510		30000 2858656
++			40000 2789802		50000 2720948
++			60000 2652095		70000 2583241
++			80000 2514387		90000 2445533
++			100000 2376680		110000 2307826
++			120000 2238972		130000 2170118
++			140000 2101265		150000 2032411>;
++	};
++
+ 	thermal-zones {
+ 		/*
+ 		 * The board by the SoC, close to what the hand feels: Samsung
+@@ -215,6 +265,39 @@ map-cpu {
+ 			};
+ 		};
+ 
++		/*
++		 * The modem's power amplifier: no cooling device here (the
++		 * transmitter is the modem's), only a power-off at 85 C
++		 */
++		pa-ntc-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <2000>;
++			thermal-sensors = <&pa_ntc>;
++
++			trips {
++				pa_ntc_crit: trip-crit {
++					temperature = <85000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++		};
++
++		/* the PMIC: a power-off at 115 C */
++		pmic-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <2000>;
++			thermal-sensors = <&pmic_temp>;
++
++			trips {
++				pmic_crit: trip-crit {
++					temperature = <115000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++		};
++
+ 		/*
+ 		 * The battery (the fuel gauge's thermistor): Samsung resets at
+ 		 * 60 C; here a power-off at 58 C. Charging stops much earlier
+@@ -641,6 +724,16 @@ pmic: pmic {
+ 		/* it powers the phone off (its power hold bit) */
+ 		system-power-controller;
+ 
++		/*
++		 * its ADC: the chip's temperature, the battery's voltage and
++		 * more (its probe resets it, as Samsung's kernel does to
++		 * unstick it)
++		 */
++		pmic_adc: adc {
++			compatible = "mediatek,mt6358-auxadc";
++			#io-channel-cells = <1>;
++		};
++
+ 		/* its audio codec; VAUD28, its supply, is on from LK */
+ 		audio-codec {
+ 			compatible = "mediatek,mt6358-sound";
+-- 
+2.53.0
+

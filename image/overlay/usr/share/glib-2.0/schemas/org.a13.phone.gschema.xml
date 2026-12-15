@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The phone's own settings (the a13-phone@a13 extension and the a13 apps) -->
+<schemalist gettext-domain="a13">
+  <schema id="org.a13.phone" path="/org/a13/phone/">
+    <key name="device" type="s">
+      <choices>
+        <choice value="phone"/>
+        <choice value="tablet"/>
+      </choices>
+      <default>'phone'</default>
+      <summary>The device the Shell runs on</summary>
+      <description>The a13-phone@a13 extension's device profile (device.js): 'phone' (the Galaxy A13) or 'tablet' (the Galaxy Tab A 10.1, SM-T510). It sets the real millimetres of touch targets and finger travel, the parts made (no calls, torch, SOS... on the tablet) and the layout for the screen's size. Set by the image's gschema override; read when the Shell starts.</description>
+    </key>
+    <key name="keyboard-split" type="b">
+      <default>true</default>
+      <summary>Split the on-screen keyboard in landscape (tablet)</summary>
+      <description>On the tablet turned to landscape, the on-screen keyboard is two halves at the side edges, under the thumbs, with the word suggestions and the edit row in the gap between them; false: one keyboard across the whole width, for typing on a table. The keyboard's join/split key sets it, and the choice stays. Not used on the phone.</description>
+    </key>
+    <key name="stay-while-looking" type="b">
+      <default>true</default>
+      <summary>Keep the screen on while someone looks at it</summary>
+      <description>Just before the screen would dim, the front camera looks once for a face looking at the screen (a moment; nothing is kept); if there is one, the screen stays on and is checked again, less often while a face keeps being there (28, 45, then every 60 s; at most 5 minutes without a touch). Settings › «Лицо и разблокировка» › «Экран» › «Не гасить, пока смотрю». The screen still goes off sooner while the phone lies still (always on).</description>
+    </key>
+    <key name="lift-to-wake" type="b">
+      <default>true</default>
+      <summary>Turn the screen on when the phone is picked up</summary>
+      <description>While the screen is off, the accelerometer watches for the phone being picked up and held to look at; the screen then comes on at the lock screen, as with the power key (a13-lift, a13-phone@a13 lift.js). If nothing touches it or unlocks it within a few seconds, it goes off again. Settings › «Лицо и разблокировка» › «Экран» › «Включать при подъёме».</description>
+    </key>
+    <key name="hidden-apps" type="as">
+      <default>[]</default>
+      <summary>Apps the person took off the app grid</summary>
+      <description>Desktop file ids (such as org.gnome.Weather.desktop) of the apps hidden from the app grid and its folders by the icon's long-press menu (a13-phone@a13 hiddenApps.js). They still come up in search, in the dash when pinned and everywhere else; the grid's last item «Скрытые» lists them and «Показать в приложениях» brings one back. An id stays here when its app is removed, so the app is still hidden if it is installed again.</description>
+    </key>
+  </schema>
+</schemalist>

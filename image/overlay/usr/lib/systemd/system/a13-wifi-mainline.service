@@ -1,0 +1,25 @@
+# Wi-Fi on the mainline kernel: a13-wifi-mainline hands the calibration
+# (nvdata) and the factory MAC address (efs, read-only for one read) to the
+# CONNSYS driver, then makes the Wi-Fi device: firmware from
+# /vendor/firmware, wlan0 for NetworkManager. Over a system sleep the
+# kernel removes and remakes the device itself; this unit stays active.
+[Unit]
+Description=Wi-Fi on the mainline kernel: CONNSYS with this phone's calibration
+Requires=a13-vendor.service nvdata.mount sys-kernel-debug.mount
+After=a13-vendor.service nvdata.mount sys-kernel-debug.mount
+Wants=dev-disk-by\x2dpartlabel-efs.device
+After=dev-disk-by\x2dpartlabel-efs.device
+Before=NetworkManager.service
+ConditionPathExists=/vendor/firmware/WIFI_RAM_CODE_soc1_0_1a_1.bin
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# the CONNSYS driver's debugfs directory (it probes early; up to 10 s)
+ExecStartPre=/bin/sh -c 'for i in $(seq 50); do [ -d /sys/kernel/debug/18000000.connsys ] && exit 0; sleep 0.2; done; echo "no CONNSYS driver"; exit 1'
+ExecStart=/usr/sbin/a13-wifi-mainline on
+ExecStop=/usr/sbin/a13-wifi-mainline off
+TimeoutStartSec=40
+
+[Install]
+WantedBy=multi-user.target

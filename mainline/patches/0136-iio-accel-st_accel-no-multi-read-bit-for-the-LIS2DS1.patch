@@ -1,0 +1,47 @@
+From 396bede962a59f25777bd716fd7e557f4dda73c9 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 16:29:19 +0000
+Subject: [PATCH 136/151] iio: accel: st_accel: no multi-read bit for the
+ LIS2DS12
+
+The LIS2DS12 settings set multi_read_bit, so regmap ORs 0xc0 into
+every SPI read command. On this chip the command byte is the R/W bit
+followed by a 7-bit register address; there is no auto-increment bit.
+WHO_AM_I (0x0f) is therefore read as register 0x4f, which does not
+exist, the chip leaves SDO undriven and the driver sees 0xff: "WhoAmI
+mismatch (0xff)" and raw readings of -1. Writes carry no flag and
+landed, so the read-modify-writes of CTRL1 left it at 0xf3.
+
+Bit-banged by hand on the A13's GPIO13-16, the same chip answers
+command 0x8f with 0x43 and 0xcf with 0xff. Multi-byte reads
+auto-increment through CTRL2.IF_ADD_INC, which is set from reset
+(CTRL2 reads 0x04), so nothing else is needed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/accel/st_accel_core.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iio/accel/st_accel_core.c b/drivers/iio/accel/st_accel_core.c
+index 1a9447c81..4430583ef 100644
+--- a/drivers/iio/accel/st_accel_core.c
++++ b/drivers/iio/accel/st_accel_core.c
+@@ -1073,7 +1073,14 @@ static const struct st_sensor_settings st_accel_sensors_settings[] = {
+ 			.addr = 0x21,
+ 			.value = BIT(0),
+ 		},
+-		.multi_read_bit = true,
++		/*
++		 * The LIS2DS12 has no multi-read bit: its SPI command byte
++		 * carries a 7-bit address after the R/W bit, so 0x40 selects
++		 * registers that do not exist and the chip leaves SDO
++		 * undriven. Multi-byte reads auto-increment through
++		 * CTRL2.IF_ADD_INC, set from reset.
++		 */
++		.multi_read_bit = false,
+ 		.bootime = 2,
+ 	},
+ 	{
+-- 
+2.53.0
+

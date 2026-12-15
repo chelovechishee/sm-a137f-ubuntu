@@ -1,0 +1,338 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* The on-screen keyboard (the login and lock screens too), loaded by
+ * keyboard.js. Sizes are CSS pixels: points on the phone (scale 2).
+ *
+ * GNOME's key labels (1.455em, bold) and icons (44 points) did not fit its
+ * narrow keys, the keys were flat slabs of one grey, and the word-suggestion
+ * strip (no engine gives suggestions here) left an empty band: regular
+ * labels, rounder keys with a shadow, letters lighter than the function
+ * keys, no strip.
+ *
+ * The gap between two keys is a border of each key in the keyboard's own
+ * colour (GNOME's was the padding of the key's container, where a touch
+ * did nothing): a touch anywhere on the keyboard lands on a key. The
+ * keyboard's sides keep 3 points, its bottom 14 (the screen's rounded
+ * corners). */
+#keyboard {
+  background-color: #1d1d20;
+  padding: 3px 3px 14px 3px;
+}
+
+.key-container {
+  padding: 0;
+  spacing: 0;
+}
+
+.keyboard-key,
+.keyboard-key.default-key {
+  font-size: 1.4em;
+  font-weight: normal;
+  border: 4px solid #1d1d20;
+  border-left-width: 3px;
+  border-right-width: 3px;
+  border-radius: 12px;
+  color: #f2f2f4;
+  background-color: #46464d;
+  box-shadow: none;
+}
+
+.keyboard-key:hover {
+  background-color: #46464d;
+}
+
+.keyboard-key:active,
+.keyboard-key:checked {
+  background-color: #63636c;
+}
+
+/* (review2: #2d2d32 on #1d1d20 was 1.23:1, the keys' outline hard to see;
+ * #38383f gives 1.45:1) */
+.keyboard-key.default-key,
+.keyboard-key.default-key:hover {
+  font-size: 1.1em;
+  background-color: #38383f;
+}
+
+.keyboard-key.default-key:active,
+.keyboard-key.default-key:checked {
+  background-color: #55555e;
+}
+
+/* shift on (its page, and latched as caps lock): a light key with a dark
+ * arrow (keyboard.js) */
+.keyboard-key.a13-shift-on,
+.keyboard-key.default-key.a13-shift-on,
+.keyboard-key.default-key.a13-shift-on:hover,
+.keyboard-key.default-key:latched {
+  background-color: #e8e8ec;
+  color: #1d1d20;
+}
+
+.keyboard-key.default-key.a13-shift-on:active,
+.keyboard-key.default-key:latched:active {
+  background-color: #c8c8ce;
+}
+
+.keyboard-key StIcon {
+  icon-size: 1.3em;
+}
+
+/* the variants of a long press, on the keyboard's colour: the keys'
+ * borders are the gaps */
+.keyboard-subkeys-boxpointer {
+  -arrow-background-color: #1d1d20;
+}
+
+.keyboard-subkeys-boxpointer .key-container {
+  padding: 8px;
+  spacing: 0;
+}
+
+.word-suggestions {
+  min-height: 0;
+  padding: 0;
+}
+
+/* the space bar names the language */
+.keyboard-key.a13-space-key {
+  font-size: 1em;
+  color: #b4b4bc;
+}
+
+/* the pressed letter, above the finger */
+.a13-key-preview {
+  background-color: #6a6a74;
+  color: #ffffff;
+  border-radius: 14px;
+  font-size: 2.3em;
+  box-shadow: 0 3px 10px 0 rgba(0, 0, 0, 0.5);
+}
+
+/* the variant under the sliding finger */
+.keyboard-key.a13-picked {
+  color: -st-accent-fg-color;
+  background-color: -st-accent-color;
+}
+
+/* Over the bottom bar (keyboard.js): the bar keeps the rounded corners'
+ * room, the keyboard's bottom needs no more than its sides */
+#keyboardBox.a13-over-bar #keyboard {
+  padding-bottom: 3px;
+}
+
+/* The tablet (device.js) has square corners: its bottom as its sides
+ * everywhere, the lock and login screens too (keyboard.js: CORNER_PADDING) */
+.a13-tablet #keyboard {
+  padding-bottom: 3px;
+}
+
+/* Number pads (phone, number, PIN; keyboard.js): larger digits */
+.a13-pad .keyboard-key {
+  font-size: 1.9em;
+}
+
+.a13-pad .keyboard-key.default-key {
+  font-size: 1.1em;
+}
+
+/* The strip over the keys (keyboardText.js): the edit row, or the word
+ * suggestions (keyboardWords.js). Hidden (no height) while neither is
+ * there. Both rows are 48 points (96 px on the phone, 6 mm): opening the
+ * edit row over the words does not change the keyboard's height. */
+.a13-keyboard-strip {
+  padding: 0;
+}
+
+.a13-edit-row {
+  height: 48px;
+  spacing: 0;
+}
+
+.keyboard-key.default-key.a13-edit-key {
+  font-size: 0.95em;
+  padding: 0 4px;
+  color: #f2f2f4;
+}
+
+.keyboard-key.default-key.a13-edit-key:active {
+  background-color: -st-accent-color;
+  color: -st-accent-fg-color;
+}
+
+.keyboard-key.a13-edit-key.a13-edit-arrow {
+  min-width: 60px;
+}
+
+.keyboard-key.a13-edit-key.a13-edit-arrow StIcon {
+  icon-size: 1.2em;
+}
+
+/* The tablet turned (keyboard.js SPLIT_COLUMNS): joined, the key that
+ * splits the keys at the strip's start, square (40 points inside its
+ * border); split, the key that joins them is a key of the bottom row
+ * (keyboard.js makes it square). In the halves' gap the strip is a column
+ * above the bottom row, the edit row's keys one under another (four in
+ * three rows' height: 28 + the border's 8, 4 apart). */
+.keyboard-key.default-key.a13-edit-key.a13-halves-key {
+  width: 46px;
+  height: 48px;
+  padding: 0;
+}
+.a13-strip-gap {
+  spacing: 4px;
+}
+.a13-strip-gap .a13-edit-row {
+  height: auto;
+  spacing: 4px;
+}
+.a13-strip-gap .keyboard-key.default-key.a13-edit-key {
+  height: 28px;
+  min-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+/* Word suggestions: three equal slots on the keyboard's own colour (no
+ * key shape: they are not keys), the best word in the middle. A word that
+ * will replace the typed one on the space is bold and in the accent
+ * colour. A long word gets a smaller size (keyboardWords.js), never «…». */
+.a13-word-row {
+  height: 48px;
+  spacing: 0;
+}
+
+.keyboard-key.default-key.a13-word {
+  font-size: 1.05em;
+  padding: 0 2px;
+  color: #f2f2f4;
+  background-color: transparent;
+  border-color: #1d1d20;
+}
+
+.keyboard-key.default-key.a13-word:hover {
+  background-color: transparent;
+}
+
+.keyboard-key.default-key.a13-word:active {
+  background-color: #46464d;
+}
+
+.keyboard-key.default-key.a13-word.a13-word-best {
+  background-color: #2a2a2f;
+}
+
+.keyboard-key.default-key.a13-word.a13-word-best:active {
+  background-color: #46464d;
+}
+
+.keyboard-key.default-key.a13-word.a13-word-auto {
+  font-weight: bold;
+  color: -st-accent-color;
+}
+
+.keyboard-key.default-key.a13-word.a13-word-forget {
+  font-size: 0.9em;
+  color: -st-accent-color;
+}
+
+/* A Shell dialog lifted above the keys with too little room (keyboard.js,
+ * turned: 459 points of height): smaller paddings and 48-point buttons
+ * (96 px on the phone), the field and both buttons over the keys */
+.modal-dialog.a13-compact {
+  padding: 0;
+}
+
+.modal-dialog.a13-compact .modal-dialog-content-box {
+  padding: 12px 20px 4px 20px;
+  spacing: 8px;
+}
+
+.modal-dialog.a13-compact .message-dialog-content {
+  spacing: 8px;
+}
+
+.modal-dialog.a13-compact .modal-dialog-button-box {
+  padding: 8px 12px 12px 12px;
+}
+
+.modal-dialog.a13-compact .modal-dialog-button-box .modal-dialog-button {
+  min-height: 48px;
+  height: 48px;
+}
+
+/* Voice typing (keyboardVoice.js): the microphone key at the strip's right
+ * end, 64 x 48 points (8 x 6 mm), on the keyboard's colour like the words;
+ * in the accent colour while it listens. The panel over the keys while
+ * it listens: the blob (its size set by the panel's height), what is
+ * happening, «Отмена» (48 points high). */
+.keyboard-key.default-key.a13-voice-key {
+  min-width: 64px;
+  height: 48px;
+  padding: 0;
+  color: #f2f2f4;
+  background-color: transparent;
+  border-color: #1d1d20;
+}
+
+.keyboard-key.default-key.a13-voice-key StIcon {
+  icon-size: 24px;
+}
+
+.keyboard-key.default-key.a13-voice-key:hover {
+  background-color: transparent;
+}
+
+.keyboard-key.default-key.a13-voice-key:active {
+  background-color: #46464d;
+}
+
+.keyboard-key.default-key.a13-voice-key.a13-voice-key-on {
+  background-color: -st-accent-color;
+  color: -st-accent-fg-color;
+}
+
+.a13-voice-panel {
+  background-color: #1d1d20;
+}
+
+.a13-voice-column {
+  padding: 8px 12px 10px 12px;
+  spacing: 6px;
+}
+
+.a13-voice-blob {
+  background-color: -st-accent-color;
+}
+
+.a13-voice-blob.a13-voice-blob-recognising {
+  background-color: #8a8a94;
+}
+
+.a13-voice-blob.a13-voice-blob-message {
+  background-color: #5a5a62;
+}
+
+.a13-voice-title {
+  font-size: 1.35em;
+  color: #f2f2f4;
+  text-align: center;
+}
+
+.a13-voice-hint {
+  font-size: 1em;
+  color: #a8a8b0;
+  text-align: center;
+}
+
+.keyboard-key.default-key.a13-voice-cancel {
+  min-width: 180px;
+  height: 48px;
+  font-size: 1.05em;
+  color: #f2f2f4;
+  background-color: #2a2a2f;
+  border-color: #1d1d20;
+}
+
+.keyboard-key.default-key.a13-voice-cancel:active {
+  background-color: #46464d;
+}

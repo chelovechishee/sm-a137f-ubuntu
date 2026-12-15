@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The touchscreen's firmware, taken from this phone's own stock software.
+
+  tools/a13-touch-fw SOURCE --rootfs out/rootfs.img
+  tools/a13-touch-fw SOURCE [-o FILE]
+
+The HX83112F has no flash: our driver loads its firmware at every panel
+power-on (tsp_himax/hx83112f_boe_a13ve.bin). The firmware is Samsung's and
+is never shipped with this project. Samsung's kernel carries it built in,
+so it is taken from the stock kernel at install time. SOURCE is one of:
+
+- the phone's stock boot image (boot.img, as the backup before the first
+  flash saved it; the same file as STOCK_BOOT of mainline/make-boot.sh);
+- boot.img.lz4, or the AP_*.tar.md5 of the stock firmware Samsung's update
+  server gives for this model (README.md, "The stock firmware").
+
+--rootfs writes it into the root file system image before that goes onto
+the phone, as /usr/lib/firmware/tsp_himax/hx83112f_boe_a13ve.bin (root's,
+mode 644), with debugfs from e2fsprogs: no root needed; the image must be
+the user's own file and not mounted. -o writes the file itself (default
+without --rootfs: hx83112f_boe_a13ve.bin in the current directory), for a
+phone that runs already: copy it to that path there.
+
+How it is found: a firmware file built into a Linux kernel has an entry
+{name, data, size} in the kernel's .builtin_fw table. The stock kernel is
+relocatable and keeps the entry's two pointers as R_AARCH64_RELATIVE
+relocations, so the file is found by its name: the relocation that points
+at the name string marks the entry, the next one points at the data, and
+the entry's third word is the size. Samsung's release kernels (the
+AP_*.tar.md5's boot.img) are not relocatable: their entry holds absolute
+addresses, so there the word that points at the name, less the name's
+offset, gives a page-aligned link address, and the next two words the
+data and the size. The result is checked as our driver checks the file
+before it uses it.
+"""
+import argparse
+import array
+import hashlib
+import io
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zlib
+
+NAME = "tsp_himax/hx83112f_boe_a13ve.bin"
+DEST = "/usr/lib/firmware/" + NAME
+# the file our driver was tested with on this phone; another stock build
+# may carry another version
+TESTED_SHA256 = "66c9b85c025aa88328213765ea1cb61dd675926e071ee11ee857ca6a083b9ab2"
+R_AARCH64_RELATIVE = 1027
+LZ4_MAGIC = b"\x04\x22\x4d\x18"
+
+
+def die(msg):
+    sys.exit(f"a13-touch-fw: {msg}")
+
+
+def unlz4(data):
+    try:
+        r = subprocess.run(["lz4", "-d", "-c"], input=data, capture_output=True, check=True)
+    except FileNotFoundError:
+        die("lz4 is needed for .lz4 files (apt install lz4)")
+    except subprocess.CalledProcessError as e:
+        die(f"lz4: {e.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def boot_image(path):
+    """The stock boot.img from a boot.img, a boot.img.lz4 or an AP tarball."""
+    if tarfile.is_tarfile(path):
+        with tarfile.open(path) as t:
+            for m in t.getmembers():
+                base = os.path.basename(m.name)
+                if base in ("boot.img", "boot.img.lz4"):
+                    data = t.extractfile(m).read()
+                    return unlz4(data) if base.endswith(".lz4") else data
+        die(f"{path}: no boot.img in it (the AP_*.tar.md5 has one)")
+    with open(path, "rb") as f:
+        data = f.read()
+    return unlz4(data) if data[:4] == LZ4_MAGIC else data
+
+
+def kernel(boot):
+    """The kernel of an Android boot image (header v0-v2), decompressed."""
+    if boot[:8] != b"ANDROID!":
+        die("not an Android boot image")
+    ksize, = struct.unpack_from("<I", boot, 8)
+    page, = struct.unpack_from("<I", boot, 36)
+    k = boot[page:page + ksize]
+    if k[:2] == b"\x1f\x8b":
+        k = zlib.decompressobj(31).decompress(k)
+    elif k[:4] == LZ4_MAGIC:
+        k = unlz4(k)
+    if k[56:60] != b"ARMd":
+        die("the boot image's kernel is not an arm64 Image")
+    return k
+
+
+def relocations(img):
+    """The Image's R_AARCH64_RELATIVE relocations: {place: target}."""
+    rel = {}
+    info = struct.pack("<Q", R_AARCH64_RELATIVE)
+    i = img.find(info)
+    while i >= 0:
+        p = i - 8
+        if p >= 0 and p % 8 == 0 and p + 24 <= len(img):
+            place, _, target = struct.unpack_from("<QQQ", img, p)
+            rel[place] = target
+        i = img.find(info, i + 1)
+    return rel
+
+
+def absolute_entries(img, n):
+    """{(data, size)} of the .builtin_fw entries {name, data, size} whose
+    name pointer is an absolute kernel address of the string at offset n."""
+    words = array.array("Q")
+    words.frombytes(img[:len(img) // 8 * 8])
+    if sys.byteorder != "little":
+        words.byteswap()
+    found = set()
+    for i, v in enumerate(words):
+        base = v - n            # the link address of the Image's start, if v is the name's
+        if v >> 48 != 0xffff or base % 4096 or i + 2 >= len(words):
+            continue
+        entry = i * 8
+        if not 0 <= entry < len(img):
+            continue
+        data, size = words[i + 1] - base, words[i + 2]
+        # a firmware file, not a stray word of code that happens to match
+        if 0x100 <= size <= 1 << 20 and 0 <= data and data + size <= len(img):
+            found.add((data, size))
+    return found
+
+
+def builtin_firmware(img, name):
+    n = img.find(name.encode() + b"\0")
+    if n < 0:
+        die(f"the stock kernel has no built-in {name}")
+    # kernel addresses only: a stray 0x403 elsewhere in the Image is no relocation
+    rel = {p: t for p, t in relocations(img).items() if p >> 48 == 0xffff and t >> 48 == 0xffff}
+    if len(rel) < 1000:
+        # Samsung's release kernels are not relocatable: the entry holds
+        # the absolute addresses, linked at a page-aligned kernel address
+        found = absolute_entries(img, n)
+        if len(found) != 1:
+            die(f"{len(found)} candidates for {name} in the stock kernel, not one")
+        data, size = found.pop()
+        return img[data:data + size]
+    # every place lies in the Image: that bounds its (page-aligned) link address
+    lo, hi = max(rel) - len(img), min(rel)
+    found = set()
+    for place, target in rel.items():
+        base = target - n       # the Image's link address, if this points at the name
+        entry = place - base    # then the table entry's offset in the Image
+        if not lo <= base <= hi or base % 4096 or entry + 24 > len(img) or place + 8 not in rel:
+            continue
+        data = rel[place + 8] - base
+        size, = struct.unpack_from("<Q", img, entry + 16)
+        if 0 < size <= 1 << 20 and 0 <= data and data + size <= len(img):
+            found.add((data, size))
+    if len(found) != 1:
+        die(f"{len(found)} candidates for {name} in the stock kernel, not one")
+    data, size = found.pop()
+    return img[data:data + size]
+
+
+def check(fw):
+    # what himax_hx83112f.c checks before it uses the file
+    if len(fw) < 0x100 or fw[0x0e] != 0x87:
+        die("what was found is not an HX83112F firmware")
+    return hashlib.sha256(fw).hexdigest()
+
+
+def into_rootfs(fw, image):
+    if not shutil.which("debugfs"):
+        die("debugfs (e2fsprogs) is needed for --rootfs")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(image))) as d:
+        src = os.path.join(d, "fw")
+        back = os.path.join(d, "back")
+        with open(src, "wb") as f:
+            f.write(fw)
+        cmds = io.StringIO()
+        path = ""
+        for part in os.path.dirname(DEST).strip("/").split("/"):
+            path += "/" + part
+            cmds.write(f"mkdir {path}\n")  # an error if it exists: harmless
+        cmds.write(f"rm {DEST}\nwrite {src} {DEST}\n")
+        cmds.write(f"sif {DEST} mode 0100644\nsif {DEST} uid 0\nsif {DEST} gid 0\n")
+        r = subprocess.run(["debugfs", "-w", "-f", "-", image], input=cmds.getvalue(),
+                           capture_output=True, text=True)
+        if r.returncode:
+            die(f"debugfs: {r.stderr.strip()}")
+        subprocess.run(["debugfs", "-R", f"dump {DEST} {back}", image],
+                       capture_output=True, text=True)
+        if not os.path.exists(back) or open(back, "rb").read() != fw:
+            die(f"{DEST} in {image} is not the file written")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("source", help="the stock boot.img, boot.img.lz4 or AP_*.tar.md5")
+    ap.add_argument("-o", "--out", help="write the firmware to this file")
+    ap.add_argument("--rootfs", help="write it into this root file system image")
+    a = ap.parse_args()
+
+    fw = builtin_firmware(kernel(boot_image(a.source)), NAME)
+    sha = check(fw)
+    note = "the version tested with this port" if sha == TESTED_SHA256 else \
+        "not the version tested with this port: touch should still work, report it if not"
+    print(f"{NAME}: {len(fw)} bytes, sha256 {sha} ({note})")
+    if a.rootfs:
+        into_rootfs(fw, a.rootfs)
+        print(f"written to {DEST} in {a.rootfs}")
+    if a.out or not a.rootfs:
+        out = a.out or os.path.basename(NAME)
+        with open(out, "wb") as f:
+            f.write(fw)
+        print(f"written to {out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,722 @@
+From c139b874d11ea9f805c2e68f14ece491a380fc61 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 00:12:53 +0000
+Subject: [PATCH 147/151] soc: mediatek: system sleep of the MT6768 through the
+ SPM
+
+Suspend to RAM ("deep") the way Samsung's kernel entered it: the sleep's
+PCM flags, timer and resources handed to the secure world (SIP call
+SUSPEND_ARGS), the PCM watchdog armed (SPM_ARGS PCM_WDT), then PSCI
+CPU_SUSPEND with the power state 0x01010005 on the last CPU. ATF
+programs the SPM from those; its firmware (from the spmfw partition)
+takes the SoC down and wakes it.
+
+The driver replaces PSCI's suspend operations and chooses the way in at
+each sleep from its "mode" parameter: 0 is PSCI SYSTEM_SUSPEND exactly
+as PSCI's own operations do it (the default, so nothing changes until a
+test sets it), 1 is Samsung's way, 2 is SUSPEND_ARGS followed by
+SYSTEM_SUSPEND. Modes 1 and 2 refuse to start without the SPM firmware
+running and loaded as ATF reports it. s2idle, the phone's sleep, never
+reaches these operations.
+
+debugfs mt6768-spm/ for the first tests: the SPM's registers, ATF's
+answers to the read-only SIP calls (firmware status, the suspend
+pwr_ctrl fields), ATF's log buffer in DRAM (which firmware image ATF
+chose), fw_start (the VCOREFS init and go Samsung's DVFSRC driver
+made, as the modem driver's spm_vcorefs does) and the wake-up record of
+the last sleep, which is also logged after each one.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/base/power/spm/mt6768/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/Kconfig            |  13 +
+ drivers/soc/mediatek/Makefile           |   1 +
+ drivers/soc/mediatek/mt6768-spm-sleep.c | 640 ++++++++++++++++++++++++
+ 3 files changed, 654 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mt6768-spm-sleep.c
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 6863d19c6..0a8c9d204 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -55,6 +55,19 @@ config MTK_CCCI_MT6768
+ 	  NVRAM, ttyC0 for AT commands, Samsung's umts_ipc0/1, ...). The
+ 	  modem's image must have been loaded by the bootloader (LK).
+ 
++config MTK_MT6768_SPM_SLEEP
++	bool "MediaTek MT6768 system sleep through the SPM"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on ARM64 && OF && SUSPEND && ARM_PSCI_FW && CPU_IDLE
++	select MFD_SYSCON
++	help
++	  Say yes here for the MT6768's suspend to RAM ("deep") the way
++	  Samsung's kernel did it: the sleep's flags handed to the secure
++	  world (ATF), which programs the SPM, then PSCI CPU_SUSPEND on the
++	  last CPU. The way in is chosen at run time; by default it stays
++	  PSCI SYSTEM_SUSPEND, as without this driver. debugfs shows the
++	  SPM's registers, ATF's view and log, and the last wake-up.
++
+ config MTK_DEVAPC
+ 	tristate "Mediatek Device APC Support"
+ 	help
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 248a70f4d..d766d55ff 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -3,6 +3,7 @@ obj-$(CONFIG_MTK_CCCI_MT6768) += ccci/
+ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
+ obj-$(CONFIG_MTK_CONNSYS) += mtk-connsys.o
+ obj-$(CONFIG_MTK_CONNSYS_GPS) += mtk-connsys-gps.o
++obj-$(CONFIG_MTK_MT6768_SPM_SLEEP) += mt6768-spm-sleep.o
+ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
+ obj-$(CONFIG_MTK_DVFSRC) += mtk-dvfsrc.o
+ obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
+diff --git a/drivers/soc/mediatek/mt6768-spm-sleep.c b/drivers/soc/mediatek/mt6768-spm-sleep.c
+new file mode 100644
+index 000000000..cf0884a3f
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6768-spm-sleep.c
+@@ -0,0 +1,640 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6768: system sleep ("deep", suspend to RAM) through the SPM
++ *
++ * The SPM is the SoC's always-on power manager: a small sequencer (the
++ * PCM) running a firmware image that takes the SoC down (DRAM into self
++ * refresh, the 26 MHz clock and the infra power off) and brings it back
++ * on a wake-up event. Its firmware comes from the phone's spmfw
++ * partition; LK copies it to reserved DRAM, the secure world (ATF)
++ * loads it into the SPM when asked with the VCOREFS SIP calls, and only
++ * ATF programs the SPM for a sleep. The kernel hands ATF the sleep's
++ * flags with SIP calls and then suspends its last CPU.
++ *
++ * Samsung's kernel did that with PSCI CPU_SUSPEND and the power state
++ * 0x01010005 (power level 1, power down, state 5 "suspend") after the
++ * SIP call SUSPEND_ARGS, never with PSCI SYSTEM_SUSPEND. ATF offers
++ * SYSTEM_SUSPEND too; what it does with it is not known.
++ *
++ * This driver replaces PSCI's suspend operations and picks the way in
++ * with its "mode" parameter, read at each sleep:
++ *
++ *  0  PSCI SYSTEM_SUSPEND, as PSCI's own operations do (the default:
++ *     nothing changes until mode is set);
++ *  1  SUSPEND_ARGS, then CPU_SUSPEND with power_state (Samsung's way);
++ *  2  SUSPEND_ARGS, then SYSTEM_SUSPEND.
++ *
++ * Modes 1 and 2 need the SPM firmware running (debugfs fw_start) and
++ * arm the PCM watchdog around the sleep, as Samsung's kernel did. A
++ * suspend to idle (s2idle, the default sleep of this phone) never comes
++ * here. The modem driver still refuses this sleep while the modem runs.
++ *
++ * debugfs mt6768-spm/:
++ *  regs       the SPM's registers (reads only);
++ *  secure     what ATF says: the firmware's status and the suspend
++ *             pwr_ctrl fields (read-only SIP calls);
++ *  atf_log    ATF's log buffer in DRAM, which says which firmware image
++ *             ATF chose (outside the kernel's memory; read-only);
++ *  fw_start   write 1: load and start the SPM firmware as Samsung's
++ *             DVFSRC driver did (VCOREFS init, then go with VCORE DVFS
++ *             off), unless it runs already;
++ *  last_wake  the SPM's wake-up record of the last sleep.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/debugfs.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/kstrtox.h>
++#include <linux/math64.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/psci.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/suspend.h>
++#include <uapi/linux/psci.h>
++
++#include <asm/memory.h>
++#include <asm/suspend.h>
++
++/* MediaTek's SIP calls for the SPM (SMC64, fast) */
++#define SIP_SPM_SUSPEND_ARGS		0xc2000220
++#define SIP_SPM_FIRMWARE_STATUS		0xc2000221
++#define SIP_SPM_VCOREFS_ARGS		0xc2000226
++#define SIP_SPM_ARGS			0xc200022a
++#define SIP_SPM_GET_PWR_CTRL_ARGS	0xc200022b
++
++/* SIP_SPM_ARGS commands */
++#define SPM_ARGS_SPMFW_IDX		0
++#define SPM_ARGS_PCM_WDT		8
++
++/* SIP_SPM_VCOREFS_ARGS commands; GO's flags: the common scenario, no VCORE DVS/DFS */
++#define VCOREFS_INIT			0
++#define VCOREFS_GO			1
++#define VCOREFS_FLAGS			(BIT(10) | BIT(4) | BIT(3))
++
++/* SIP_SPM_GET_PWR_CTRL_ARGS: the suspend scenario and its fields */
++#define PWR_CTRL_SUSPEND		17
++
++static const struct {
++	const char *name;
++	u32 index;
++} pwr_ctrl_fields[] = {
++	{ "pcm_flags", 0 },
++	{ "pcm_flags_cust", 1 },
++	{ "pcm_flags1", 4 },
++	{ "pcm_flags1_cust", 5 },
++	{ "timer_val", 8 },
++	{ "timer_val_cust", 9 },
++	{ "wake_src", 12 },
++	{ "wake_src_cust", 13 },
++	{ "wakelock_timer_val", 14 },
++	{ "wdt_disable", 15 },
++};
++
++/* the PCM's timer and watchdog count 32 kHz ticks */
++#define PCM_HZ				32768
++#define PCM_WDT_S			30
++#define PCM_TIMER_MAX			(U32_MAX - PCM_WDT_S * PCM_HZ)
++
++/* Samsung's suspend flags: CPU, infra and DDRPHY power down allowed, VCORE DVFS frozen */
++#define SUSPEND_PCM_FLAGS		0x00080098
++/* PSCI CPU_SUSPEND: power level 1, power down, state 5 */
++#define SUSPEND_POWER_STATE		0x01010005
++
++/* ATF's log in DRAM, as LK places it on this phone */
++#define ATF_LOG_BASE			0xbff00000
++#define ATF_LOG_SIZE			0x40000
++
++/* SPM registers */
++#define PCM_REG_DATA_INI		0x028
++#define PCM_REG13_DATA			0x134
++#define PCM_REG15_DATA			0x13c
++#define PCM_REG12_EXT_DATA		0x144
++#define SPM_IRQ_STA			0x158
++#define SPM_WAKEUP_STA			0x15c
++#define SPM_WAKEUP_EXT_STA		0x160
++#define SUBSYS_IDLE_STA			0x170
++#define SRC_REQ_STA			0x17c
++#define SPM_BSI_D0_SR			0x41c
++#define SPM_BSI_D1_SR			0x420
++#define SPM_BSI_D2_SR			0x424
++#define SPM_SW_FLAG			0x600
++#define SPM_SW_DEBUG			0x604
++#define SPM_SW_RSV_0			0x608
++#define SPM_PASR_DPD_0			0x630
++#define WDT_LATCH_SPARE0_FIX		0x780
++
++static const struct {
++	const char *name;
++	u32 offset;
++} spm_regs[] = {
++	{ "POWERON_CONFIG_EN", 0x000 },
++	{ "SPM_CLK_SETTLE", 0x010 },
++	{ "PCM_CON0", 0x018 },
++	{ "PCM_CON1", 0x01c },
++	{ "PCM_IM_PTR", 0x020 },
++	{ "PCM_IM_LEN", 0x024 },
++	{ "PCM_REG_DATA_INI", PCM_REG_DATA_INI },
++	{ "SPM_SRC_REQ", 0x0b8 },
++	{ "SPM_WAKEUP_EVENT_MASK", 0x0c4 },
++	{ "PCM_REG0_DATA", 0x100 },
++	{ "PCM_REG12_DATA", 0x130 },
++	{ "PCM_REG13_DATA", PCM_REG13_DATA },
++	{ "PCM_REG15_DATA", PCM_REG15_DATA },
++	{ "PCM_REG12_EXT_DATA", PCM_REG12_EXT_DATA },
++	{ "PCM_TIMER_OUT", 0x150 },
++	{ "SPM_IRQ_STA", SPM_IRQ_STA },
++	{ "SPM_WAKEUP_STA", SPM_WAKEUP_STA },
++	{ "SPM_WAKEUP_EXT_STA", SPM_WAKEUP_EXT_STA },
++	{ "SUBSYS_IDLE_STA", SUBSYS_IDLE_STA },
++	{ "PCM_FSM_STA", 0x178 },
++	{ "SRC_REQ_STA", SRC_REQ_STA },
++	{ "PWR_STATUS", 0x180 },
++	{ "CPU_PWR_STATUS", 0x188 },
++	{ "SPM_BSI_D0_SR", SPM_BSI_D0_SR },
++	{ "SPM_BSI_D1_SR", SPM_BSI_D1_SR },
++	{ "SPM_BSI_D2_SR", SPM_BSI_D2_SR },
++	{ "SPM_SW_FLAG", SPM_SW_FLAG },
++	{ "SPM_SW_DEBUG", SPM_SW_DEBUG },
++	{ "SPM_SW_RSV_0", SPM_SW_RSV_0 },
++	{ "SPM_SW_RSV_1", 0x60c },
++	{ "SPM_SW_RSV_2", 0x610 },
++	{ "SPM_PASR_DPD_0", SPM_PASR_DPD_0 },
++	{ "WDT_LATCH_SPARE0_FIX", WDT_LATCH_SPARE0_FIX },
++};
++
++/* the wake-up events of PCM register 12, as the firmware reports them */
++static const char * const wake_names[32] = {
++	"pcm_timer", "sspm_wdt", "keypad", "ap_wdt", "apxgpt1", "conn2ap",
++	"eint", "conn_wdt", "ccif0", "low_battery", "sspm", "scp", "scp_wdt",
++	"pcm_wdt", "usb_cdsc", "usb_powerdwn", "sys_timer", "eint_secure",
++	"ccif1", "uart0", "afe", "thermal", "sys_cirq", "md2ap_peer",
++	"csyspwreq", "md1_wdt", "cldma", "sej_wdt", "sspm_all", "cpu_irq",
++	"cpu_wfi_and", "mcusys_idle",
++};
++
++/*
++ * The record of the last sleep (modes 1 and 2): what was asked, then the
++ * SPM's registers read on the way back, before anything else runs.
++ */
++struct spm_sleep_record {
++	/* the sleep as asked, and how the suspend call ended */
++	struct {
++		u32 mode;
++		u32 timer;		/* the PCM timer, in ticks */
++		int err;
++	} asked;
++
++	/* what woke it */
++	struct {
++		u32 events;		/* PCM register 12, kept in SW_RSV_0 */
++		u32 events_ext;		/* PCM_REG12_EXT_DATA */
++		u32 sources;		/* SPM_WAKEUP_STA */
++		u32 sources_ext;	/* SPM_WAKEUP_EXT_STA */
++	} cause;
++
++	/* how long, in PCM ticks */
++	struct {
++		u32 asleep;		/* the timer's count at the wake-up */
++		u32 clk26m_off;		/* with the 26 MHz clock off */
++	} ticks;
++
++	/* the firmware's and the SoC's state at the wake-up */
++	struct {
++		u32 pc;			/* PCM_REG_DATA_INI */
++		u32 r13;		/* PCM_REG13_DATA */
++		u32 sw_flag;
++		u32 sw_debug;
++		u32 wdt_latch;		/* WDT_LATCH_SPARE0_FIX */
++		u32 bsi_d0;
++		u32 bsi_d2;
++		u32 irq;		/* SPM_IRQ_STA */
++		u32 subsys_idle;	/* SUBSYS_IDLE_STA */
++		u32 src_req;		/* SRC_REQ_STA */
++	} state;
++};
++
++struct spm_sleep {
++	struct device *dev;
++	struct regmap *spm;
++	struct dentry *debugfs;
++	struct mutex lock;		/* fw_start */
++	bool sys_suspend;		/* PSCI SYSTEM_SUSPEND offered */
++
++	/* this sleep's settings, taken from the parameters at .begin */
++	u32 mode;
++	u32 pcm_flags;
++	u32 pcm_flags1;
++	u32 timer_val;
++	u32 resources;
++	u32 power_state;
++	bool wdt;
++
++	bool slept;			/* modes 1, 2: .enter ran */
++	struct spm_sleep_record last;
++	unsigned int sleeps;
++	unsigned int failed;
++};
++
++static struct spm_sleep *spm_sleep;
++
++static unsigned int mode;
++module_param(mode, uint, 0644);
++MODULE_PARM_DESC(mode, "0: PSCI SYSTEM_SUSPEND; 1: SUSPEND_ARGS + CPU_SUSPEND power_state; 2: SUSPEND_ARGS + SYSTEM_SUSPEND");
++
++static unsigned int pcm_flags = SUSPEND_PCM_FLAGS;
++module_param(pcm_flags, uint, 0644);
++MODULE_PARM_DESC(pcm_flags, "SUSPEND_ARGS: the PCM flags");
++
++static unsigned int pcm_flags1;
++module_param(pcm_flags1, uint, 0644);
++MODULE_PARM_DESC(pcm_flags1, "SUSPEND_ARGS: the second PCM flags");
++
++static unsigned int timer_s = 60;
++module_param(timer_s, uint, 0644);
++MODULE_PARM_DESC(timer_s, "SUSPEND_ARGS: the PCM timer's wake-up, in seconds (1 at least)");
++
++static unsigned int resources;
++module_param(resources, uint, 0644);
++MODULE_PARM_DESC(resources, "SUSPEND_ARGS: the resources kept (SPM_RESOURCE_* bits)");
++
++static unsigned int power_state = SUSPEND_POWER_STATE;
++module_param(power_state, uint, 0644);
++MODULE_PARM_DESC(power_state, "mode 1: the PSCI CPU_SUSPEND power state");
++
++static bool pcm_wdt = true;
++module_param(pcm_wdt, bool, 0644);
++MODULE_PARM_DESC(pcm_wdt, "modes 1, 2: the PCM watchdog around the sleep");
++
++static int spmfw_idx = -1;
++module_param(spmfw_idx, int, 0644);
++MODULE_PARM_DESC(spmfw_idx, "fw_start: the firmware image to tell ATF first (-1: none, ATF chooses)");
++
++static unsigned long sip(unsigned long id, unsigned long a1, unsigned long a2,
++			 unsigned long a3, unsigned long a4)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(id, a1, a2, a3, a4, 0, 0, 0, &res);
++	return res.a0;
++}
++
++static u32 spm_read(struct spm_sleep *s, u32 offset)
++{
++	u32 val = 0;
++
++	regmap_read(s->spm, offset, &val);
++	return val;
++}
++
++static int psci_errno(int err)
++{
++	switch (err) {
++	case PSCI_RET_SUCCESS:
++		return 0;
++	case PSCI_RET_NOT_SUPPORTED:
++		return -EOPNOTSUPP;
++	case PSCI_RET_INVALID_PARAMS:
++	case PSCI_RET_INVALID_ADDRESS:
++		return -EINVAL;
++	case PSCI_RET_DENIED:
++		return -EPERM;
++	default:
++		return -EIO;
++	}
++}
++
++/* PSCI SYSTEM_SUSPEND, the finisher of cpu_suspend(), as PSCI's own */
++static int system_suspend_finisher(unsigned long unused)
++{
++	return psci_errno((int)sip(PSCI_1_0_FN64_SYSTEM_SUSPEND, __pa_symbol(cpu_resume),
++				   0, 0, 0));
++}
++
++/* the SPM's side of the record, right after the wake-up */
++static void spm_record_wake(struct spm_sleep *s, struct spm_sleep_record *r)
++{
++	/* the firmware keeps PCM register 12 (the wake-up events) in SW_RSV_0 */
++	r->cause.events = spm_read(s, SPM_SW_RSV_0);
++	r->cause.events_ext = spm_read(s, PCM_REG12_EXT_DATA);
++	r->cause.sources = spm_read(s, SPM_WAKEUP_STA);
++	r->cause.sources_ext = spm_read(s, SPM_WAKEUP_EXT_STA);
++
++	/* BSI_D1 holds the PCM timer's count at the wake-up, PASR_DPD_0 the 26M-off time */
++	r->ticks.asleep = spm_read(s, SPM_BSI_D1_SR);
++	r->ticks.clk26m_off = spm_read(s, SPM_PASR_DPD_0);
++
++	r->state.pc = spm_read(s, PCM_REG_DATA_INI);
++	r->state.r13 = spm_read(s, PCM_REG13_DATA);
++	r->state.sw_flag = spm_read(s, SPM_SW_FLAG);
++	r->state.sw_debug = spm_read(s, SPM_SW_DEBUG);
++	r->state.wdt_latch = spm_read(s, WDT_LATCH_SPARE0_FIX);
++	r->state.bsi_d0 = spm_read(s, SPM_BSI_D0_SR);
++	r->state.bsi_d2 = spm_read(s, SPM_BSI_D2_SR);
++	r->state.irq = spm_read(s, SPM_IRQ_STA);
++	r->state.subsys_idle = spm_read(s, SUBSYS_IDLE_STA);
++	r->state.src_req = spm_read(s, SRC_REQ_STA);
++}
++
++static void wake_names_print(char *buf, size_t size, u32 events)
++{
++	int len = 0;
++	int i;
++
++	for (i = 0; i < 32; i++)
++		if (events & BIT(i))
++			len += scnprintf(buf + len, size - len, "%s%s", len ? " " : "",
++					 wake_names[i]);
++	if (!len)
++		scnprintf(buf, size, "nothing");
++}
++
++static unsigned int off_26m_pct(const struct spm_sleep_record *r)
++{
++	return r->ticks.asleep ? div_u64(100ULL * r->ticks.clk26m_off, r->ticks.asleep) : 0;
++}
++
++/* ---- suspend operations ---- */
++
++static int spm_sleep_begin(suspend_state_t state)
++{
++	struct spm_sleep *s = spm_sleep;
++	long status;
++
++	pm_set_suspend_via_firmware();
++
++	s->mode = READ_ONCE(mode);
++	s->pcm_flags = READ_ONCE(pcm_flags);
++	s->pcm_flags1 = READ_ONCE(pcm_flags1);
++	s->timer_val = min_t(u64, (u64)max(READ_ONCE(timer_s), 1U) * PCM_HZ, PCM_TIMER_MAX);
++	s->resources = READ_ONCE(resources);
++	s->power_state = READ_ONCE(power_state);
++	s->wdt = READ_ONCE(pcm_wdt);
++	s->slept = false;
++
++	if (s->mode > 2) {
++		dev_err(s->dev, "no mode %u\n", s->mode);
++		return -EINVAL;
++	}
++	if (s->mode != 1 && !s->sys_suspend) {
++		dev_err(s->dev, "ATF offers no PSCI SYSTEM_SUSPEND\n");
++		return -EOPNOTSUPP;
++	}
++	if (!s->mode)
++		return 0;
++
++	if (s->mode == 1 && !psci_power_state_is_valid(s->power_state)) {
++		dev_err(s->dev, "power state %#x is not valid\n", s->power_state);
++		return -EINVAL;
++	}
++	/* Samsung's kernel refused too: ATF would sleep without the SPM */
++	if (!spm_read(s, PCM_REG15_DATA)) {
++		dev_err(s->dev, "the SPM firmware does not run (debugfs fw_start)\n");
++		return -EPERM;
++	}
++	status = (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0);
++	if (status < 1) {
++		dev_err(s->dev, "ATF: SPM firmware status %ld, not loaded\n", status);
++		return -EPERM;
++	}
++	dev_info(s->dev, "sleep, mode %u: flags %#x %#x, timer %u s, resources %#x%s\n",
++		 s->mode, s->pcm_flags, s->pcm_flags1, s->timer_val / PCM_HZ, s->resources,
++		 s->wdt ? ", PCM watchdog" : "");
++	return 0;
++}
++
++/* the last CPU, interrupts off, every other CPU off, syscore suspended */
++static int spm_sleep_enter(suspend_state_t state)
++{
++	struct spm_sleep *s = spm_sleep;
++	int ret;
++
++	pm_set_resume_via_firmware();
++
++	if (!s->mode)
++		return cpu_suspend(0, system_suspend_finisher);
++
++	if (s->wdt)
++		sip(SIP_SPM_ARGS, SPM_ARGS_PCM_WDT, 1, PCM_WDT_S, 0);
++	sip(SIP_SPM_SUSPEND_ARGS, s->pcm_flags, s->pcm_flags1, s->timer_val, s->resources);
++
++	if (s->mode == 1)
++		ret = psci_cpu_suspend_enter(s->power_state);
++	else
++		ret = cpu_suspend(0, system_suspend_finisher);
++
++	spm_record_wake(s, &s->last);
++	s->last.asked.mode = s->mode;
++	s->last.asked.timer = s->timer_val;
++	s->last.asked.err = ret;
++	if (s->wdt)
++		sip(SIP_SPM_ARGS, SPM_ARGS_PCM_WDT, 0, 0, 0);
++	s->slept = true;
++	return ret;
++}
++
++/* devices and consoles back: say how the sleep went */
++static void spm_sleep_end(void)
++{
++	struct spm_sleep *s = spm_sleep;
++	const struct spm_sleep_record *r = &s->last;
++	char names[256];
++
++	if (!s->slept)
++		return;
++	s->slept = false;
++	if (r->asked.err)
++		s->failed++;
++	else
++		s->sleeps++;
++
++	wake_names_print(names, sizeof(names), r->cause.events);
++	dev_info(s->dev, "slept %u.%03u s (mode %u, %d): woken by %s; events %#x ext %#x, sources %#x, 26M off %u%%, pc %#x r13 %#x sw_debug %#x\n",
++		 r->ticks.asleep / PCM_HZ, (r->ticks.asleep % PCM_HZ) * 1000 / PCM_HZ,
++		 r->asked.mode, r->asked.err, names, r->cause.events, r->cause.events_ext,
++		 r->cause.sources, off_26m_pct(r), r->state.pc, r->state.r13, r->state.sw_debug);
++}
++
++static const struct platform_suspend_ops spm_sleep_ops = {
++	.valid = suspend_valid_only_mem,
++	.begin = spm_sleep_begin,
++	.enter = spm_sleep_enter,
++	.end = spm_sleep_end,
++};
++
++/* ---- debugfs ---- */
++
++static int regs_show(struct seq_file *m, void *unused)
++{
++	struct spm_sleep *s = m->private;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(spm_regs); i++)
++		seq_printf(m, "%-22s %#05x %#010x\n", spm_regs[i].name, spm_regs[i].offset,
++			   spm_read(s, spm_regs[i].offset));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(regs);
++
++static int secure_show(struct seq_file *m, void *unused)
++{
++	int i;
++
++	seq_printf(m, "firmware_status %ld\n", (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0));
++	for (i = 0; i < ARRAY_SIZE(pwr_ctrl_fields); i++)
++		seq_printf(m, "suspend.%-18s %#lx\n", pwr_ctrl_fields[i].name,
++			   sip(SIP_SPM_GET_PWR_CTRL_ARGS, PWR_CTRL_SUSPEND,
++			       pwr_ctrl_fields[i].index, 0, 0));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(secure);
++
++static int last_wake_show(struct seq_file *m, void *unused)
++{
++	struct spm_sleep *s = m->private;
++	const struct spm_sleep_record *r = &s->last;
++	char names[256];
++
++	seq_printf(m, "sleeps %u failed %u\n", s->sleeps, s->failed);
++	if (!s->sleeps && !s->failed)
++		return 0;
++	wake_names_print(names, sizeof(names), r->cause.events);
++	seq_printf(m, "mode %u ret %d timer %u s\n", r->asked.mode, r->asked.err,
++		   r->asked.timer / PCM_HZ);
++	seq_printf(m, "woken by %s\n", names);
++	seq_printf(m, "events %#x events_ext %#x sources %#x sources_ext %#x\n",
++		   r->cause.events, r->cause.events_ext, r->cause.sources, r->cause.sources_ext);
++	seq_printf(m, "slept_ticks %u (%u s), 26m_off %u%%\n", r->ticks.asleep,
++		   r->ticks.asleep / PCM_HZ, off_26m_pct(r));
++	seq_printf(m, "pc %#x r13 %#x sw_flag %#x sw_debug %#x wdt_latch %#x\n",
++		   r->state.pc, r->state.r13, r->state.sw_flag, r->state.sw_debug,
++		   r->state.wdt_latch);
++	seq_printf(m, "bsi_d0 %#x bsi_d2 %#x irq %#x subsys_idle %#x src_req %#x\n",
++		   r->state.bsi_d0, r->state.bsi_d2, r->state.irq, r->state.subsys_idle,
++		   r->state.src_req);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(last_wake);
++
++static ssize_t fw_start_write(struct file *file, const char __user *buf, size_t count,
++			      loff_t *ppos)
++{
++	struct spm_sleep *s = file->private_data;
++	int idx = READ_ONCE(spmfw_idx);
++	unsigned long ret;
++	bool on;
++	int err;
++
++	err = kstrtobool_from_user(buf, count, &on);
++	if (err)
++		return err;
++	if (!on)
++		return count;
++
++	mutex_lock(&s->lock);
++	if (spm_read(s, PCM_REG15_DATA)) {
++		dev_info(s->dev, "the SPM firmware runs already (PCM_REG15 %#x)\n",
++			 spm_read(s, PCM_REG15_DATA));
++		goto out;
++	}
++	if (idx >= 0) {
++		ret = sip(SIP_SPM_ARGS, SPM_ARGS_SPMFW_IDX, idx, 0, 0);
++		dev_info(s->dev, "SPM firmware image %d: %ld\n", idx, (long)ret);
++	}
++	ret = sip(SIP_SPM_VCOREFS_ARGS, VCOREFS_INIT, 0, 0, 0);
++	dev_info(s->dev, "SPM firmware init: %ld\n", (long)ret);
++	ret = sip(SIP_SPM_VCOREFS_ARGS, VCOREFS_GO, VCOREFS_FLAGS, 0, 0);
++	dev_info(s->dev, "SPM firmware go (flags %#lx): %ld; PCM_REG15 %#x, SW_FLAG %#x, status %ld\n",
++		 VCOREFS_FLAGS, (long)ret, spm_read(s, PCM_REG15_DATA), spm_read(s, SPM_SW_FLAG),
++		 (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0));
++out:
++	mutex_unlock(&s->lock);
++	return count;
++}
++
++static const struct file_operations fw_start_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = fw_start_write,
++	.llseek = noop_llseek,
++};
++
++/* ATF's log: DRAM outside the kernel's memory, mapped for each read */
++static ssize_t atf_log_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	void *log;
++	ssize_t ret;
++
++	if (*ppos >= ATF_LOG_SIZE)
++		return 0;
++	log = memremap(ATF_LOG_BASE, ATF_LOG_SIZE, MEMREMAP_WB);
++	if (!log)
++		return -ENOMEM;
++	ret = simple_read_from_buffer(buf, count, ppos, log, ATF_LOG_SIZE);
++	memunmap(log);
++	return ret;
++}
++
++static const struct file_operations atf_log_fops = {
++	.owner = THIS_MODULE,
++	.read = atf_log_read,
++	.llseek = default_llseek,
++};
++
++/* ---- probe ---- */
++
++static int spm_sleep_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct spm_sleep *s;
++
++	if (arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_SMC)
++		return dev_err_probe(dev, -ENODEV, "no SMC conduit to the secure world\n");
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->dev = dev;
++	mutex_init(&s->lock);
++
++	/* the SPM's registers: the parent's syscon */
++	s->spm = syscon_node_to_regmap(dev->parent->of_node);
++	if (IS_ERR(s->spm))
++		return dev_err_probe(dev, PTR_ERR(s->spm), "no SPM registers\n");
++
++	s->sys_suspend = (int)sip(PSCI_1_0_FN_PSCI_FEATURES, PSCI_1_0_FN64_SYSTEM_SUSPEND,
++				  0, 0, 0) >= 0;
++
++	s->debugfs = debugfs_create_dir("mt6768-spm", NULL);
++	debugfs_create_file("regs", 0400, s->debugfs, s, &regs_fops);
++	debugfs_create_file("secure", 0400, s->debugfs, s, &secure_fops);
++	debugfs_create_file("atf_log", 0400, s->debugfs, s, &atf_log_fops);
++	debugfs_create_file("fw_start", 0200, s->debugfs, s, &fw_start_fops);
++	debugfs_create_file("last_wake", 0400, s->debugfs, s, &last_wake_fops);
++
++	spm_sleep = s;
++	suspend_set_ops(&spm_sleep_ops);
++	dev_info(dev, "system sleep through the SPM (mode %u; PSCI SYSTEM_SUSPEND %s); PCM_REG15 %#x\n",
++		 mode, s->sys_suspend ? "offered" : "not offered", spm_read(s, PCM_REG15_DATA));
++	return 0;
++}
++
++static const struct of_device_id spm_sleep_of_match[] = {
++	{ .compatible = "mediatek,mt6768-spm-sleep" },
++	{ }
++};
++
++static struct platform_driver spm_sleep_driver = {
++	.probe = spm_sleep_probe,
++	.driver = {
++		.name = "mt6768-spm-sleep",
++		.of_match_table = spm_sleep_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(spm_sleep_driver);
+-- 
+2.53.0
+

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-weather
+X-A13-RAM: 120
+X-A13-Background: no
+X-A13-Estimate: 2 6
+Description: Weather (optional feature)
+ GNOME Weather: the forecast for your places, also shown in the date menu
+ of the top bar.

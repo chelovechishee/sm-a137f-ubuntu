@@ -1,0 +1,18 @@
+# For a13-mtp@%i (the photos over USB): as root, before umtprd starts, the
+# checks (a computer on the cable, the session of %i on the screen and
+# unlocked), the FunctionFS instance and its mount owned by %i, the shared
+# folders bound under /run/a13-mtp/share, umtprd's configuration; when
+# a13-mtp@%i ends (or fails), the gadget back as at boot and all of that
+# away.
+[Unit]
+Description=Photos over USB for %i: the shared folders and the USB function
+StopWhenUnneeded=yes
+ConditionPathIsDirectory=/sys/kernel/config/usb_gadget/g1
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/a13-mtp prepare %i
+ExecStop=/usr/sbin/a13-mtp stop
+ExecStopPost=/usr/sbin/a13-mtp stop
+SyslogIdentifier=a13-mtp

@@ -1,0 +1,176 @@
+From e919615facd63343265f2eadc51082ac85f19f37 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:33 +0000
+Subject: [PATCH 25/84] dt-bindings: soc: mediatek: the MT6768's modem (CCCI)
+
+The cellular modem (MD1) of the MT6768 as the AP sees it: CCIF, the
+mailboxes between them, the MD's registers the AP sets up before letting
+it run (its boot vector, its watchdog, its PLLs and clock switches), the
+CLDMA, the MD's interrupts, the clocks of CCIF and the CLDMA, the
+syscons it needs (INFRACFG, TOPCKGEN, SCPSYS, APMIXEDSYS, the PMIC
+wrapper), the memory LK set up for it, the board's RF variant pins and
+the pins the MD drives itself.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../soc/mediatek/mediatek,mt6768-ccci.yaml    | 148 ++++++++++++++++++
+ 1 file changed, 148 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-ccci.yaml
+
+diff --git a/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-ccci.yaml b/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-ccci.yaml
+new file mode 100644
+index 000000000..dd94f070e
+--- /dev/null
++++ b/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-ccci.yaml
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6768-ccci.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: MediaTek MT6768 cellular modem (MD1) and its CCCI link
++
++maintainers:
++  - chelovechishee <261262090+chelovechishee@users.noreply.github.com>
++
++description:
++  The MT6768's modem, MD1, a processor with its own memory. The
++  bootloader loads and checks its image; the kernel powers it, sets up
++  its PLLs, lets it run and talks to it over CCIF0 (a pair of mailboxes)
++  and ring buffers in shared memory.
++
++properties:
++  compatible:
++    const: mediatek,mt6768-ccci
++
++  reg:
++    items:
++      - description: CCIF0, the AP's side
++      - description: CCIF0, the MD's side
++      - description: CCIF2, the AP's side (its SRAM, for SCP)
++      - description: the SPM's registers for the MD's DVFS (SLEEP_REG_MD)
++      - description: the MD's boot control (the boot vector's enable)
++      - description: the MD's reset generator (its watchdog)
++      - description: the MD's PLLs
++      - description: the MD's clock switches
++      - description:
++          the pins' input levels (GPIO DIN), read only, to watch the MD's
++          RF control pins; the pin controller owns the block
++      - description: the CLDMA's always-on registers (its receive side)
++      - description: the CLDMA's registers in the infra power domain
++    minItems: 8
++
++  reg-names:
++    items:
++      - const: ccif-ap
++      - const: ccif-md
++      - const: ccif2-ap
++      - const: sleep-md
++      - const: md-boot
++      - const: md-rgu
++      - const: md-pll
++      - const: md-clksw
++      - const: gpio-din
++      - const: cldma-ao
++      - const: cldma-pd
++    minItems: 8
++
++  interrupts:
++    items:
++      - description: CCIF0 channels 0-15
++      - description: CCIF0 channels 16-23 (the exception steps)
++      - description: the MD's watchdog
++      - description: the CLDMA (the MD's data path to the AP)
++    minItems: 3
++
++  interrupt-names:
++    items:
++      - const: ccif0
++      - const: ccif1
++      - const: mdwdt
++      - const: cldma
++    minItems: 3
++
++  clocks:
++    maxItems: 7
++
++  clock-names:
++    items:
++      - const: ccif-ap
++      - const: ccif-md
++      - const: ccif1-ap
++      - const: ccif1-md
++      - const: ccif2-ap
++      - const: ccif2-md
++      - const: cldma-bclk
++
++  memory-region:
++    items:
++      - description: the non-cacheable shared memory (the MD's 0x40000000)
++      - description: the cacheable shared memory (the MD's 0x46000000)
++      - description: the MD's image, as the bootloader loaded it
++      - description: the bootloader's tags about the modem
++
++  memory-region-names:
++    items:
++      - const: smem
++      - const: csmem
++      - const: image
++      - const: lk-tags
++
++  mediatek,infracfg:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: INFRACFG_AO, for the bus protection and the resets
++
++  mediatek,topckgen:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: TOPCKGEN, for the MD's clock mode
++
++  mediatek,scpsys:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: the SPM, for the MD1 power domain
++
++  mediatek,apmixedsys:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: APMIXEDSYS, for the 26 MHz clock's filter
++
++  mediatek,pwrap:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: the PMIC wrapper, for the MT6358's VMODEM and DCXO
++
++  md-gpios:
++    maxItems: 10
++    description: board pins the MD reads over RPC (its RF variant)
++
++  md-gpio-names:
++    maxItems: 10
++    description: their names, as MediaTek's device trees give them
++
++  md-pins:
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    maxItems: 16
++    description: other board pins the MD asks for by name, numbers only
++
++  md-pin-names:
++    maxItems: 16
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - interrupts
++  - interrupt-names
++  - clocks
++  - clock-names
++  - memory-region
++  - memory-region-names
++  - mediatek,infracfg
++  - mediatek,topckgen
++  - mediatek,scpsys
++  - mediatek,apmixedsys
++
++additionalProperties: false
+-- 
+2.53.0
+

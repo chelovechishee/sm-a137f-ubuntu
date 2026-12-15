@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "face" of the release image: one package a13-feature-face of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-face), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# Face unlock (a13-faced): OpenCV's detector, recognizer and optical flow,
+# the engine built from pkg/a13-face, ~24 MB. No face model: the person
+# adds the two in Settings (Face and Unlock) or with a13-face-models
+libopencv-objdetect410
+libopencv-video410
+/usr/lib/a13-face
+/usr/share/a13-face/pam-face.insert
+/etc/a13-face.conf
+/usr/lib/systemd/system/a13-faced.service
+/usr/lib/tmpfiles.d/a13-face.conf
+/usr/share/dbus-1/system.d/org.a13.Face.conf
+/usr/share/dbus-1/system-services/org.a13.Face.service
+/usr/share/polkit-1/actions/org.a13.face.policy
+# postinst: image/pam-face.insert after "@include common-auth" in /etc/pam.d/gdm-password (and out again in postrm)
+# postinst: python3 -m compileall -q /usr/lib/a13-face
+# The panel «Face & unlock» of Settings stays in the base image
+# (gnome-a13-face-panel.desktop, its icon): it offers this feature when the
+# package is missing.

@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-chrome-ntp-zoom [PERCENT [PROFILE_DIR]]: fallback 2 for the New Tab Page.
+# Sets the zoom of the New Tab Page host (chrome://new-tab-page) alone, default
+# 100 %, so it gets the whole 540 CSS px of the window while other pages keep
+# the profile's default zoom (125 %). Run it as the user, with Chrome closed.
+# The level is log base 1.2 of the factor; "x" is the default storage
+# partition; last_modified is Chrome's time (microseconds since 1601).
+import json, math, os, sys, subprocess, time
+pct = float(sys.argv[1]) if len(sys.argv) > 1 else 100.0
+p = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser('~/.config/google-chrome/Default')
+if subprocess.run(['pgrep', '-u', str(os.getuid()), '-x', 'chrome'], capture_output=True).returncode == 0:
+    sys.exit('Chrome is running; close it first')
+f = os.path.join(p, 'Preferences')
+d = json.load(open(f)) if os.path.exists(f) else {}
+hosts = d.setdefault('partition', {}).setdefault('per_host_zoom_levels', {}).setdefault('x', {})
+hosts['new-tab-page'] = {'last_modified': str(int((time.time() + 11644473600) * 1e6)),
+                         'zoom_level': math.log(pct / 100) / math.log(1.2)}
+t = f + '.a13tmp'
+with open(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as o:
+    json.dump(d, o, separators=(',', ':'))
+os.replace(t, f)
+print('New Tab Page zoom %g %%' % pct)

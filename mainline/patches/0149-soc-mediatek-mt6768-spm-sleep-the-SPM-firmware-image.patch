@@ -1,0 +1,486 @@
+From 68f992e09b3996ae455af37066877c65ef6fc5b3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 00:12:53 +0000
+Subject: [PATCH 149/151] soc: mediatek: mt6768-spm-sleep: the SPM firmware
+ image of this DRAM
+
+The spmfw partition holds four SPM firmware images, one per kind of
+DRAM: LPDDR4 at 3200, LPDDR4X at 3600, LPDDR4X at 3200, LPDDR3. ATF
+loads image 0 at the VCOREFS init unless the kernel first names another
+with SPM_ARGS(SPMFW_IDX), as Samsung's kernel did from the DRAM's type.
+The first test started image 0 on this phone's LPDDR4X at 3600; the
+sleep it would have run is written for another DRAM.
+
+The DRAM's type is what LK found when it trained the DRAM: it writes it
+into its own DTB (emi_info,dram_type of the "mediatek,emi" node, low
+nibble), which the boot wrapper keeps in reserved memory. The node's
+memory-region points at that copy. LPDDR4X takes image 1 (MediaTek's
+DRAM driver gives it a top rate of 3600 on this SoC), LPDDR3 image 3;
+LPDDR4's image would depend on a measured rate, so it gets none. The
+board lists where each image lies once LK has copied the partition,
+as the SPM shows the one it runs (mediatek,spmfw-images: PCM_IM_PTR,
+PCM_IM_LEN).
+
+fw_start now always names this DRAM's image before the init and go,
+and refuses with no image known; spmfw_idx becomes read-only and shows
+the choice. Modes 1 and 2 refuse to sleep unless PCM_IM_PTR and
+PCM_IM_LEN are exactly this DRAM's image. The start is exported as
+mt6768_spm_fw_start() for the modem driver, which started the firmware
+on its own. debugfs secure shows the image running and the one chosen.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/base/power/spm/mt6768/mtk_spm_dram.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/Kconfig            |   7 +-
+ drivers/soc/mediatek/mt6768-spm-sleep.c | 275 +++++++++++++++++++++---
+ include/linux/soc/mediatek/mt6768-spm.h |  20 ++
+ 3 files changed, 269 insertions(+), 33 deletions(-)
+ create mode 100644 include/linux/soc/mediatek/mt6768-spm.h
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 0a8c9d204..d1ecd68da 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -65,8 +65,11 @@ config MTK_MT6768_SPM_SLEEP
+ 	  Samsung's kernel did it: the sleep's flags handed to the secure
+ 	  world (ATF), which programs the SPM, then PSCI CPU_SUSPEND on the
+ 	  last CPU. The way in is chosen at run time; by default it stays
+-	  PSCI SYSTEM_SUSPEND, as without this driver. debugfs shows the
+-	  SPM's registers, ATF's view and log, and the last wake-up.
++	  PSCI SYSTEM_SUSPEND, as without this driver. The SPM firmware
++	  image is chosen from the DRAM type LK found, and the Samsung way
++	  in is refused unless the SPM runs exactly that image. debugfs
++	  shows the SPM's registers, ATF's view and log, and the last
++	  wake-up.
+ 
+ config MTK_DEVAPC
+ 	tristate "Mediatek Device APC Support"
+diff --git a/drivers/soc/mediatek/mt6768-spm-sleep.c b/drivers/soc/mediatek/mt6768-spm-sleep.c
+index cf0884a3f..22b53f8f3 100644
+--- a/drivers/soc/mediatek/mt6768-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6768-spm-sleep.c
+@@ -29,15 +29,28 @@
+  * suspend to idle (s2idle, the default sleep of this phone) never comes
+  * here. The modem driver still refuses this sleep while the modem runs.
+  *
++ * The spmfw partition holds one firmware image per kind of DRAM (LPDDR4
++ * at 3200, LPDDR4X at 3600, LPDDR4X at 3200, LPDDR3), and ATF loads image
++ * 0 unless told another first (SPM_ARGS SPMFW_IDX), as Samsung's kernel
++ * did from the DRAM's type. LK knows that type (it trained the DRAM) and
++ * writes it into its own DTB, which the boot wrapper keeps (the node's
++ * memory-region): its "mediatek,emi" node's emi_info,dram_type. The board
++ * gives where each image lies once LK has copied the partition, as the
++ * SPM's PCM_IM_PTR and PCM_IM_LEN show it running (mediatek,spmfw-images).
++ * fw_start asks for this DRAM's image, and modes 1 and 2 refuse to sleep
++ * unless the SPM runs exactly that image: another one would put a DRAM it
++ * was not written for into self refresh.
++ *
+  * debugfs mt6768-spm/:
+  *  regs       the SPM's registers (reads only);
+  *  secure     what ATF says: the firmware's status and the suspend
+  *             pwr_ctrl fields (read-only SIP calls);
+  *  atf_log    ATF's log buffer in DRAM, which says which firmware image
+  *             ATF chose (outside the kernel's memory; read-only);
+- *  fw_start   write 1: load and start the SPM firmware as Samsung's
+- *             DVFSRC driver did (VCOREFS init, then go with VCORE DVFS
+- *             off), unless it runs already;
++ *  fw_start   write 1: load and start this DRAM's SPM firmware image
++ *             as Samsung's DVFSRC driver did (SPMFW_IDX, VCOREFS init,
++ *             then go with VCORE DVFS off), unless it runs already; the
++ *             modem driver starts it the same way (mt6768_spm_fw_start);
+  *  last_wake  the SPM's wake-up record of the last sleep.
+  */
+ 
+@@ -46,15 +59,18 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/kstrtox.h>
++#include <linux/libfdt.h>
+ #include <linux/math64.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/psci.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
++#include <linux/soc/mediatek/mt6768-spm.h>
+ #include <linux/suspend.h>
+ #include <uapi/linux/psci.h>
+ 
+@@ -106,11 +122,34 @@ static const struct {
+ /* PSCI CPU_SUSPEND: power level 1, power down, state 5 */
+ #define SUSPEND_POWER_STATE		0x01010005
+ 
++/*
++ * The DRAM's type in LK's emi_info,dram_type (low nibble), as MediaTek's
++ * MT6768 kernels number it, and the firmware image each one takes: their
++ * DRAM driver gives LPDDR4X a top rate of 3600 on this SoC, so it is
++ * always image 1; an LPDDR4's image depends on its measured rate (3200:
++ * image 0), which this driver does not know, so it gets none.
++ */
++#define DRAM_TYPE_LPDDR3		1
++#define DRAM_TYPE_LPDDR4		2
++#define DRAM_TYPE_LPDDR4X		3
++#define SPMFW_IMAGES			4
++
++static const struct {
++	const char *dram;
++	int idx;
++} dram_types[] = {
++	[DRAM_TYPE_LPDDR3] = { "LPDDR3", 3 },
++	[DRAM_TYPE_LPDDR4] = { "LPDDR4", -1 },
++	[DRAM_TYPE_LPDDR4X] = { "LPDDR4X", 1 },
++};
++
+ /* ATF's log in DRAM, as LK places it on this phone */
+ #define ATF_LOG_BASE			0xbff00000
+ #define ATF_LOG_SIZE			0x40000
+ 
+ /* SPM registers */
++#define PCM_IM_PTR			0x020
++#define PCM_IM_LEN			0x024
+ #define PCM_REG_DATA_INI		0x028
+ #define PCM_REG13_DATA			0x134
+ #define PCM_REG15_DATA			0x13c
+@@ -137,8 +176,8 @@ static const struct {
+ 	{ "SPM_CLK_SETTLE", 0x010 },
+ 	{ "PCM_CON0", 0x018 },
+ 	{ "PCM_CON1", 0x01c },
+-	{ "PCM_IM_PTR", 0x020 },
+-	{ "PCM_IM_LEN", 0x024 },
++	{ "PCM_IM_PTR", PCM_IM_PTR },
++	{ "PCM_IM_LEN", PCM_IM_LEN },
+ 	{ "PCM_REG_DATA_INI", PCM_REG_DATA_INI },
+ 	{ "SPM_SRC_REQ", 0x0b8 },
+ 	{ "SPM_WAKEUP_EVENT_MASK", 0x0c4 },
+@@ -226,6 +265,15 @@ struct spm_sleep {
+ 	struct mutex lock;		/* fw_start */
+ 	bool sys_suspend;		/* PSCI SYSTEM_SUSPEND offered */
+ 
++	/* the firmware images as the SPM shows them running: PCM_IM_PTR, _LEN */
++	struct {
++		u32 ptr;
++		u32 len;
++	} images[SPMFW_IMAGES];
++	int n_images;
++	u32 dram_type;			/* LK's emi_info,dram_type */
++	int fw_idx;			/* this DRAM's image, or -1: none */
++
+ 	/* this sleep's settings, taken from the parameters at .begin */
+ 	u32 mode;
+ 	u32 pcm_flags;
+@@ -272,8 +320,8 @@ module_param(pcm_wdt, bool, 0644);
+ MODULE_PARM_DESC(pcm_wdt, "modes 1, 2: the PCM watchdog around the sleep");
+ 
+ static int spmfw_idx = -1;
+-module_param(spmfw_idx, int, 0644);
+-MODULE_PARM_DESC(spmfw_idx, "fw_start: the firmware image to tell ATF first (-1: none, ATF chooses)");
++module_param(spmfw_idx, int, 0444);
++MODULE_PARM_DESC(spmfw_idx, "the SPM firmware image of this DRAM, from LK's DRAM type (-1: none known; fw_start and modes 1, 2 refuse)");
+ 
+ static unsigned long sip(unsigned long id, unsigned long a1, unsigned long a2,
+ 			 unsigned long a3, unsigned long a4)
+@@ -359,6 +407,97 @@ static unsigned int off_26m_pct(const struct spm_sleep_record *r)
+ 	return r->ticks.asleep ? div_u64(100ULL * r->ticks.clk26m_off, r->ticks.asleep) : 0;
+ }
+ 
++/* ---- the firmware image ---- */
++
++/* the image the SPM runs, by its PCM_IM_PTR and PCM_IM_LEN: its index or -1 */
++static int spm_fw_image(struct spm_sleep *s, u32 *ptr, u32 *len)
++{
++	int i;
++
++	*ptr = spm_read(s, PCM_IM_PTR);
++	*len = spm_read(s, PCM_IM_LEN);
++	for (i = 0; i < s->n_images; i++)
++		if (*ptr == s->images[i].ptr && *len == s->images[i].len)
++			return i;
++	return -1;
++}
++
++/* the SPM firmware runs, and exactly this DRAM's image: 0, else why not */
++static int spm_fw_check(struct spm_sleep *s)
++{
++	u32 ptr, len;
++	int idx;
++
++	if (!spm_read(s, PCM_REG15_DATA))
++		return -ENOENT;
++	if (s->fw_idx < 0)
++		return -ENODEV;
++	idx = spm_fw_image(s, &ptr, &len);
++	if (idx != s->fw_idx) {
++		dev_err(s->dev, "the SPM runs firmware image %d (PCM_IM_PTR %#x LEN %#x), not this DRAM's %d (%#x %#x)\n",
++			idx, ptr, len, s->fw_idx, s->images[s->fw_idx].ptr,
++			s->images[s->fw_idx].len);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/**
++ * mt6768_spm_fw_start() - start the SPM firmware with this DRAM's image
++ *
++ * As Samsung's kernel did at its boot: the image's index to ATF (SPM_ARGS
++ * SPMFW_IDX), then VCOREFS init (ATF loads the image into the SPM) and go,
++ * with VCORE's DVFS off. Nothing is sent if the firmware runs already.
++ *
++ * Return: 0 if the firmware runs this DRAM's image; -EPROBE_DEFER before
++ * this driver's probe, -ENODEV if no image is known for this DRAM (nothing
++ * sent), -EIO if the firmware did not start, -EINVAL if it runs another
++ * image (it cannot be changed without a restart).
++ */
++int mt6768_spm_fw_start(void)
++{
++	/* pairs with the probe's release: a driver seen is set up */
++	struct spm_sleep *s = smp_load_acquire(&spm_sleep);
++	unsigned long ret;
++	int err;
++
++	if (!s)
++		return -EPROBE_DEFER;
++
++	mutex_lock(&s->lock);
++	if (spm_read(s, PCM_REG15_DATA)) {
++		dev_info(s->dev, "the SPM firmware runs already (PCM_REG15 %#x)\n",
++			 spm_read(s, PCM_REG15_DATA));
++		goto check;
++	}
++	if (s->fw_idx < 0) {
++		dev_err(s->dev, "no SPM firmware image known for this DRAM: not started\n");
++		err = -ENODEV;
++		goto out;
++	}
++	ret = sip(SIP_SPM_ARGS, SPM_ARGS_SPMFW_IDX, s->fw_idx, 0, 0);
++	dev_info(s->dev, "SPM firmware image %d: %ld\n", s->fw_idx, (long)ret);
++	ret = sip(SIP_SPM_VCOREFS_ARGS, VCOREFS_INIT, 0, 0, 0);
++	dev_info(s->dev, "SPM firmware init: %ld\n", (long)ret);
++	ret = sip(SIP_SPM_VCOREFS_ARGS, VCOREFS_GO, VCOREFS_FLAGS, 0, 0);
++	dev_info(s->dev, "SPM firmware go (flags %#lx): %ld; PCM_REG15 %#x, SW_FLAG %#x, status %ld, PCM_IM_PTR %#x LEN %#x\n",
++		 VCOREFS_FLAGS, (long)ret, spm_read(s, PCM_REG15_DATA), spm_read(s, SPM_SW_FLAG),
++		 (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0), spm_read(s, PCM_IM_PTR),
++		 spm_read(s, PCM_IM_LEN));
++check:
++	err = spm_fw_check(s);
++	if (err == -ENOENT) {
++		dev_err(s->dev, "the SPM firmware did not start\n");
++		err = -EIO;
++	} else if (err == -ENODEV) {
++		dev_err(s->dev, "the SPM firmware runs, but no image is known for this DRAM\n");
++	}
++out:
++	mutex_unlock(&s->lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(mt6768_spm_fw_start);
++
+ /* ---- suspend operations ---- */
+ 
+ static int spm_sleep_begin(suspend_state_t state)
+@@ -397,6 +536,13 @@ static int spm_sleep_begin(suspend_state_t state)
+ 		dev_err(s->dev, "the SPM firmware does not run (debugfs fw_start)\n");
+ 		return -EPERM;
+ 	}
++	/* and only with the image written for this DRAM */
++	if (s->fw_idx < 0) {
++		dev_err(s->dev, "no SPM firmware image known for this DRAM\n");
++		return -EPERM;
++	}
++	if (spm_fw_check(s))
++		return -EPERM;
+ 	status = (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0);
+ 	if (status < 1) {
+ 		dev_err(s->dev, "ATF: SPM firmware status %ld, not loaded\n", status);
+@@ -483,9 +629,14 @@ DEFINE_SHOW_ATTRIBUTE(regs);
+ 
+ static int secure_show(struct seq_file *m, void *unused)
+ {
++	struct spm_sleep *s = m->private;
++	u32 ptr, len;
+ 	int i;
+ 
+ 	seq_printf(m, "firmware_status %ld\n", (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0));
++	i = spm_fw_image(s, &ptr, &len);
++	seq_printf(m, "firmware_image %d (PCM_IM_PTR %#x LEN %#x), this DRAM's %d (LK's type %#x)\n",
++		   spm_read(s, PCM_REG15_DATA) ? i : -1, ptr, len, s->fw_idx, s->dram_type);
+ 	for (i = 0; i < ARRAY_SIZE(pwr_ctrl_fields); i++)
+ 		seq_printf(m, "suspend.%-18s %#lx\n", pwr_ctrl_fields[i].name,
+ 			   sip(SIP_SPM_GET_PWR_CTRL_ARGS, PWR_CTRL_SUSPEND,
+@@ -524,9 +675,6 @@ DEFINE_SHOW_ATTRIBUTE(last_wake);
+ static ssize_t fw_start_write(struct file *file, const char __user *buf, size_t count,
+ 			      loff_t *ppos)
+ {
+-	struct spm_sleep *s = file->private_data;
+-	int idx = READ_ONCE(spmfw_idx);
+-	unsigned long ret;
+ 	bool on;
+ 	int err;
+ 
+@@ -535,26 +683,8 @@ static ssize_t fw_start_write(struct file *file, const char __user *buf, size_t
+ 		return err;
+ 	if (!on)
+ 		return count;
+-
+-	mutex_lock(&s->lock);
+-	if (spm_read(s, PCM_REG15_DATA)) {
+-		dev_info(s->dev, "the SPM firmware runs already (PCM_REG15 %#x)\n",
+-			 spm_read(s, PCM_REG15_DATA));
+-		goto out;
+-	}
+-	if (idx >= 0) {
+-		ret = sip(SIP_SPM_ARGS, SPM_ARGS_SPMFW_IDX, idx, 0, 0);
+-		dev_info(s->dev, "SPM firmware image %d: %ld\n", idx, (long)ret);
+-	}
+-	ret = sip(SIP_SPM_VCOREFS_ARGS, VCOREFS_INIT, 0, 0, 0);
+-	dev_info(s->dev, "SPM firmware init: %ld\n", (long)ret);
+-	ret = sip(SIP_SPM_VCOREFS_ARGS, VCOREFS_GO, VCOREFS_FLAGS, 0, 0);
+-	dev_info(s->dev, "SPM firmware go (flags %#lx): %ld; PCM_REG15 %#x, SW_FLAG %#x, status %ld\n",
+-		 VCOREFS_FLAGS, (long)ret, spm_read(s, PCM_REG15_DATA), spm_read(s, SPM_SW_FLAG),
+-		 (long)sip(SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0));
+-out:
+-	mutex_unlock(&s->lock);
+-	return count;
++	err = mt6768_spm_fw_start();
++	return err ? err : count;
+ }
+ 
+ static const struct file_operations fw_start_fops = {
+@@ -588,6 +718,86 @@ static const struct file_operations atf_log_fops = {
+ 
+ /* ---- probe ---- */
+ 
++/*
++ * The DRAM's type as LK found it: emi_info,dram_type of the "mediatek,emi"
++ * node in LK's DTB, the copy the boot wrapper keeps in the node's memory
++ * region
++ */
++static int spm_dram_type(struct spm_sleep *s, u32 *type)
++{
++	struct resource res;
++	const fdt32_t *prop;
++	void *blob;
++	int node, len, ret;
++
++	ret = of_reserved_mem_region_to_resource(s->dev->of_node, 0, &res);
++	if (ret)
++		return ret;
++	blob = memremap(res.start, resource_size(&res), MEMREMAP_WB);
++	if (!blob)
++		return -ENOMEM;
++
++	ret = -ENODEV;
++	if (fdt_check_header(blob) || fdt_totalsize(blob) > resource_size(&res))
++		goto out;
++	node = fdt_node_offset_by_compatible(blob, -1, "mediatek,emi");
++	if (node < 0)
++		goto out;
++	prop = fdt_getprop(blob, node, "emi_info,dram_type", &len);
++	if (!prop || len != sizeof(*prop))
++		goto out;
++	*type = fdt32_to_cpu(*prop);
++	ret = 0;
++out:
++	memunmap(blob);
++	return ret;
++}
++
++/* this DRAM's firmware image, from LK's DRAM type and the board's images */
++static void spm_fw_choose(struct spm_sleep *s)
++{
++	struct device_node *np = s->dev->of_node;
++	u32 cells[2 * SPMFW_IMAGES];
++	u32 kind;
++	int i, n, err;
++
++	s->fw_idx = -1;
++	n = of_property_count_u32_elems(np, "mediatek,spmfw-images");
++	if (n <= 0 || n % 2 || n > ARRAY_SIZE(cells) ||
++	    of_property_read_u32_array(np, "mediatek,spmfw-images", cells, n)) {
++		dev_warn(s->dev, "no SPM firmware images given (mediatek,spmfw-images): no deep sleep\n");
++		return;
++	}
++	s->n_images = n / 2;
++	for (i = 0; i < s->n_images; i++) {
++		s->images[i].ptr = cells[2 * i];
++		s->images[i].len = cells[2 * i + 1];
++	}
++
++	err = spm_dram_type(s, &s->dram_type);
++	if (err) {
++		dev_warn(s->dev, "no DRAM type from LK (%d): no SPM firmware image, no deep sleep\n",
++			 err);
++		return;
++	}
++	kind = s->dram_type & 0xf;
++	if (kind >= ARRAY_SIZE(dram_types) || !dram_types[kind].dram) {
++		dev_warn(s->dev, "DRAM type %#x from LK unknown: no SPM firmware image, no deep sleep\n",
++			 s->dram_type);
++		return;
++	}
++	if (dram_types[kind].idx < 0 || dram_types[kind].idx >= s->n_images) {
++		dev_warn(s->dev, "%s (LK's DRAM type %#x): no SPM firmware image, no deep sleep\n",
++			 dram_types[kind].dram, s->dram_type);
++		return;
++	}
++	s->fw_idx = dram_types[kind].idx;
++	spmfw_idx = s->fw_idx;
++	dev_info(s->dev, "%s (LK's DRAM type %#x): SPM firmware image %d, PCM_IM_PTR %#x LEN %#x\n",
++		 dram_types[kind].dram, s->dram_type, s->fw_idx, s->images[s->fw_idx].ptr,
++		 s->images[s->fw_idx].len);
++}
++
+ static int spm_sleep_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -609,6 +819,10 @@ static int spm_sleep_probe(struct platform_device *pdev)
+ 
+ 	s->sys_suspend = (int)sip(PSCI_1_0_FN_PSCI_FEATURES, PSCI_1_0_FN64_SYSTEM_SUSPEND,
+ 				  0, 0, 0) >= 0;
++	spm_fw_choose(s);
++
++	/* for mt6768_spm_fw_start() and the suspend operations */
++	smp_store_release(&spm_sleep, s);
+ 
+ 	s->debugfs = debugfs_create_dir("mt6768-spm", NULL);
+ 	debugfs_create_file("regs", 0400, s->debugfs, s, &regs_fops);
+@@ -617,7 +831,6 @@ static int spm_sleep_probe(struct platform_device *pdev)
+ 	debugfs_create_file("fw_start", 0200, s->debugfs, s, &fw_start_fops);
+ 	debugfs_create_file("last_wake", 0400, s->debugfs, s, &last_wake_fops);
+ 
+-	spm_sleep = s;
+ 	suspend_set_ops(&spm_sleep_ops);
+ 	dev_info(dev, "system sleep through the SPM (mode %u; PSCI SYSTEM_SUSPEND %s); PCM_REG15 %#x\n",
+ 		 mode, s->sys_suspend ? "offered" : "not offered", spm_read(s, PCM_REG15_DATA));
+diff --git a/include/linux/soc/mediatek/mt6768-spm.h b/include/linux/soc/mediatek/mt6768-spm.h
+new file mode 100644
+index 000000000..55a0d5055
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6768-spm.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MediaTek MT6768: the SPM firmware, started by mt6768-spm-sleep with the
++ * image of this phone's DRAM
++ */
++#ifndef __SOC_MEDIATEK_MT6768_SPM_H
++#define __SOC_MEDIATEK_MT6768_SPM_H
++
++#include <linux/errno.h>
++
++#if IS_ENABLED(CONFIG_MTK_MT6768_SPM_SLEEP)
++int mt6768_spm_fw_start(void);
++#else
++static inline int mt6768_spm_fw_start(void)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif /* __SOC_MEDIATEK_MT6768_SPM_H */
+-- 
+2.53.0
+

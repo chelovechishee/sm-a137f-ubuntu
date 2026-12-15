@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Models that stay outside apt (owner's decision 12-06): too big for a
+# package, so the package that uses one carries only its manifest
+# (/usr/share/a13-models/ID.model: where to download it, its size and
+# sha256), and Settings downloads it by that link, Wi-Fi only, checked.
+# The files would be assets of a GitHub release of the project (MODELS_URL,
+# tools/a13-repo/a13-repo models prints the upload commands).
+# Today the list is empty and no model is published:
+# - the assistant's language model never ships (owner's decision 12-11):
+#   the person adds a GGUF of their own or an online service;
+# - the speech recognition model neither (owner's decision 12-12): the
+#   person adds a speech model file of their own in Settings > Extras >
+#   Speech recognition (a13-assistant-settings speech-add).
+# Without an entry no package carries a manifest and Settings shows no
+# downloads group; the mechanism stays for a model that may be listed later.
+#
+# id  package  asset-file  install-as (absolute path)  bytes  sha256  licence  title

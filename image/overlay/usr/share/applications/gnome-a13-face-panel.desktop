@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Face and Unlock
+Name[ru]=Лицо и разблокировка
+Comment=Unlock the screen with your face: add or remove a face
+Comment[ru]=Разблокировка экрана по лицу: добавить или удалить лицо; включение экрана при подъёме
+Exec=gnome-control-center a13-face
+Icon=org.a13.Face-symbolic
+Terminal=false
+Type=Application
+NoDisplay=true
+StartupNotify=true
+Categories=GNOME;GTK;Settings;DesktopSettings;X-GNOME-Settings-Panel;X-GNOME-AccountSettings;
+OnlyShowIn=GNOME;
+Keywords=face;unlock;lift;screen;лицо;разблокировка;распознавание;экран;подъём;поднять;гасить;

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The language package of each account's language (a13-lang-pack): at
+# boot, when an account's language changes (a13-lang-pack.path) and when a
+# network comes up (/usr/lib/NetworkManager/dispatcher.d/60-a13-lang-pack)
+[Unit]
+Description=Language packages for the languages of the accounts
+After=NetworkManager.service accounts-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-lang-pack
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

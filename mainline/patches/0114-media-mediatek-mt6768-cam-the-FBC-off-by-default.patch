@@ -1,0 +1,53 @@
+From 31a4e46d9b9cd60ecaea1ea23965e2ffff53af67 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 23:30:00 +0000
+Subject: [PATCH 114/131] media: mediatek: mt6768-cam: the FBC off by default
+
+With the generator 8 lines past the TG's window, CAMSV wrote clean
+frames into the stream's buffers at RAW8, RAW10 and RAW14 with the
+base address written at every frame start. Through the frame buffer
+control, in the same runs, frames finished and the FBC counted them
+written, but none reached a stream's buffer. Until that path is
+understood, write the base address by default; the fbc parameter
+still turns the FBC on, for testing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/mediatek/cam-mt6768/mtk_cam_mt6768.c   | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 5270e00bd..4fc874265 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -34,10 +34,11 @@
+  * yet, so the larb's ports are switched to physical addresses after every
+  * power-up of the domain, and buffers come from CMA below 4 GiB.
+  *
+- * The DMA (IMGO) takes its buffers through its frame buffer control (FBC),
+- * as the vendor's camera stack drives it: an address is queued, then the
+- * buffer count raised. With the fbc parameter off, the driver writes the
+- * base address at every frame start instead.
++ * By default the driver writes the DMA's (IMGO's) base address at every
++ * frame start. With the fbc parameter on, the DMA takes its buffers
++ * through its frame buffer control (FBC) instead, as the vendor's camera
++ * stack drives it: an address is queued, then the buffer count raised.
++ * That path has not yet put a frame in a stream's buffer, so it is off.
+  *
+  * An error interrupt is masked when it fires and armed again at the next
+  * frame start, and the interrupt rate has a budget: a DMA overrun stays
+@@ -267,9 +268,9 @@
+ #define MTK_CAM_IRQ_BUDGET		4000	/* a second */
+ #define MTK_CAM_BAD_FRAMES		8	/* frames with errors, no data */
+ 
+-static bool fbc = true;
++static bool fbc;
+ module_param(fbc, bool, 0644);
+-MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control (read at stream start)");
++MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control (read at stream start; default off, untested)");
+ 
+ static bool tpg_pad = true;
+ module_param(tpg_pad, bool, 0644);
+-- 
+2.53.0
+

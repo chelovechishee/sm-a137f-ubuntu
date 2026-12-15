@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-kernel: the boot image of this version onto BOOT (a13-boot-image
+# install): on the phone only, never in a chroot (the image build) nor on
+# another machine. A13_KERNEL_FLASH=no in /etc/default/a13-kernel, or in
+# the environment (which wins): only staged in /usr/lib/a13-kernel; write it
+# later with "a13-boot-image install @VERSION@". Without a way back in
+# RECOVERY yet (a13-boot-image exits 3) the version waits for the next
+# mark-ok, which writes it (a13-boot-image's help).
+set -e
+if [ "$1" = configure ]; then
+	env_flash=${A13_KERNEL_FLASH:-}
+	A13_KERNEL_FLASH=yes
+	[ ! -r /etc/default/a13-kernel ] || . /etc/default/a13-kernel
+	[ -z "$env_flash" ] || A13_KERNEL_FLASH=$env_flash
+	if [ "$A13_KERNEL_FLASH" = yes ]; then
+		rc=0
+		/usr/sbin/a13-boot-image install @VERSION@ || rc=$?
+		case $rc in
+		0)
+			if [ -d /run/systemd/system ]; then
+				touch /run/reboot-required
+				grep -qsx a13-kernel /run/reboot-required.pkgs || echo a13-kernel >> /run/reboot-required.pkgs
+			fi ;;
+		3)	# no way back in RECOVERY yet: written by the next mark-ok
+			echo "a13-kernel: @VERSION@ staged; BOOT is written once the running kernel is confirmed" ;;
+		*)	exit "$rc" ;;
+		esac
+	else
+		echo "a13-kernel: A13_KERNEL_FLASH=$A13_KERNEL_FLASH: @VERSION@ staged, BOOT not written"
+	fi
+	if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+fi
+exit 0

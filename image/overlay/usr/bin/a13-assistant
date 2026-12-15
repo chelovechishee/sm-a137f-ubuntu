@@ -1,0 +1,22 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The on-device assistant (org.a13.Assistant). Installed as
+/usr/bin/a13-assistant; also runs from the repo (app/a13-assistant)."""
+import os
+import sys
+
+here = os.path.dirname(os.path.realpath(__file__))
+if os.path.isdir(os.path.join(here, "a13assistant")):  # from the repo
+    sys.path[:0] = [here, os.path.join(here, "..", "eval")]
+    os.environ.setdefault("A13_ASSISTANT_KB", os.path.join(here, "..", "kb"))
+else:
+    sys.path[:0] = ["/usr/lib/a13-assistant/py"]
+    os.environ.setdefault("A13_ASSISTANT_KB", "/usr/share/a13-assistant/kb")
+
+from a13assistant import early  # noqa: E402
+
+early.start(sys.argv)  # the model starts loading before GTK is imported
+
+from a13assistant.main import main  # noqa: E402
+
+sys.exit(main())

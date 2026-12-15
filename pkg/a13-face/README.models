@@ -1,0 +1,33 @@
+Face unlock: the two models
+===========================
+
+Face unlock needs two AI model files, which this package does not carry:
+everyone is free to use the models they want.
+
+- a face detection model in ONNX format that OpenCV's FaceDetectorYN can
+  use, and
+- a face recognition model in ONNX format for OpenCV's FaceRecognizerSF.
+
+OpenCV's own model zoo (github.com/opencv/opencv_zoo) has both.
+
+Add them: Settings > Face and Unlock > Face Models > Add..., then pick the
+two files together. Or in a terminal:
+
+    /usr/lib/a13-face/a13-face-models add DETECTOR.onnx RECOGNIZER.onnx
+
+The phone checks that they load (either order is fine) and keeps them in
+/var/lib/a13-face/models. If they do not load, nothing is kept and it
+says so.
+
+Check: the Models row in Settings says they are ready, or
+
+    /usr/lib/a13-face/a13-face-models
+
+prints "ready". Then add your face in the Faces group below it.
+
+Remove: the Remove button next to Add..., or
+
+    /usr/lib/a13-face/a13-face-models remove
+
+Without models face unlock stays off and says so; the PIN unlocks the
+phone as always.

@@ -1,0 +1,50 @@
+From cb0d07361c1186555394368384ade311279bda9a Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Subject: [PATCH 128/131] arm64: dts: mediatek: a13ve: a 384 MiB CMA area below
+ 4 GiB
+
+The cameras take whole raw frames from the default CMA area (the
+CAMSV DMA has no IOMMU in front of it here and takes 32-bit physical
+addresses): libcamera keeps four, 15.7 MB each from the rear camera at
+4080x3072 and 62.7 MB at 8160x6144, while the kernel's default area is
+128 MiB, of which about 86 MB were free with nothing streaming. A 384
+MiB default area below 4 GiB holds them; movable pages use it while it
+is free.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/mediatek/mt6768-samsung-a13ve.dts  | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 8517702fa..be3094ed0 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -552,6 +552,23 @@ lk_dtb: lk-dtb@4fd00000 {
+ 			no-map;
+ 		};
+ 
++		/*
++		 * The default CMA area, larger than the kernel's 128 MiB: the
++		 * cameras take whole raw frames from it (libcamera keeps four
++		 * of them; 15.7 MB each from the rear camera at 4080x3072,
++		 * 62.7 MB at 8160x6144), the display and the GPU some more.
++		 * Below 4 GiB: the camera's DMA has 32-bit addresses (no IOMMU).
++		 * Movable pages use it while it is free.
++		 */
++		linux,cma {
++			compatible = "shared-dma-pool";
++			reusable;
++			size = <0x0 0x18000000>;
++			alignment = <0x0 0x400000>;
++			alloc-ranges = <0x0 0x40000000 0x0 0xc0000000>;
++			linux,cma-default;
++		};
++
+ 		reserved@46c00000 {
+ 			reg = <0x0 0x46c00000 0x0 0x00c00000>;
+ 			no-map;
+-- 
+2.53.0
+

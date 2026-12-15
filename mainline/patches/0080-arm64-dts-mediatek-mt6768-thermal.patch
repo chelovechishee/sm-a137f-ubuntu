@@ -1,0 +1,309 @@
+From 5b86033efad3b9e39917aeb9217d3edd893791bc Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:39 +0000
+Subject: [PATCH 80/84] arm64: dts: mediatek: mt6768: thermal
+
+The AUXADC, the thermal controller (eight sensors, calibrated from the
+efuse) with its reset, and the SoC's zone: the hottest sensor, the power
+allocator from 65 C holding the SoC at 75 C over the CPU clusters and the
+GPU, hot at 90 C, a power-off at 100 C (Samsung throttles from 80 C and
+resets at 117 C). Sustainable power 1.7 W, from eight busy CPUs settling
+near 80.5 C over a board at 39.7 C at about 1.98 W.
+
+On the A13: LK's efuse table (its device tree, kept by the boot wrapper
+at 0x4fd00000) as the thermal calibration; the AP's NTC on AUXADC
+channel 4 with Samsung's table, its zone held at 45 C from 40 C (a
+power-off at 70 C); the battery's zone from the fuel gauge (a power-off
+at 58 C).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/a13ve_eur_open_w00_r00.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 128 ++++++++++++++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      |  98 ++++++++++++++
+ 2 files changed, 226 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 9a1df9f5b..0564c8996 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -138,6 +138,119 @@ lcd_vsn: regulator-lcd-vsn {
+ 		regulator-always-on;
+ 	};
+ 
++	/*
++	 * The AP thermistor: an NTC by the SoC on AUXADC channel 4. The
++	 * table is Samsung's (raw ADC steps from -20 to 90 C, every 5 C) in
++	 * the AUXADC driver's millivolts (raw * 1500 / 4096).
++	 */
++	ap_ntc: thermal-sensor-ap-ntc {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 4>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <
++			(-20000) 1255	(-15000) 1120	(-10000) 1008
++			(-5000) 863	0 771		5000 647
++			10000 559	15000 478	20000 393
++			25000 325	30000 272	35000 218
++			40000 182	45000 152	50000 126
++			55000 105	60000 85	65000 70
++			70000 59	75000 49	80000 40
++			85000 33	90000 27>;
++	};
++
++	thermal-zones {
++		/*
++		 * The board by the SoC, close to what the hand feels: Samsung
++		 * aims at 45-48 C here and powers off at 90 C (resets at
++		 * 100 C). Here the power allocator holds it at 45 C, switched
++		 * on from 40 C, and powers off at 70 C. Sustainable power: a
++		 * guess on the low side (the body's slow heating was not
++		 * measured to its end); a budget too low only leaves it a
++		 * degree or two under 45 C, the integral term trims one too
++		 * high.
++		 */
++		ap-ntc-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <2000>;
++			thermal-sensors = <&ap_ntc>;
++			sustainable-power = <1200>;
++
++			trips {
++				/* the allocator's switch-on */
++				ap_ntc_alert: trip-alert {
++					temperature = <40000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				/* the allocator's target */
++				ap_ntc_control: trip-control {
++					temperature = <45000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				ap_ntc_crit: trip-crit {
++					temperature = <70000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map-gpu {
++					trip = <&ap_ntc_control>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-cpu {
++					trip = <&ap_ntc_control>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		/*
++		 * The battery (the fuel gauge's thermistor): Samsung resets at
++		 * 60 C; here a power-off at 58 C. Charging stops much earlier
++		 * (the charger's own bands, from 46 C).
++		 */
++		battery-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <2000>;
++			thermal-sensors = <&fuel_gauge>;
++
++			trips {
++				battery_crit: trip-crit {
++					temperature = <58000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++		};
++	};
++
++	/*
++	 * The efuse words as LK read them (word i at 4 * i): the thermal
++	 * calibration is words 100-102 and 114, the bin (segment) word 30
++	 */
++	lk_devinfo: nvmem-lk-devinfo {
++		compatible = "mediatek,lk-devinfo";
++		memory-region = <&lk_dtb>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		efuse_segment: segment@78 {
++			reg = <0x78 0x4>;
++		};
++
++		thermal_calibration: calib@190 {
++			reg = <0x190 0x3c>;
++		};
++	};
++
+ 	/* the eMMC's supply: the PMIC's VEMC LDO, on since the boot ROM */
+ 	vemc: regulator-vemc {
+ 		compatible = "regulator-fixed";
+@@ -177,6 +290,16 @@ reserved-memory {
+ 		#size-cells = <2>;
+ 		ranges;
+ 
++		/*
++		 * LK's own DTB, copied here by the boot wrapper (mainline
++		 * wrapper.S, LKDTB_LOAD): its /chosen has LK's copy of the
++		 * efuse, which Linux cannot read on this SoC
++		 */
++		lk_dtb: lk-dtb@4fd00000 {
++			reg = <0x0 0x4fd00000 0x0 0x00100000>;
++			no-map;
++		};
++
+ 		reserved@46c00000 {
+ 			reg = <0x0 0x46c00000 0x0 0x00c00000>;
+ 			no-map;
+@@ -292,6 +415,11 @@ &gpu {
+ 	status = "okay";
+ };
+ 
++&thermal {
++	nvmem-cells = <&thermal_calibration>;
++	nvmem-cell-names = "calibration-data";
++};
++
+ &i2c0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&i2c0_pins>;
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 630fbc1b6..7bddf2040 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -10,6 +10,8 @@
+ #include <dt-bindings/interrupt-controller/irq.h>
+ #include <dt-bindings/phy/phy.h>
+ #include <dt-bindings/power/mediatek,mt6768-power.h>
++#include <dt-bindings/reset/mediatek,mt6768-resets.h>
++#include <dt-bindings/thermal/thermal.h>
+ #include "mt6768-pinfunc.h"
+ 
+ / {
+@@ -518,6 +520,7 @@ infracfg_ao: syscon@10001000 {
+ 			compatible = "mediatek,mt6768-infracfg_ao", "syscon";
+ 			reg = <0 0x10001000 0 0x1000>;
+ 			#clock-cells = <1>;
++			#reset-cells = <1>;
+ 		};
+ 
+ 		pericfg: syscon@10003000 {
+@@ -689,6 +692,33 @@ usb: usb@11200000 {
+ 			status = "disabled";
+ 		};
+ 
++		/* the AP's 12-bit ADC: board thermistors; channel 11 is thermal's */
++		auxadc: adc@11001000 {
++			compatible = "mediatek,mt6768-auxadc", "mediatek,mt6765-auxadc";
++			reg = <0 0x11001000 0 0x1000>;
++			clocks = <&infracfg_ao CLK_IFR_AUXADC>;
++			clock-names = "main";
++			#io-channel-cells = <1>;
++		};
++
++		/*
++		 * The thermal controller: three controllers in one block (EEM's
++		 * registers follow at 0xc00), eight sensors read through the
++		 * AUXADC, calibrated from the efuse
++		 */
++		thermal: thermal-sensor@1100b000 {
++			compatible = "mediatek,mt6768-thermal";
++			reg = <0 0x1100b000 0 0xc00>;
++			interrupts = <GIC_SPI 99 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_THERM>,
++				 <&infracfg_ao CLK_IFR_AUXADC>;
++			clock-names = "therm", "auxadc";
++			resets = <&infracfg_ao MT6768_INFRACFG_AO_THERM_SW_RST>;
++			mediatek,auxadc = <&auxadc>;
++			mediatek,apmixedsys = <&apmixedsys>;
++			#thermal-sensor-cells = <1>;
++		};
++
+ 		/*
+ 		 * The I2C controllers: the MT8186's kind (version 2 registers,
+ 		 * 36-bit DMA), each with its channels of the AP DMA
+@@ -1051,4 +1081,72 @@ dsi0: dsi@14014000 {
+ 			status = "disabled";
+ 		};
+ 	};
++
++	/*
++	 * The SoC: the hottest of the eight sensors, as Samsung's "tzcpu".
++	 * Samsung throttles from 80 C (85 C as the target of its power
++	 * budget) and has the thermal controller reset the SoC at 117 C;
++	 * here lower: the power allocator holds the SoC at 75 C, a power-off
++	 * at 100 C.
++	 *
++	 * From 65 C the allocator shares a power budget out among the two
++	 * CPU clusters and the GPU by what each asks for (their energy
++	 * models), the budget following the error to 75 C; below 65 C
++	 * nothing is capped. Sustainable power, from the phone: eight busy
++	 * CPUs settled near 80.5 C with the board's thermistor at 39.7 C at
++	 * about 1.98 W by the energy model, about 21 C per W; so 75 C over a
++	 * board at 40 C takes about 1.7 W. The allocator's integral term
++	 * corrects that as the board warms. Polling every 0.5 s, so a sudden
++	 * full load (about 6 C/s here) is seen within a few degrees of 65 C;
++	 * every 0.1 s from there on.
++	 */
++	thermal-zones {
++		soc_thermal: soc-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <500>;
++			thermal-sensors = <&thermal 0>;
++			sustainable-power = <1700>;
++
++			trips {
++				/* the allocator's switch-on */
++				soc_alert: trip-alert {
++					temperature = <65000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				/* the allocator's target */
++				soc_control: trip-control {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				soc_hot: trip-hot {
++					temperature = <90000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++
++				soc_crit: trip-crit {
++					temperature = <100000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map-gpu {
++					trip = <&soc_control>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-cpu {
++					trip = <&soc_control>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++	};
+ };
+-- 
+2.53.0
+

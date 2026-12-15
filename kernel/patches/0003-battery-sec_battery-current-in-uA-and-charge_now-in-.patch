@@ -1,0 +1,49 @@
+From 5b381a9c67fd20c453d7cc7ebd02c97b9134bd23 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:42:54 +0000
+Subject: [PATCH] battery: sec_battery: current in uA and charge_now in uAh
+
+Samsung's battery reports current_now and current_avg in mA and the
+charging mode in charge_now, for Android's own userspace. Linux and
+UPower read uA and uAh there: UPower's rate (and time to empty) came out
+a thousand times too small. The batt_* files keep Samsung's values.
+---
+ drivers/battery/common/sec_battery.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/battery/common/sec_battery.c b/drivers/battery/common/sec_battery.c
+index 12b1905a8..d1894b70d 100644
+--- a/drivers/battery/common/sec_battery.c
++++ b/drivers/battery/common/sec_battery.c
+@@ -6564,13 +6564,14 @@ static int sec_bat_get_property(struct power_supply *psy,
+ 		value.intval = SEC_BATTERY_CURRENT_MA;
+ 		psy_do_property(battery->pdata->fuelgauge_name, get,
+ 			POWER_SUPPLY_PROP_CURRENT_NOW, value);
+-		val->intval = value.intval;
++		/* current value should be in uA, as for voltage */
++		val->intval = value.intval * 1000;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CURRENT_AVG:
+ 		value.intval = SEC_BATTERY_CURRENT_MA;
+ 		psy_do_property(battery->pdata->fuelgauge_name, get,
+ 			POWER_SUPPLY_PROP_CURRENT_AVG, value);
+-		val->intval = value.intval;
++		val->intval = value.intval * 1000;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+@@ -6578,7 +6579,10 @@ static int sec_bat_get_property(struct power_supply *psy,
+ 		break;
+ 	/* charging mode (differ from power supply) */
+ 	case POWER_SUPPLY_PROP_CHARGE_NOW:
+-		val->intval = battery->charging_mode;
++		/* the charge left in uAh, as Linux defines it (Android's
++		 * userspace read the charging mode here; the batt_* sysfs
++		 * files still have it) */
++		val->intval = battery->charge_counter;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		if (battery->pdata->fake_capacity) {
+-- 
+2.53.0
+

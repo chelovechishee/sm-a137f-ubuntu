@@ -1,0 +1,7 @@
+[Unit]
+Description=Unstick a Wi-Fi scan that never finishes
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-wifi-rescue

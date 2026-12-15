@@ -1,0 +1,160 @@
+From bcc0269c84f8652a701ca4102b5cb8f8cdb517e1 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 124/131] media: i2c: s5kjn1: the link at 695.5 MHz, the PDAF
+ data off
+
+On the Samsung Galaxy A13 (26 MHz MCLK) the sensor does not stream with
+the output PLL's multiplier at 90 (585 MHz): its frame counter stays at
+0xff. At 107 (695.5 MHz, 1391 Mbit/s a lane) it streams. That is the
+default now, and the link frequency control says so; the line length
+stays 5600 pixel clocks (10 us), which the link sends with room.
+
+The 4080x3072 table turns the sensor's phase-detection (PDAF) output on:
+in boot-cam11's run a 635-pixel packet came in front of every image line
+(SENINF's mux counted 6128 lines a frame, 3072 + 3056; Samsung's table
+for this phone puts the PDAF data on virtual channel 1, 0x27b wide, 3056
+lines). Nothing uses PDAF here yet, and a receiver that does not sort
+virtual channels takes those packets as image lines. So the stream start
+turns it off, writing the three PDAF registers as Samsung's modes without
+PDAF data (its 8160x6120 remosaic and fast-AE modes) and this driver's
+8160x6144 table do. A parameter, pd_data, leaves the table's setting.
+
+The stream's log line says whether the PDAF data is on.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/common/v1/s5kjn1_mipi_raw/s5kjn1mipiraw_setfile.h
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5kjn1.c | 63 +++++++++++++++++++++++++++++---------
+ 1 file changed, 49 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/media/i2c/s5kjn1.c b/drivers/media/i2c/s5kjn1.c
+index 810929f4e..53eb3b0fe 100644
+--- a/drivers/media/i2c/s5kjn1.c
++++ b/drivers/media/i2c/s5kjn1.c
+@@ -15,7 +15,7 @@
+ #include <media/v4l2-fwnode.h>
+ 
+ #define S5KJN1_LINK_FREQ_700MHZ		(700ULL * HZ_PER_MHZ)
+-#define S5KJN1_LINK_FREQ_585MHZ		(585ULL * HZ_PER_MHZ)
++#define S5KJN1_LINK_FREQ_695_5MHZ	(695500ULL * HZ_PER_KHZ)
+ #define S5KJN1_MCLK_FREQ_24MHZ		(24 * HZ_PER_MHZ)
+ #define S5KJN1_MCLK_FREQ_26MHZ		(26 * HZ_PER_MHZ)
+ #define S5KJN1_DATA_LANES		4
+@@ -65,6 +65,20 @@
+ #define S5KJN1_REG_PLL_MULTIPLIER	CCI_REG16(0x0306)
+ #define S5KJN1_REG_OP_PLL_MULTIPLIER	CCI_REG16(0x0310)
+ 
++/*
++ * The phase-detection (PD) data's output: in the 4080x3072 table on, a
++ * short packet (635 pixels, on virtual channel 1 in Samsung's layout) in
++ * front of every image line. Samsung's modes without PD data (its 8160x6120
++ * remosaic and fast-AE modes), as this driver's 8160x6144 table, write
++ * these three registers as below.
++ */
++#define S5KJN1_REG_PD_CTRL0		CCI_REG16(0x0d00)
++#define S5KJN1_REG_PD_CTRL1		CCI_REG16(0x0d02)
++#define S5KJN1_REG_PD_CTRL2		CCI_REG16(0x0d04)
++#define S5KJN1_PD_CTRL0_OFF		0x0100
++#define S5KJN1_PD_CTRL1_OFF		0x0001
++#define S5KJN1_PD_CTRL2_OFF		0x0002
++
+ #define to_s5kjn1(_sd)			container_of(_sd, struct s5kjn1, sd)
+ 
+ /*
+@@ -74,11 +88,13 @@
+  * clock) and the output PLL at the link's DDR clock. With 26 MHz, the
+  * clock the Samsung Galaxy A13 gives its rear camera, the multipliers
+  * change: the video timing PLL runs at 838.5 MHz, and the output PLL at
+- * 585 MHz (1170 Mbit/s a lane), which keeps the link's peak pixel rate
+- * (468 Mpixel/s) below what a receiver taking a pixel a clock from a
+- * 546 MHz clock can take. The lines are made longer so that the slower
+- * link still sends one in a line's time: 5600 pixel clocks (10 us) at
+- * 4080x3072, 11008 at 8160x6144.
++ * 695.5 MHz (1391 Mbit/s a lane), a little below Samsung's 721.5 MHz: the
++ * link's peak pixel rate (556 Mpixel/s) is then about that of a receiver
++ * taking a pixel a clock from a 546 MHz clock, the line's average far
++ * below. At 585 MHz (the multiplier at 90) the sensor does not stream;
++ * at 695.5 MHz it does. The lines are made longer so that the link sends
++ * one in a line's time with room: 5600 pixel clocks (10 us) at 4080x3072,
++ * 11008 at 8160x6144.
+  */
+ struct s5kjn1_clk_cfg {
+ 	unsigned long mclk;		/* Hz */
+@@ -93,13 +109,22 @@ struct s5kjn1_clk_cfg {
+ static const u32 s5kjn1_hts_26mhz[] = { 5600, 11008 };
+ 
+ /*
+- * For bring-up: the output PLL's multiplier with a 26 MHz MCLK, should 585
+- * MHz be out of the PLL's range (Samsung's lowest is 721.5 MHz, 111). The
+- * link frequency control does not follow it. Read at each stream start.
++ * For bring-up: the output PLL's multiplier with a 26 MHz MCLK (Samsung's
++ * is 111, 721.5 MHz). The link frequency control does not follow it. Read
++ * at each stream start.
+  */
+ static unsigned int op_pll_mult;
+ module_param(op_pll_mult, uint, 0644);
+-MODULE_PARM_DESC(op_pll_mult, "the output PLL's multiplier with a 26 MHz MCLK, 0: 90 (585 MHz); for bring-up");
++MODULE_PARM_DESC(op_pll_mult, "the output PLL's multiplier with a 26 MHz MCLK, 0: 107 (695.5 MHz); for bring-up");
++
++/*
++ * The PD data is for phase-detection autofocus, which nothing here uses
++ * yet; on, its packets reach a receiver that does not sort virtual
++ * channels as image lines. Read at each stream start.
++ */
++static bool pd_data;
++module_param(pd_data, bool, 0644);
++MODULE_PARM_DESC(pd_data, "send the phase-detection data (on virtual channel 1) where the mode's table has it (default off)");
+ 
+ static const struct s5kjn1_clk_cfg s5kjn1_clk_cfgs[] = {
+ 	{
+@@ -110,8 +135,8 @@ static const struct s5kjn1_clk_cfg s5kjn1_clk_cfgs[] = {
+ 		.mclk = S5KJN1_MCLK_FREQ_26MHZ,
+ 		.extclk = 0x1a00,
+ 		.pll_mult = 129,
+-		.op_pll_mult = 90,
+-		.link_freq = S5KJN1_LINK_FREQ_585MHZ,
++		.op_pll_mult = 107,
++		.link_freq = S5KJN1_LINK_FREQ_695_5MHZ,
+ 		.pixel_rate = 559 * HZ_PER_MHZ,
+ 		.hts = s5kjn1_hts_26mhz,
+ 	},
+@@ -964,6 +989,7 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
+ 	u32 hts = s5kjn1_hts(s5kjn1, s5kjn1->mode);
+ 	u16 op_mult = cfg->op_pll_mult;
+ 	u64 link = cfg->link_freq;
++	bool pd = READ_ONCE(pd_data);
+ 	int ret;
+ 
+ 	if (cfg->extclk && READ_ONCE(op_pll_mult)) {
+@@ -1013,6 +1039,14 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
+ 	}
+ 	if (hts != s5kjn1->mode->hts)
+ 		cci_write(s5kjn1->regmap, S5KJN1_REG_HTS, hts, &ret);
++	if (!pd) {
++		cci_write(s5kjn1->regmap, S5KJN1_REG_PD_CTRL0,
++			  S5KJN1_PD_CTRL0_OFF, &ret);
++		cci_write(s5kjn1->regmap, S5KJN1_REG_PD_CTRL1,
++			  S5KJN1_PD_CTRL1_OFF, &ret);
++		cci_write(s5kjn1->regmap, S5KJN1_REG_PD_CTRL2,
++			  S5KJN1_PD_CTRL2_OFF, &ret);
++	}
+ 	if (ret)
+ 		goto error;
+ 
+@@ -1024,9 +1058,10 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
+ 		goto error;
+ 
+ 	dev_info(s5kjn1->dev,
+-		 "streaming %ux%u RAW10, %u pixel clocks a line, %u lines a frame, link %llu Hz\n",
++		 "streaming %ux%u RAW10, %u pixel clocks a line, %u lines a frame, link %llu Hz, PD data %s\n",
+ 		 s5kjn1->mode->width, s5kjn1->mode->height, hts,
+-		 s5kjn1->mode->height + s5kjn1->vblank->val, link);
++		 s5kjn1->mode->height + s5kjn1->vblank->val, link,
++		 pd ? "on" : "off");
+ 
+ 	return 0;
+ 
+-- 
+2.53.0
+

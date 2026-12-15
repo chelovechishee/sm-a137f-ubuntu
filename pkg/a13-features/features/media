@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-media
+X-A13-RAM: 200
+X-A13-Background: no
+X-A13-Estimate: 3 10
+Description: Music and video (optional feature)
+ A video player and a music player for the files on the phone.

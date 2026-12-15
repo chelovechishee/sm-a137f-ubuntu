@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.a13.GpuTop
+Exec=/bin/false
+User=root
+SystemdService=a13-gpu-top.service

@@ -1,0 +1,30 @@
+# Wi-Fi associated but no traffic (2026-12-02: the LAN's ARP requests went
+# unanswered for 30+ minutes while wlan0 stayed connected): a13-wifi-watchdog
+# checks the gateway's ARP reply and the driver's group frame counters every
+# 30 s and, after 2 min of failure, makes the connection again, then turns
+# Wi-Fi off and on. Settings: /etc/default/a13-wifi-watchdog. Snapshots of
+# the state before each step: /var/log/a13-wifi/stall-*.txt.
+[Unit]
+Description=Wi-Fi watchdog: connected but no traffic
+After=NetworkManager.service a13-wifi-mainline.service
+Wants=NetworkManager.service
+ConditionPathExists=/usr/sbin/a13-wifi-snapshot
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/a13-wifi-watchdog
+ExecStart=/usr/sbin/a13-wifi-watchdog
+Restart=on-failure
+RestartSec=30
+Nice=10
+StateDirectory=a13-wifi-watchdog
+LogsDirectory=a13-wifi
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryMax=64M
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

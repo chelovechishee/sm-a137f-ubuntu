@@ -1,0 +1,125 @@
+Description: Clocks for the SM-A137F: weekday chips, a short toast, no toast
+ while ringing, a shorter dialog title, «Отмена»
+ - ru (pkg/gnome-clocks/po-a13/ru.po): the repeat chips say «Пн Вт Ср Чт Пт Сб Вс» (single letters
+   «П В С Ч П С В» were ambiguous); "New Alarm" is «Новый будильник»
+   («Создать будильник» was clipped in the dialog header at 140 %).
+ - ru (pkg/gnome-clocks/po-a13/ru.po) (+a13.2): "_Cancel" is «_Отмена» (was «_Отменить»), the same word
+   as the file chooser's, and shorter, so «Новый будильник» has more room
+   between the dialog's buttons in portrait.
+ - The "Alarm set for … from now" toast uses ngettext for less than an hour,
+   so Russian gets the plural forms right. ru (+a13.2) is the shorter
+   «Будильник через 1 минуту / 2 минуты / 5 минут». Longer spans keep ICU's
+   single unit, «Будильник через %s»: «через 2 часа», «через 1 день»; for
+   hours and days the nominative ICU gives is also the accusative.
+ - No such toast while an alarm rings: a pending toast is dismissed when an
+   alarm starts ringing, and stop/snooze (which move the ring time) do not
+   raise a new one over the ringing screen.
+ - The text domain is gnome-clocks-a13: Ubuntu's language pack ships
+   gnome-clocks.mo in /usr/share/locale-langpack, which gettext reads first,
+   so a changed ru.po under the old name would never be seen. The Russian
+   of these changes is pkg/gnome-clocks/po-a13/ru.po, merged into po/ru.po
+   by the build.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-11-30
+
+diff -ruN gnome-clocks.orig/meson.build gnome-clocks/meson.build
+--- a/meson.build	2026-03-11 19:57:07.000000000 +0000
++++ b/meson.build	2026-11-30 12:20:59.355802795 +0000
+@@ -60,7 +60,8 @@
+ conf.set_quoted('PACKAGE_VERSION', meson.project_version())
+ conf.set_quoted('PROFILE', profile)
+ conf.set_quoted('VERSION', meson.project_version())
+-conf.set_quoted('GETTEXT_PACKAGE', meson.project_name())
++# a13: our own text domain, see po/meson.build
++conf.set_quoted('GETTEXT_PACKAGE', meson.project_name() + '-a13')
+ conf.set_quoted('DATADIR', get_option('prefix') / get_option('datadir'))
+ conf.set_quoted('GNOMELOCALEDIR', get_option('prefix') / get_option('localedir'))
+ if have_first_weekday
+diff -ruN gnome-clocks.orig/po/meson.build gnome-clocks/po/meson.build
+--- a/po/meson.build	2026-03-11 19:57:07.000000000 +0000
++++ b/po/meson.build	2026-11-30 12:20:59.355927505 +0000
+@@ -1,2 +1,6 @@
+-i18n.gettext(meson.project_name(), preset: 'glib',
++# a13: the catalogue is gnome-clocks-a13.mo. Ubuntu's language packs ship
++# gnome-clocks.mo in /usr/share/locale-langpack, which gettext reads before
++# /usr/share/locale, so the changes in ru.po would never be seen under the
++# old name.
++i18n.gettext(meson.project_name() + '-a13', preset: 'glib',
+              args: [ '--keyword=X-Geoclue-Reason' ])
+diff -ruN gnome-clocks.orig/src/alarm-face.vala gnome-clocks/src/alarm-face.vala
+--- a/src/alarm-face.vala	2026-03-11 19:57:07.000000000 +0000
++++ b/src/alarm-face.vala	2026-11-30 12:19:45.623219396 +0000
+@@ -113,6 +113,8 @@
+                 var a = (Item)i;
+                 if (a.tick ()) {
+                     if (a.state == Item.State.RINGING) {
++                        // a13: no "Alarm set for…" toast over the ringing alarm
++                        dismiss_ring_time_toast ();
+                         ring (a);
+                     }
+                 }
+@@ -138,8 +140,21 @@
+         settings.set_value ("alarms", alarms.serialize ());
+     }
+ 
++    private void dismiss_ring_time_toast () {
++        if (ring_time_toast != null) {
++            ring_time_toast_alarm = null;
++            ring_time_toast.dismiss ();
++        }
++    }
++
++    private bool any_ringing () {
++        return alarms.find ((i) => ((Item) i).state == Item.State.RINGING) != null;
++    }
++
+     private void show_ring_time_toast (Item alarm) {
+-        if (alarm.ring_time == null) {
++        // a13: stopping or snoozing changes the ring time while the alarm
++        // still rings; the ringing screen gets no toast
++        if (alarm.ring_time == null || any_ringing ()) {
+             return;
+         }
+ 
+@@ -147,14 +162,26 @@
+         var now = new GLib.DateTime.now ();
+         // Round the time left up to the next minute.
+         var time_left = Utils.ceil_time_span (alarm.ring_time.difference (now), GLib.TimeSpan.MINUTE);
+-        var time_left_string = Utils.format_time_span (time_left, false);
++        string title;
++        if (time_left < GLib.TimeSpan.HOUR) {
++            // a13: the minutes with the plural forms of the language (ru:
++            // «на 1 минуту», «на 2 минуты», «на 5 минут»); the unit name that
++            // format_time_span gives is the nominative «1 минута»
++            var minutes = (ulong) (time_left / GLib.TimeSpan.MINUTE);
++            title = ngettext ("Alarm set for %lu minute from now",
++                              "Alarm set for %lu minutes from now",
++                              minutes).printf (minutes);
++        } else {
++            var time_left_string = Utils.format_time_span (time_left, false);
++            title = _("Alarm set for %s from now").printf (time_left_string);
++        }
+         if (ring_time_toast == null) {
+             ring_time_toast = new Adw.Toast ("");
+         } else {
+             ring_time_toast.dismiss ();
+         }
+ 
+-        ring_time_toast.set_title (_("Alarm set for %s from now").printf (time_left_string));
++        ring_time_toast.set_title (title);
+         ring_time_toast_alarm = alarm;
+ 
+         ulong handler_id1 = 0;
+diff -ruN gnome-clocks.orig/src/meson.build gnome-clocks/src/meson.build
+--- a/src/meson.build	2026-03-11 19:57:07.000000000 +0000
++++ b/src/meson.build	2026-11-30 12:20:59.355879095 +0000
+@@ -3,7 +3,7 @@
+ clocks_c_args = [
+   '-DGWEATHER_I_KNOW_THIS_IS_UNSTABLE',
+   '-DGNOME_DESKTOP_USE_UNSTABLE_API',
+-  '-DGETTEXT_PACKAGE="@0@"'.format(meson.project_name()),
++  '-DGETTEXT_PACKAGE="@0@-a13"'.format(meson.project_name()),
+ ]
+ 
+ clocks_c = static_library(

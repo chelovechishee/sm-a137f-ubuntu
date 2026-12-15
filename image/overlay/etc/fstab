@@ -1,0 +1,11 @@
+# the root: userdata, made by image/build-rootfs.sh, grown to the whole
+# partition by systemd at boot. boot/initramfs hands it over read-only:
+# systemd-fsck-root checks it (fsck.repair=yes on the kernel command line,
+# mainline/make-boot.sh), then systemd-remount-fs makes it read-write with
+# these options. An ext4 error makes it read-only rather than go on
+# writing to a damaged file system
+LABEL=a13root	/	ext4	defaults,noatime,errors=remount-ro,x-systemd.growfs	0	1
+# the phone's calibration data (Wi-Fi, modem): read-only, Android owns it.
+# The partition itself is read-only too (udev, 61-a13-partitions.rules):
+# noload, so a journal left to replay is never written back
+PARTLABEL=nvdata	/nvdata	ext4	ro,nodev,nosuid,noexec,noload	0	0

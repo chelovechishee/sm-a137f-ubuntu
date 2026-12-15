@@ -1,0 +1,5 @@
+# a13-callaudio, in place of callaudiod (a13-callaudio.service)
+[D-BUS Service]
+Name=org.mobian_project.CallAudio
+Exec=/usr/bin/a13-callaudio
+SystemdService=a13-callaudio.service

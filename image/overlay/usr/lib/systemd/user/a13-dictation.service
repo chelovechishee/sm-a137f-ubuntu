@@ -1,0 +1,22 @@
+[Unit]
+Description=Voice typing for the on-screen keyboard (org.a13.Dictation)
+# Started by D-Bus activation on the first tap of the keyboard's microphone
+# key (never enabled); it exits by itself a minute after the last utterance
+# (dictation_idle_exit_s in /etc/a13-assistant.conf), the model with it.
+
+[Service]
+Type=dbus
+BusName=org.a13.Dictation
+ExecStart=/usr/libexec/a13-dictation
+Restart=on-failure
+RestartSec=2
+# the a13-asr helper with a small speech model (4-bit): about 400 MB resident for a short
+# phrase (phone bench 11-27), 600 MB for the 30 s cap (PC, 12-09); the
+# service with Python and GStreamer about 40 MB more
+MemoryHigh=800M
+MemoryMax=900M
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "maps" of the release image: one package a13-feature-maps of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-maps), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# GNOME Maps +a13 (pkg/gnome-maps), ~15 MB
+gnome-maps
+/etc/apt/preferences.d/a13-maps.pref
+# The phone's GPS for GeoClue (a13-location, its socket and GeoClue's
+# settings) stays in the base image: the first run's automatic time zone,
+# Clocks and Compass use it, and it costs nothing until an app asks.

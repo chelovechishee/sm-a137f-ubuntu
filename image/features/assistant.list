@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "assistant" of the release image: one package a13-feature-assistant of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-assistant), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# The assistant (llama-server and the app; pkg/assistant/build.sh): no model.
+# No model ships: the person adds a GGUF or uses an online API, and a speech
+# model of their own (Settings > Extras > Speech recognition).
+/usr/bin/a13-assistant
+/usr/lib/a13-assistant
+/usr/share/a13-assistant
+/usr/share/applications/org.a13.Assistant.desktop
+/usr/share/dbus-1/services/org.a13.Assistant.service
+/usr/lib/systemd/user/a13-assistant.service
+/usr/share/icons/hicolor/scalable/apps/org.a13.Assistant.svg
+/etc/a13-assistant.conf
+# a13-asr and whisper-cli live in /usr/lib/a13-assistant today: the
+# feature voice needs a13-asr too (one of the two packages must carry it)
+# postinst: python3 -m compileall -q /usr/lib/a13-assistant/py

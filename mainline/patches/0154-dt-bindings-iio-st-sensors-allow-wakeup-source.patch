@@ -1,0 +1,32 @@
+From 751b4683f101d63d65b8ca4fe4c0d712d2a4ddbd Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 21:43:30 +0000
+Subject: [PATCH 154/174] dt-bindings: iio: st-sensors: allow wakeup-source
+
+A sensor whose interrupt carries motion or tilt events (the LIS2DS12's
+INT1) can wake the system with them. Allow the standard property.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/iio/st,st-sensors.yaml | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/st,st-sensors.yaml b/Documentation/devicetree/bindings/iio/st,st-sensors.yaml
+index a1a958215..66fe4455b 100644
+--- a/Documentation/devicetree/bindings/iio/st,st-sensors.yaml
++++ b/Documentation/devicetree/bindings/iio/st,st-sensors.yaml
+@@ -126,6 +126,11 @@ properties:
+   mount-matrix:
+     description: an optional 3x3 mounting rotation matrix.
+ 
++  wakeup-source:
++    type: boolean
++    description: the sensor's interrupt line wakes the system from sleep
++      for the sensor's events (motion, tilt), where the sensor has them.
++
+ allOf:
+   - if:
+       properties:
+-- 
+2.53.0
+

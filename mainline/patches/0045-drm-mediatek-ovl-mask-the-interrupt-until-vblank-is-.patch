@@ -1,0 +1,42 @@
+From 975dd9cde22bf621c6a0dbae3c5790ef3de6cea9 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 45/84] drm/mediatek: ovl: mask the interrupt until vblank is
+ on
+
+A bootloader that keeps its splash on screen may leave the OVL's frame
+done interrupt enabled, as the MT6768's LK does. The handler calls the
+vblank callback of a crtc that is only created, and given its state,
+once all the components are bound: an interrupt in between oopsed now
+and then at boot. Mask and clear it at probe; DRM unmasks it when it
+turns vblank on (mtk_ovl_enable_vblank()), as RDMA does it already.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_disp_ovl.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+index 97a899e4b..057f5d8c2 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -640,6 +640,16 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
+ 	priv->data = of_device_get_match_data(dev);
+ 	platform_set_drvdata(pdev, priv);
+ 
++	/*
++	 * A bootloader that keeps its splash on screen may leave the frame
++	 * done interrupt enabled. The callback this handler calls belongs to
++	 * a crtc that is only created, and given its state, after all the
++	 * components are bound, so the interrupt stays masked until DRM
++	 * turns vblank on (mtk_ovl_enable_vblank()), as RDMA does it.
++	 */
++	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
++	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
++
+ 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
+ 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
+ 	if (ret < 0)
+-- 
+2.53.0
+

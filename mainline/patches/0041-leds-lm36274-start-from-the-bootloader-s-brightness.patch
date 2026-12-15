@@ -1,0 +1,71 @@
+From 820034ad5953b9bd9c252b73a2049aaa3f47a0e3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 41/84] leds: lm36274: start from the bootloader's brightness
+
+A bootloader that lit the panel leaves the backlight on. The LED started
+at brightness 0, so the first update of a backlight driven by it
+(led-backlight) switched the panel dark. Read the brightness back at
+probe when the backlight is enabled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/leds/leds-lm36274.c | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/drivers/leds/leds-lm36274.c b/drivers/leds/leds-lm36274.c
+index 7fd8365c2..1f8cd4ecf 100644
+--- a/drivers/leds/leds-lm36274.c
++++ b/drivers/leds/leds-lm36274.c
+@@ -48,6 +48,34 @@ static int lm36274_brightness_set(struct led_classdev *led_cdev,
+ 	return ti_lmu_common_set_brightness(&chip->lmu_data, brt_val);
+ }
+ 
++/*
++ * A bootloader that lit the panel leaves the backlight on: start from its
++ * brightness, which a backlight driven by this LED then keeps until told
++ * otherwise, rather than from zero.
++ */
++static int lm36274_read_brightness(struct lm36274 *chip)
++{
++	unsigned int en, lsb, msb;
++	int ret;
++
++	ret = regmap_read(chip->regmap, LM36274_REG_BL_EN, &en);
++	if (ret || !(en & LM36274_BL_EN))
++		return ret;
++
++	ret = regmap_read(chip->regmap, LM36274_REG_BRT_LSB, &lsb);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(chip->regmap, LM36274_REG_BRT_MSB, &msb);
++	if (ret)
++		return ret;
++
++	chip->led_dev.brightness = msb << LMU_11BIT_MSB_SHIFT |
++				   (lsb & LMU_11BIT_LSB_MASK);
++
++	return 0;
++}
++
+ static int lm36274_init(struct lm36274 *chip)
+ {
+ 	int enable_val = 0;
+@@ -125,6 +153,13 @@ static int lm36274_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	ret = lm36274_read_brightness(chip);
++	if (ret) {
++		fwnode_handle_put(init_data.fwnode);
++		dev_err(chip->dev, "Failed to read the brightness\n");
++		return ret;
++	}
++
+ 	ret = lm36274_init(chip);
+ 	if (ret) {
+ 		fwnode_handle_put(init_data.fwnode);
+-- 
+2.53.0
+

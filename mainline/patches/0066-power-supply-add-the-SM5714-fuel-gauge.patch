@@ -1,0 +1,1362 @@
+From de9b514f61fcc64d7e6f04d1085ea3f984fb65aa Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 66/84] power: supply: add the SM5714 fuel gauge
+
+The SM5714's fuel gauge: the battery's charge, voltage, current and
+temperature as a power supply. The gauge keeps its results in an
+internal SRAM, read a word at a time through an address and a data
+register; its battery model is set up by the bootloader and kept while
+the battery is connected, and only read here. Whether the battery
+charges comes from the charger that supplies it. The battery's
+temperature is a thermal sensor too, for a zone with the battery's
+limits.
+
+The charge limit user space asks for is kept here for the charger to
+follow. An empty battery powers the phone off in order, before the
+battery's protection cuts it (three looks in a row, 2 s apart, that
+agree); the gauge's low-voltage alert (3.40 V) wakes the phone from
+sleep for that look.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/battery/fuelgauge/sm5714_fuelgauge/sm5714_fuelgauge.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig             |   10 +
+ drivers/power/supply/Makefile            |    1 +
+ drivers/power/supply/sm5714_fuel_gauge.c | 1296 ++++++++++++++++++++++
+ 3 files changed, 1307 insertions(+)
+ create mode 100644 drivers/power/supply/sm5714_fuel_gauge.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 5436087d6..e89cb4f5b 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1211,4 +1211,14 @@ config CHARGER_SM5714
+ 	  Mitus SM5714 (found in the Samsung Galaxy A13 SM-A137F): whether
+ 	  a cable is in and the battery charges, and the limits set.
+ 
++config BATTERY_SM5714
++	tristate "Silicon Mitus SM5714 fuel gauge"
++	depends on I2C
++	depends on THERMAL || !THERMAL
++	select REGMAP_I2C
++	help
++	  Say Y here to report the battery's charge, voltage, current and
++	  temperature as measured by the fuel gauge of the Silicon Mitus
++	  SM5714.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 07aa07546..19138847e 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -136,3 +136,4 @@ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
+ obj-$(CONFIG_CHARGER_SM5714)	+= sm5714_charger.o
++obj-$(CONFIG_BATTERY_SM5714)	+= sm5714_fuel_gauge.o
+diff --git a/drivers/power/supply/sm5714_fuel_gauge.c b/drivers/power/supply/sm5714_fuel_gauge.c
+new file mode 100644
+index 000000000..73d6848f8
+--- /dev/null
++++ b/drivers/power/supply/sm5714_fuel_gauge.c
+@@ -0,0 +1,1296 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The fuel gauge of the Silicon Mitus SM5714: the battery's charge, voltage,
++ * current and temperature, as a power supply.
++ *
++ * The gauge keeps its results in an internal SRAM, read a word at a time
++ * through an address and a data register. Its model of the battery is set
++ * up by the bootloader and kept as long as the battery is connected; this
++ * driver only reads it. Whether the battery charges comes from the charger
++ * that supplies it. The battery's temperature is also a thermal sensor,
++ * for a thermal zone with the battery's limits.
++ *
++ * Besides that:
++ * - the charge limit user space asks for (charge_control_start/end_threshold)
++ *   is kept here, for the charger to follow;
++ * - an empty battery powers the phone off in an orderly way, before the
++ *   battery's own protection cuts it: three looks in a row, 2 s apart, that
++ *   agree;
++ * - the gauge's low-voltage alert (3.40 V) wakes the phone from sleep for
++ *   that look.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/pm_wakeup.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/reboot.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
++
++#define SM5714_FG_DEVICE_ID		0x00
++/* cleared by reading, while the mask's lock bit is set */
++#define SM5714_FG_INTFG			0x02
++#define  SM5714_FG_INT_VL		BIT(0)
++#define SM5714_FG_STATUS		0x03
++/* the voltage is below the alert (and not yet back above its hysteresis) */
++#define  SM5714_FG_STATUS_VL		BIT(0)
++#define SM5714_FG_INTFG_MASK		0x04
++/* 1 masks; the low voltage is bit 0, the others are not used here */
++#define  SM5714_FG_INTMASK_ALL		GENMASK(3, 0)
++#define  SM5714_FG_INTMASK_LOCK		BIT(7)
++#define SM5714_FG_SYSTEM_STATUS		0x10
++/* the battery is not what the gauge measures (a test jig powers the phone) */
++#define  SM5714_FG_SYSTEM_JIG		BIT(15)
++#define SM5714_FG_AUX_STAT		0x22
++/* the current is measured on the coarse range: 2.5 times the step */
++#define  SM5714_FG_AUX_COARSE		BIT(10)
++#define SM5714_FG_SRAM_RADDR		0x8c
++#define SM5714_FG_SRAM_RDATA		0x8d
++#define SM5714_FG_SRAM_WADDR		0x8e
++#define SM5714_FG_SRAM_WDATA		0x8f
++
++/* words of the SRAM */
++#define SM5714_FG_SOC			0x00	/* 1/256 % */
++#define SM5714_FG_OCV			0x01	/* 1/2048 V */
++#define SM5714_FG_VBAT			0x03	/* 2.7 V + 1/10.9 mV, sign and magnitude */
++#define SM5714_FG_CURRENT		0x05	/* 1/2.044 mA, sign and magnitude */
++#define SM5714_FG_TEMPERATURE		0x07	/* sign and magnitude */
++#define SM5714_FG_VBAT_AVG		0x08
++#define SM5714_FG_CURRENT_AVG		0x09
++/* the low-voltage alert: on the VBAT scale; its hysteresis: 1/10.9 mV */
++#define SM5714_FG_INTR_VL		0x80
++#define SM5714_FG_INTR_VL_HYS		0x81
++
++/* the charge changes slowly: how often to look; near empty, more often */
++#define SM5714_FG_POLL			(30 * HZ)
++#define SM5714_FG_POLL_FAST		(2 * HZ)
++
++/* the A13's battery, when the device tree does not say */
++#define SM5714_FG_DEFAULT_FULL_UAH	5000000
++#define SM5714_FG_DEFAULT_FULL_UWH	19300000
++
++/*
++ * Empty: on the battery (no cable, or the cable gives less than the phone
++ * takes) with the averaged voltage below 3.50 V, and then the rested
++ * voltage below 3.40 V (0.7 % on the battery's curve), or the charge at
++ * 1 % with a rested voltage that agrees, or the averaged voltage below
++ * 3.30 V (when cold, a sag that deep counts only near empty). Three looks
++ * in a row, so a single odd reading does not power the phone off.
++ */
++#define SM5714_FG_DISCHARGE_UA		(-100000)
++#define SM5714_FG_LOW_UV		3500000
++#define SM5714_FG_EMPTY_OCV_UV		3400000
++#define SM5714_FG_EMPTY_SOC		1
++#define SM5714_FG_EMPTY_SOC_OCV_UV	3550000
++#define SM5714_FG_EMPTY_VBAT_UV		3300000
++#define SM5714_FG_COLD			100	/* 0.1 C */
++#define SM5714_FG_COLD_SOC		5
++/* below this, a voltage is the gauge's fault rather than the battery's */
++#define SM5714_FG_PLAUSIBLE_UV		2800000
++#define SM5714_FG_EMPTY_LOOKS		3
++/* until the power-off is forced */
++#define SM5714_FG_POWEROFF_MS		10000
++
++/*
++ * The alert: below 3.40 V the gauge raises its interrupt (once; it is
++ * masked then). It is armed again once the battery is back above 3.45 V,
++ * and before every sleep if the voltage is not below it right then.
++ */
++#define SM5714_FG_ALERT_UV		3400000
++#define SM5714_FG_ALERT_HYS_UV		50000
++#define SM5714_FG_REARM_UV		3450000
++/* the bootloader's alert, if the SRAM word is what it is thought to be */
++#define SM5714_FG_ALERT_OLD_MIN_UV	2900000
++#define SM5714_FG_ALERT_OLD_MAX_UV	3700000
++/* more alerts than this in 30 min: before a sleep, only from 3.45 V */
++#define SM5714_FG_ALERT_LOOP		3
++#define SM5714_FG_ALERT_LOOP_S		(30 * 60)
++
++/*
++ * The interrupt line is the whole chip's. If it stays active with nothing
++ * from the gauge (20 times within a second), it is turned off, and tried
++ * again 10 min later, three times at most.
++ */
++#define SM5714_FG_STORM_COUNT		20
++#define SM5714_FG_STORM_RETRY		(10 * 60 * HZ)
++#define SM5714_FG_STORM_MAX		3
++/* how many of the other parts' interrupts to log */
++#define SM5714_FG_OTHER_LOG		5
++
++/* the charger and the USB switch, for what raised the line */
++#define SM5714_CHG_ADDR			0x49
++#define SM5714_CHG_INT_SOURCE		0x00
++#define  SM5714_INT_SOURCE_MUIC		BIT(0)
++#define  SM5714_INT_SOURCE_CHG		BIT(1)
++#define  SM5714_INT_SOURCE_FG		BIT(2)
++#define  SM5714_INT_SOURCE_ALL		GENMASK(2, 0)
++#define SM5714_CHG_INT1			0x01
++#define SM5714_CHG_INTMSK1		0x07
++#define SM5714_CHG_NUM_INT		5
++#define SM5714_MUIC_ADDR		0x25
++#define SM5714_MUIC_INT1		0x01
++#define SM5714_MUIC_INTMASK1		0x03
++#define SM5714_MUIC_NUM_INT		2
++/*
++ * What the charger's driver leaves open, with its own handler on the line:
++ * the charger's VBUS (INT1 bits 0-1), the USB switch's detection and
++ * detach (INT1 bits 0, 1, 4)
++ */
++static const u8 sm5714_chg_open[SM5714_CHG_NUM_INT] = { 0x03 };
++static const u8 sm5714_muic_open[SM5714_MUIC_NUM_INT] = { 0x13 };
++
++/* debugfs empty_test: what the empty logic sees instead of the gauge */
++enum sm5714_fg_empty_test {
++	SM5714_FG_TEST_OFF,
++	SM5714_FG_TEST_DRY,	/* logs that it would power off */
++	SM5714_FG_TEST_REAL,	/* powers off */
++};
++
++struct sm5714_fg_sample {
++	int capacity;		/* % */
++	int vbat_uv, vavg_uv, ocv_uv;
++	int iavg_ua;
++	int temp;		/* 0.1 C */
++	bool online, online_known;
++};
++
++struct sm5714_fg {
++	struct device *dev;
++	struct regmap *regmap;
++	struct i2c_adapter *adapter;
++	struct mutex sram_lock;		/* the address and data registers in pairs */
++	struct power_supply *psy;
++	struct delayed_work poll;
++	int last_capacity;
++	/* the charge limit, for the charger */
++	int start, end;
++
++	/* the state below, the interrupt mask, the alert */
++	struct mutex lock;
++	bool stopping;
++	unsigned int empty_looks;
++	bool powering_off;
++	int empty_test;
++	/* the alert and its interrupt */
++	int irq;
++	bool alert_ok, irq_requested, armed, wake_capable, wake_set;
++	bool awake_held;
++	unsigned int intmask;
++	int old_alert_uv, old_hys_uv;
++	unsigned int alerts;
++	unsigned int loop_alerts;
++	time64_t loop_start;
++	/* the storm guard */
++	unsigned int irq_none;
++	unsigned long irq_window;
++	bool storm;
++	unsigned int storms;
++	unsigned long storm_at;
++	/* the rest of the chip on the line */
++	int last_source;
++	unsigned int others, other_logged;
++	bool chg_masks_checked, muic_masks_checked;
++};
++
++static const struct regmap_config sm5714_fg_regmap = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.val_format_endian = REGMAP_ENDIAN_LITTLE,
++	.max_register = 0xff,
++};
++
++static int sm5714_fg_sram(struct sm5714_fg *fg, unsigned int addr,
++			  unsigned int *val)
++{
++	int ret;
++
++	mutex_lock(&fg->sram_lock);
++	ret = regmap_write(fg->regmap, SM5714_FG_SRAM_RADDR, addr);
++	if (!ret)
++		ret = regmap_read(fg->regmap, SM5714_FG_SRAM_RDATA, val);
++	mutex_unlock(&fg->sram_lock);
++
++	return ret;
++}
++
++static int sm5714_fg_sram_write(struct sm5714_fg *fg, unsigned int addr,
++				unsigned int val)
++{
++	int ret;
++
++	mutex_lock(&fg->sram_lock);
++	ret = regmap_write(fg->regmap, SM5714_FG_SRAM_WADDR, addr);
++	if (!ret)
++		ret = regmap_write(fg->regmap, SM5714_FG_SRAM_WDATA, val);
++	mutex_unlock(&fg->sram_lock);
++
++	return ret;
++}
++
++static int sm5714_fg_raw_soc(struct sm5714_fg *fg, unsigned int *raw)
++{
++	int ret;
++
++	ret = sm5714_fg_sram(fg, SM5714_FG_SOC, raw);
++	if (!ret)
++		*raw = min(*raw, 100U * 256);
++
++	return ret;
++}
++
++static int sm5714_fg_capacity(struct sm5714_fg *fg, int *percent)
++{
++	unsigned int raw;
++	int ret;
++
++	ret = sm5714_fg_raw_soc(fg, &raw);
++	if (ret)
++		return ret;
++	*percent = DIV_ROUND_CLOSEST(raw, 256);
++
++	return 0;
++}
++
++/* 10/109 mV a step around 2.7 V, sign and magnitude */
++static int sm5714_fg_raw_to_uv(unsigned int raw)
++{
++	int mag = (raw & 0x7fff) * 10000 / 109;
++
++	return 2700000 + (raw & 0x8000 ? -mag : mag);
++}
++
++static unsigned int sm5714_fg_uv_to_raw(int uv)
++{
++	return (uv - 2700000) / 1000 * 109 / 10;
++}
++
++static int sm5714_fg_voltage(struct sm5714_fg *fg, unsigned int addr, int *uv)
++{
++	unsigned int raw;
++	int ret;
++
++	ret = sm5714_fg_sram(fg, addr, &raw);
++	if (!ret)
++		*uv = sm5714_fg_raw_to_uv(raw);
++
++	return ret;
++}
++
++static int sm5714_fg_current(struct sm5714_fg *fg, unsigned int addr, int *ua)
++{
++	unsigned int raw, sys, aux;
++	int ret;
++
++	ret = sm5714_fg_sram(fg, addr, &raw);
++	if (!ret)
++		ret = regmap_read(fg->regmap, SM5714_FG_SYSTEM_STATUS, &sys);
++	if (!ret)
++		ret = regmap_read(fg->regmap, SM5714_FG_AUX_STAT, &aux);
++	if (ret)
++		return ret;
++
++	if (sys & SM5714_FG_SYSTEM_JIG) {
++		*ua = 0;
++		return 0;
++	}
++	/* 1/2.044 mA a step; positive while charging */
++	*ua = div_u64((u64)(raw & 0x7fff) * 1000000, 2044);
++	if (aux & SM5714_FG_AUX_COARSE)
++		*ua = *ua * 5 / 2;
++	if (raw & 0x8000)
++		*ua = -*ua;
++
++	return 0;
++}
++
++/*
++ * The battery's power, uW, positive while charging. Without it UPower
++ * guesses the rate from the charge's steps (which come in jumps of up to
++ * 0.05 %) and polls every few seconds for that guess.
++ */
++static int sm5714_fg_power(struct sm5714_fg *fg, unsigned int iaddr,
++			   unsigned int vaddr, int *uw)
++{
++	int ua, uv, ret;
++
++	ret = sm5714_fg_current(fg, iaddr, &ua);
++	if (!ret)
++		ret = sm5714_fg_voltage(fg, vaddr, &uv);
++	if (!ret)
++		*uw = div_s64((s64)ua * uv, 1000000);
++
++	return ret;
++}
++
++static int sm5714_fg_temp(struct sm5714_fg *fg, int *decidegrees)
++{
++	unsigned int raw;
++	int mag, ret;
++
++	ret = sm5714_fg_sram(fg, SM5714_FG_TEMPERATURE, &raw);
++	if (ret)
++		return ret;
++	/* 2989/2048/256 degrees a step */
++	mag = ((raw & 0x7fff) * 10 * 2989) >> 19;
++	*decidegrees = raw & 0x8000 ? -mag : mag;
++
++	return 0;
++}
++
++static int sm5714_fg_ocv(struct sm5714_fg *fg, int *uv)
++{
++	unsigned int raw;
++	int ret;
++
++	ret = sm5714_fg_sram(fg, SM5714_FG_OCV, &raw);
++	if (ret)
++		return ret;
++	*uv = ((u64)raw * 1000000) >> 11;
++
++	return 0;
++}
++
++static int sm5714_fg_status(struct sm5714_fg *fg, int *status)
++{
++	union power_supply_propval val;
++	int ret;
++
++	/* the charger's view: charging, full, or on the battery */
++	ret = power_supply_get_property_from_supplier(fg->psy,
++						      POWER_SUPPLY_PROP_STATUS,
++						      &val);
++	if (ret) {
++		*status = POWER_SUPPLY_STATUS_UNKNOWN;
++		return 0;
++	}
++	*status = val.intval;
++
++	return 0;
++}
++
++static int sm5714_fg_capacity_level(struct sm5714_fg *fg, int *level)
++{
++	int capacity, status, ret;
++
++	ret = sm5714_fg_capacity(fg, &capacity);
++	if (ret)
++		return ret;
++	sm5714_fg_status(fg, &status);
++
++	if (status == POWER_SUPPLY_STATUS_FULL || capacity >= 100)
++		*level = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
++	else if (capacity <= 5)
++		*level = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
++	else if (capacity <= 15)
++		*level = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
++	else
++		*level = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
++
++	return 0;
++}
++
++/* the battery's design, from the device tree's battery */
++static int sm5714_fg_full_uah(struct sm5714_fg *fg)
++{
++	const struct power_supply_battery_info *info = fg->psy->battery_info;
++
++	if (info && info->charge_full_design_uah > 0)
++		return info->charge_full_design_uah;
++	return SM5714_FG_DEFAULT_FULL_UAH;
++}
++
++static int sm5714_fg_full_uwh(struct sm5714_fg *fg)
++{
++	const struct power_supply_battery_info *info = fg->psy->battery_info;
++
++	if (info && info->energy_full_design_uwh > 0)
++		return info->energy_full_design_uwh;
++	return SM5714_FG_DEFAULT_FULL_UWH;
++}
++
++/* what is in the battery: the gauge's charge (1/256 %) of the full one */
++static int sm5714_fg_now(struct sm5714_fg *fg, int full, int *now)
++{
++	unsigned int raw;
++	int ret;
++
++	ret = sm5714_fg_raw_soc(fg, &raw);
++	if (!ret)
++		*now = div_u64((u64)full * raw, 100 * 256);
++
++	return ret;
++}
++
++static int sm5714_fg_get_property(struct power_supply *psy,
++				  enum power_supply_property psp,
++				  union power_supply_propval *val)
++{
++	struct sm5714_fg *fg = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		return sm5714_fg_status(fg, &val->intval);
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		return sm5714_fg_capacity(fg, &val->intval);
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
++		return sm5714_fg_capacity_level(fg, &val->intval);
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return sm5714_fg_voltage(fg, SM5714_FG_VBAT, &val->intval);
++	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
++		return sm5714_fg_voltage(fg, SM5714_FG_VBAT_AVG, &val->intval);
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		return sm5714_fg_ocv(fg, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		return sm5714_fg_current(fg, SM5714_FG_CURRENT, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_AVG:
++		return sm5714_fg_current(fg, SM5714_FG_CURRENT_AVG, &val->intval);
++	case POWER_SUPPLY_PROP_POWER_NOW:
++		return sm5714_fg_power(fg, SM5714_FG_CURRENT, SM5714_FG_VBAT,
++				       &val->intval);
++	case POWER_SUPPLY_PROP_POWER_AVG:
++		return sm5714_fg_power(fg, SM5714_FG_CURRENT_AVG,
++				       SM5714_FG_VBAT_AVG, &val->intval);
++	case POWER_SUPPLY_PROP_TEMP:
++		return sm5714_fg_temp(fg, &val->intval);
++	/* no wear figure from the gauge is trusted yet: full is the design */
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		val->intval = sm5714_fg_full_uah(fg);
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		return sm5714_fg_now(fg, sm5714_fg_full_uah(fg), &val->intval);
++	case POWER_SUPPLY_PROP_ENERGY_FULL:
++		val->intval = sm5714_fg_full_uwh(fg);
++		return 0;
++	case POWER_SUPPLY_PROP_ENERGY_NOW:
++		return sm5714_fg_now(fg, sm5714_fg_full_uwh(fg), &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = READ_ONCE(fg->start);
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = READ_ONCE(fg->end);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++/*
++ * The charge limit ("preserve battery health"): the charger stops at the
++ * end threshold and goes on below the start threshold (or 2 % below the
++ * end, if the start is not below it).
++ */
++static int sm5714_fg_set_property(struct power_supply *psy,
++				  enum power_supply_property psp,
++				  const union power_supply_propval *val)
++{
++	struct sm5714_fg *fg = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		if (val->intval < 0 || val->intval > 100)
++			return -EINVAL;
++		WRITE_ONCE(fg->start, val->intval);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (val->intval < 50 || val->intval > 100)
++			return -EINVAL;
++		WRITE_ONCE(fg->end, val->intval);
++		break;
++	default:
++		return -EINVAL;
++	}
++	power_supply_changed(psy);
++
++	return 0;
++}
++
++static int sm5714_fg_property_is_writeable(struct power_supply *psy,
++					   enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
++}
++
++static const enum power_supply_property sm5714_fg_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_AVG,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_AVG,
++	POWER_SUPPLY_PROP_POWER_NOW,
++	POWER_SUPPLY_PROP_POWER_AVG,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_ENERGY_FULL,
++	POWER_SUPPLY_PROP_ENERGY_NOW,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++/* the charger has news: status follows it */
++static void sm5714_fg_external_power_changed(struct power_supply *psy)
++{
++	power_supply_changed(psy);
++}
++
++static const struct power_supply_desc sm5714_fg_desc = {
++	.name = "sm5714-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = sm5714_fg_props,
++	.num_properties = ARRAY_SIZE(sm5714_fg_props),
++	.get_property = sm5714_fg_get_property,
++	.set_property = sm5714_fg_set_property,
++	.property_is_writeable = sm5714_fg_property_is_writeable,
++	.external_power_changed = sm5714_fg_external_power_changed,
++	/* the battery's zone comes from the device tree, with its trips */
++	.no_thermal = true,
++};
++
++static int sm5714_fg_tz_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct sm5714_fg *fg = thermal_zone_device_priv(tz);
++	int decidegrees, ret;
++
++	ret = sm5714_fg_temp(fg, &decidegrees);
++	if (!ret)
++		*temp = decidegrees * 100;
++
++	return ret;
++}
++
++static const struct thermal_zone_device_ops sm5714_fg_tz_ops = {
++	.get_temp = sm5714_fg_tz_get_temp,
++};
++
++/* the interrupt mask: VL armed or not (fg->lock held) */
++static int sm5714_fg_set_mask(struct sm5714_fg *fg, unsigned int mask)
++{
++	int ret;
++
++	ret = regmap_write(fg->regmap, SM5714_FG_INTFG_MASK, mask);
++	if (!ret)
++		fg->intmask = mask;
++
++	return ret;
++}
++
++static void sm5714_fg_arm(struct sm5714_fg *fg)
++{
++	if (!sm5714_fg_set_mask(fg, SM5714_FG_INTMASK_ALL & ~SM5714_FG_INT_VL))
++		fg->armed = true;
++}
++
++static void sm5714_fg_disarm(struct sm5714_fg *fg)
++{
++	if (!sm5714_fg_set_mask(fg, SM5714_FG_INTMASK_ALL))
++		fg->armed = false;
++}
++
++/* the flags, which reading clears: with the lock bit set around it */
++static int sm5714_fg_read_intfg(struct sm5714_fg *fg, unsigned int *flags)
++{
++	int ret, unlock;
++
++	ret = regmap_write(fg->regmap, SM5714_FG_INTFG_MASK,
++			   fg->intmask | SM5714_FG_INTMASK_LOCK);
++	if (ret)
++		return ret;
++	ret = regmap_read(fg->regmap, SM5714_FG_INTFG, flags);
++	unlock = regmap_write(fg->regmap, SM5714_FG_INTFG_MASK, fg->intmask);
++
++	return ret ?: unlock;
++}
++
++/*
++ * May the alert be armed now? Not while the voltage is below it (it would
++ * fire at once), and only from 3.45 V up while awake, or after a run of
++ * alerts that did not end in a power-off (fg->lock held).
++ */
++static bool sm5714_fg_may_arm(struct sm5714_fg *fg, bool sleeping)
++{
++	unsigned int status;
++	int vavg;
++
++	if (!fg->alert_ok || !fg->irq_requested || fg->storm || fg->armed ||
++	    fg->stopping)
++		return false;
++	if (regmap_read(fg->regmap, SM5714_FG_STATUS, &status) ||
++	    (status & SM5714_FG_STATUS_VL))
++		return false;
++	if (sleeping && (fg->loop_alerts < SM5714_FG_ALERT_LOOP ||
++			 ktime_get_boottime_seconds() - fg->loop_start >
++			 SM5714_FG_ALERT_LOOP_S))
++		return true;
++
++	return !sm5714_fg_voltage(fg, SM5714_FG_VBAT_AVG, &vavg) &&
++	       vavg >= SM5714_FG_REARM_UV;
++}
++
++/*
++ * The other parts of the chip on the line, at their fixed addresses: the
++ * charger (whose interrupt source register says who raised the line) and
++ * the USB switch. Their flags are cleared by reading, as the gauge's.
++ */
++static int sm5714_fg_chip_read(struct sm5714_fg *fg, u16 addr, u8 reg, u8 *val)
++{
++	union i2c_smbus_data data;
++	int ret;
++
++	ret = i2c_smbus_xfer(fg->adapter, addr, 0, I2C_SMBUS_READ, reg,
++			     I2C_SMBUS_BYTE_DATA, &data);
++	if (!ret)
++		*val = data.byte;
++
++	return ret;
++}
++
++static int sm5714_fg_chip_write(struct sm5714_fg *fg, u16 addr, u8 reg, u8 val)
++{
++	union i2c_smbus_data data = { .byte = val };
++
++	return i2c_smbus_xfer(fg->adapter, addr, 0, I2C_SMBUS_WRITE, reg,
++			      I2C_SMBUS_BYTE_DATA, &data);
++}
++
++static void sm5714_fg_chip_read_n(struct sm5714_fg *fg, u16 addr, u8 reg,
++				  u8 *val, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++)
++		if (sm5714_fg_chip_read(fg, addr, reg + i, &val[i]))
++			val[i] = 0;
++}
++
++/*
++ * The charger's or the USB switch's flags raised the line: the masks as
++ * they read now; anything open beyond what the charger's driver opens is
++ * masked again.
++ */
++static void sm5714_fg_check_masks(struct sm5714_fg *fg, u16 addr, u8 reg,
++				  int n, const u8 *open, const char *what)
++{
++	u8 mask[SM5714_CHG_NUM_INT];
++	int i;
++
++	sm5714_fg_chip_read_n(fg, addr, reg, mask, n);
++	dev_info(fg->dev, "the %s's interrupt masks: %*ph\n", what, n, mask);
++	for (i = 0; i < n; i++)
++		if ((mask[i] | open[i]) != 0xff)
++			sm5714_fg_chip_write(fg, addr, reg + i,
++					     mask[i] | (u8)~open[i]);
++}
++
++/*
++ * What raised the line, all of it cleared as Samsung's driver does: the
++ * charger's interrupt source, then the flags of each part it names (the
++ * gauge's also when it names none). Only the gauge's low voltage is used.
++ */
++static bool sm5714_fg_take_line(struct sm5714_fg *fg, bool *vl)
++{
++	u8 src = 0, chg[SM5714_CHG_NUM_INT] = {}, muic[SM5714_MUIC_NUM_INT] = {};
++	unsigned int flags = 0;
++	bool src_ok, any;
++
++	src_ok = !sm5714_fg_chip_read(fg, SM5714_CHG_ADDR,
++				      SM5714_CHG_INT_SOURCE, &src);
++	if (src & SM5714_INT_SOURCE_CHG)
++		sm5714_fg_chip_read_n(fg, SM5714_CHG_ADDR, SM5714_CHG_INT1, chg,
++				      SM5714_CHG_NUM_INT);
++	if (src & SM5714_INT_SOURCE_MUIC)
++		sm5714_fg_chip_read_n(fg, SM5714_MUIC_ADDR, SM5714_MUIC_INT1,
++				      muic, SM5714_MUIC_NUM_INT);
++	if (!src_ok || !src || (src & SM5714_INT_SOURCE_FG))
++		if (sm5714_fg_read_intfg(fg, &flags))
++			flags = 0;
++
++	*vl = flags & SM5714_FG_INT_VL;
++	any = (src & SM5714_INT_SOURCE_ALL) || (flags & SM5714_FG_INTMASK_ALL);
++	fg->last_source = src_ok ? src : -1;
++	if (*vl)
++		return true;
++
++	if (fg->other_logged < SM5714_FG_OTHER_LOG) {
++		fg->other_logged++;
++		dev_info(fg->dev,
++			 "the line: source %02x%s, charger %*ph, USB switch %*ph, gauge %04x\n",
++			 src, src_ok ? "" : " (unread)", SM5714_CHG_NUM_INT, chg,
++			 SM5714_MUIC_NUM_INT, muic, flags);
++		if ((src & SM5714_INT_SOURCE_CHG) && !fg->chg_masks_checked) {
++			fg->chg_masks_checked = true;
++			sm5714_fg_check_masks(fg, SM5714_CHG_ADDR,
++					      SM5714_CHG_INTMSK1,
++					      SM5714_CHG_NUM_INT, sm5714_chg_open,
++					      "charger");
++		}
++		if ((src & SM5714_INT_SOURCE_MUIC) && !fg->muic_masks_checked) {
++			fg->muic_masks_checked = true;
++			sm5714_fg_check_masks(fg, SM5714_MUIC_ADDR,
++					      SM5714_MUIC_INTMASK1,
++					      SM5714_MUIC_NUM_INT, sm5714_muic_open,
++					      "USB switch");
++		}
++	}
++
++	return any;
++}
++
++static irqreturn_t sm5714_fg_irq(int irq, void *data)
++{
++	struct sm5714_fg *fg = data;
++	bool handled, vl;
++	time64_t now;
++
++	guard(mutex)(&fg->lock);
++	handled = sm5714_fg_take_line(fg, &vl);
++	if (vl) {
++		fg->alerts++;
++		if (fg->armed)
++			sm5714_fg_disarm(fg);
++		now = ktime_get_boottime_seconds();
++		if (!fg->loop_alerts || now - fg->loop_start > SM5714_FG_ALERT_LOOP_S) {
++			fg->loop_start = now;
++			fg->loop_alerts = 0;
++		}
++		fg->loop_alerts++;
++		if (!fg->awake_held) {
++			pm_stay_awake(fg->dev);
++			fg->awake_held = true;
++		}
++		dev_info(fg->dev, "the battery is below %d mV: a look at it\n",
++			 SM5714_FG_ALERT_UV / 1000);
++		if (!fg->stopping)
++			mod_delayed_work(system_freezable_wq, &fg->poll, 0);
++		return IRQ_HANDLED;
++	}
++	if (handled)
++		fg->others++;
++
++	/*
++	 * Anything but the alert, too often: the line is stuck, or a part
++	 * keeps raising it
++	 */
++	if (!fg->irq_none || time_after(jiffies, fg->irq_window + HZ)) {
++		fg->irq_window = jiffies;
++		fg->irq_none = 0;
++	}
++	if (++fg->irq_none >= SM5714_FG_STORM_COUNT && !fg->storm) {
++		disable_irq_nosync(irq);
++		fg->storm = true;
++		fg->storms++;
++		fg->storm_at = jiffies;
++		dev_warn(fg->dev,
++			 "the interrupt line stays active (source %02x, %s): off%s\n",
++			 fg->last_source & 0xff,
++			 handled ? "flags cleared" : "no flags",
++			 fg->storms < SM5714_FG_STORM_MAX ? " for 10 min" : "");
++		if (!fg->stopping)
++			mod_delayed_work(system_freezable_wq, &fg->poll, 0);
++	}
++
++	return handled ? IRQ_HANDLED : IRQ_NONE;
++}
++
++/*
++ * The interrupt, once the charger's power supply answers: the charger has
++ * quietened its own interrupts and the USB switch's on the shared line by
++ * then (fg->lock not held).
++ */
++static void sm5714_fg_request_irq(struct sm5714_fg *fg)
++{
++	union power_supply_propval val;
++	int ret;
++
++	if (fg->irq <= 0 || fg->irq_requested || !fg->alert_ok)
++		return;
++	if (power_supply_get_property_from_supplier(fg->psy,
++						    POWER_SUPPLY_PROP_ONLINE,
++						    &val))
++		return;
++
++	/* shared with the charger's driver, which follows the cable on it */
++	ret = request_threaded_irq(fg->irq, NULL, sm5714_fg_irq,
++				   IRQF_SHARED | IRQF_ONESHOT |
++				   irq_get_trigger_type(fg->irq),
++				   dev_name(fg->dev), fg);
++	if (ret) {
++		dev_warn(fg->dev, "no interrupt (%d): no wake at low voltage\n",
++			 ret);
++		fg->irq = 0;
++		return;
++	}
++	guard(mutex)(&fg->lock);
++	fg->irq_requested = true;
++	if (fg->wake_capable && !dev_pm_set_wake_irq(fg->dev, fg->irq))
++		fg->wake_set = true;
++}
++
++/* the interrupt after a storm, the wakeup with it (fg->lock held) */
++static void sm5714_fg_follow_storm(struct sm5714_fg *fg)
++{
++	if (fg->storm && fg->wake_set) {
++		dev_pm_clear_wake_irq(fg->dev);
++		fg->wake_set = false;
++	}
++	if (!fg->storm || fg->storms >= SM5714_FG_STORM_MAX ||
++	    time_before(jiffies, fg->storm_at + SM5714_FG_STORM_RETRY))
++		return;
++
++	fg->storm = false;
++	fg->irq_none = 0;
++	enable_irq(fg->irq);
++	if (fg->wake_capable && !dev_pm_set_wake_irq(fg->dev, fg->irq))
++		fg->wake_set = true;
++	dev_info(fg->dev, "the interrupt line again\n");
++}
++
++static int sm5714_fg_sample(struct sm5714_fg *fg, struct sm5714_fg_sample *s)
++{
++	union power_supply_propval val;
++	int ret;
++
++	ret = sm5714_fg_capacity(fg, &s->capacity);
++	if (!ret)
++		ret = sm5714_fg_voltage(fg, SM5714_FG_VBAT, &s->vbat_uv);
++	if (!ret)
++		ret = sm5714_fg_voltage(fg, SM5714_FG_VBAT_AVG, &s->vavg_uv);
++	if (!ret)
++		ret = sm5714_fg_ocv(fg, &s->ocv_uv);
++	if (!ret)
++		ret = sm5714_fg_current(fg, SM5714_FG_CURRENT_AVG, &s->iavg_ua);
++	if (!ret)
++		ret = sm5714_fg_temp(fg, &s->temp);
++	if (ret)
++		return ret;
++
++	s->online_known = !power_supply_get_property_from_supplier(fg->psy,
++								   POWER_SUPPLY_PROP_ONLINE,
++								   &val);
++	s->online = s->online_known && val.intval;
++
++	return 0;
++}
++
++/* on the battery: no cable, or more taken than the cable gives */
++static bool sm5714_fg_discharging(const struct sm5714_fg_sample *s)
++{
++	if (!s->online_known)
++		return s->iavg_ua < 0;
++	return !s->online || s->iavg_ua < SM5714_FG_DISCHARGE_UA;
++}
++
++/* near empty: the poll looks more often */
++static bool sm5714_fg_low(const struct sm5714_fg_sample *s)
++{
++	return sm5714_fg_discharging(s) && s->vavg_uv < SM5714_FG_LOW_UV;
++}
++
++/* why this look says empty, or NULL */
++static const char *sm5714_fg_empty(const struct sm5714_fg_sample *s)
++{
++	if (!sm5714_fg_low(s) || s->vbat_uv >= SM5714_FG_LOW_UV)
++		return NULL;
++	if (s->vavg_uv < SM5714_FG_PLAUSIBLE_UV ||
++	    s->ocv_uv < SM5714_FG_PLAUSIBLE_UV)
++		return NULL;
++
++	if (s->ocv_uv < SM5714_FG_EMPTY_OCV_UV)
++		return "rested voltage";
++	if (s->capacity <= SM5714_FG_EMPTY_SOC &&
++	    s->ocv_uv < SM5714_FG_EMPTY_SOC_OCV_UV)
++		return "charge";
++	if (s->vavg_uv < SM5714_FG_EMPTY_VBAT_UV &&
++	    (s->temp >= SM5714_FG_COLD || s->capacity <= SM5714_FG_COLD_SOC))
++		return "voltage";
++
++	return NULL;
++}
++
++static void sm5714_fg_test_sample(struct sm5714_fg_sample *s)
++{
++	s->capacity = 0;
++	s->vbat_uv = 3250000;
++	s->vavg_uv = 3250000;
++	s->ocv_uv = 3350000;
++	s->iavg_ua = -300000;
++	s->online_known = true;
++	s->online = false;
++}
++
++/*
++ * Every 30 s, every 2 s near empty, at once after an alert or a wake: the
++ * charge for user space, the empty battery, the alert's arming.
++ */
++static void sm5714_fg_poll(struct work_struct *work)
++{
++	struct sm5714_fg *fg = container_of(work, struct sm5714_fg, poll.work);
++	struct sm5714_fg_sample s;
++	const char *why = NULL;
++	bool low = false, poweroff = false;
++	int ret, test;
++
++	ret = sm5714_fg_sample(fg, &s);
++	if (!ret && s.capacity != fg->last_capacity) {
++		fg->last_capacity = s.capacity;
++		power_supply_changed(fg->psy);
++	}
++
++	sm5714_fg_request_irq(fg);
++
++	mutex_lock(&fg->lock);
++	test = fg->empty_test;
++	if (test)
++		sm5714_fg_test_sample(&s);
++	if (!ret || test) {
++		low = sm5714_fg_low(&s);
++		why = sm5714_fg_empty(&s);
++	}
++
++	if (!why) {
++		fg->empty_looks = 0;
++	} else if (++fg->empty_looks >= SM5714_FG_EMPTY_LOOKS &&
++		   !fg->powering_off) {
++		dev_crit(fg->dev,
++			 "the battery is empty (%s: %d %%, %d mV, average %d mV, rested %d mV, %d mA)%s\n",
++			 why, s.capacity, s.vbat_uv / 1000, s.vavg_uv / 1000,
++			 s.ocv_uv / 1000, s.iavg_ua / 1000,
++			 test == SM5714_FG_TEST_DRY ? ": a test, no power-off" :
++			 ": power-off");
++		if (test == SM5714_FG_TEST_DRY) {
++			fg->empty_looks = 0;
++		} else {
++			fg->powering_off = true;
++			poweroff = true;
++		}
++	}
++
++	if (!ret && sm5714_fg_may_arm(fg, false))
++		sm5714_fg_arm(fg);
++	if (fg->irq_requested)
++		sm5714_fg_follow_storm(fg);
++
++	/* while the looks go on (and after an alert): no sleep until they agree */
++	if (fg->empty_looks && !fg->awake_held) {
++		pm_stay_awake(fg->dev);
++		fg->awake_held = true;
++	} else if (fg->awake_held && !fg->empty_looks && !fg->powering_off) {
++		pm_relax(fg->dev);
++		fg->awake_held = false;
++	}
++	mutex_unlock(&fg->lock);
++
++	if (poweroff)
++		hw_protection_trigger("battery empty", SM5714_FG_POWEROFF_MS);
++
++	queue_delayed_work(system_freezable_wq, &fg->poll,
++			   low || why ? SM5714_FG_POLL_FAST : SM5714_FG_POLL);
++}
++
++/*
++ * The alert: the bootloader's threshold must look like one (or the SRAM
++ * word is not what it is thought to be, and it is left alone); then 3.40 V
++ * with 50 mV of hysteresis, read back.
++ */
++static void sm5714_fg_alert_setup(struct sm5714_fg *fg)
++{
++	unsigned int old, old_hys, vl, hys, back_vl, back_hys;
++	int ret;
++
++	ret = sm5714_fg_sram(fg, SM5714_FG_INTR_VL, &old);
++	if (!ret)
++		ret = sm5714_fg_sram(fg, SM5714_FG_INTR_VL_HYS, &old_hys);
++	if (ret) {
++		dev_warn(fg->dev, "cannot read the voltage alert (%d)\n", ret);
++		return;
++	}
++	fg->old_alert_uv = sm5714_fg_raw_to_uv(old);
++	fg->old_hys_uv = (old_hys & 0x7fff) * 10000 / 109;
++	if (fg->old_alert_uv < SM5714_FG_ALERT_OLD_MIN_UV ||
++	    fg->old_alert_uv > SM5714_FG_ALERT_OLD_MAX_UV) {
++		dev_warn(fg->dev,
++			 "the voltage alert reads %04x (%d mV): not as known, left alone\n",
++			 old, fg->old_alert_uv / 1000);
++		return;
++	}
++
++	vl = sm5714_fg_uv_to_raw(SM5714_FG_ALERT_UV);
++	hys = SM5714_FG_ALERT_HYS_UV / 1000 * 109 / 10;
++	ret = sm5714_fg_sram_write(fg, SM5714_FG_INTR_VL, vl);
++	if (!ret)
++		ret = sm5714_fg_sram_write(fg, SM5714_FG_INTR_VL_HYS, hys);
++	if (!ret)
++		ret = sm5714_fg_sram(fg, SM5714_FG_INTR_VL, &back_vl);
++	if (!ret)
++		ret = sm5714_fg_sram(fg, SM5714_FG_INTR_VL_HYS, &back_hys);
++	if (ret || back_vl != vl || back_hys != hys) {
++		dev_warn(fg->dev,
++			 "the voltage alert did not take (%d: %04x %04x): the old one again\n",
++			 ret, back_vl, back_hys);
++		sm5714_fg_sram_write(fg, SM5714_FG_INTR_VL, old);
++		sm5714_fg_sram_write(fg, SM5714_FG_INTR_VL_HYS, old_hys);
++		return;
++	}
++
++	fg->alert_ok = true;
++	dev_info(fg->dev,
++		 "voltage alert at %d mV, hysteresis %d mV (was %d mV, %d mV)\n",
++		 SM5714_FG_ALERT_UV / 1000, SM5714_FG_ALERT_HYS_UV / 1000,
++		 fg->old_alert_uv / 1000, fg->old_hys_uv / 1000);
++}
++
++/*
++ * The gauge's interrupts masked (the bootloader leaves some open) and its
++ * flags cleared, before anything listens to the line.
++ */
++static void sm5714_fg_quiet_irqs(struct sm5714_fg *fg)
++{
++	unsigned int old = 0, flags;
++
++	regmap_read(fg->regmap, SM5714_FG_INTFG_MASK, &old);
++	guard(mutex)(&fg->lock);
++	if (sm5714_fg_set_mask(fg, SM5714_FG_INTMASK_ALL))
++		return;
++	if (!sm5714_fg_read_intfg(fg, &flags))
++		dev_dbg(fg->dev, "interrupt mask %04x, flags %04x\n", old, flags);
++}
++
++/* before a sleep: the alert armed, if the voltage is not below it now */
++static int sm5714_fg_suspend(struct device *dev)
++{
++	struct sm5714_fg *fg = dev_get_drvdata(dev);
++
++	guard(mutex)(&fg->lock);
++	if (sm5714_fg_may_arm(fg, true))
++		sm5714_fg_arm(fg);
++
++	return 0;
++}
++
++/* awake: a look at the battery at once */
++static int sm5714_fg_resume(struct device *dev)
++{
++	struct sm5714_fg *fg = dev_get_drvdata(dev);
++
++	mod_delayed_work(system_freezable_wq, &fg->poll, 0);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sm5714_fg_pm, sm5714_fg_suspend,
++				sm5714_fg_resume);
++
++static int sm5714_fg_test_get(void *data, u64 *val)
++{
++	struct sm5714_fg *fg = data;
++
++	guard(mutex)(&fg->lock);
++	*val = fg->empty_test;
++	return 0;
++}
++
++static int sm5714_fg_test_set(void *data, u64 val)
++{
++	struct sm5714_fg *fg = data;
++
++	if (val > SM5714_FG_TEST_REAL)
++		return -EINVAL;
++	scoped_guard(mutex, &fg->lock) {
++		fg->empty_test = val;
++		fg->empty_looks = 0;
++	}
++	mod_delayed_work(system_freezable_wq, &fg->poll, 0);
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(sm5714_fg_test_fops, sm5714_fg_test_get,
++			 sm5714_fg_test_set, "%llu\n");
++
++static int sm5714_fg_state_show(struct seq_file *m, void *unused)
++{
++	struct sm5714_fg *fg = m->private;
++
++	guard(mutex)(&fg->lock);
++	seq_printf(m, "charge limit: %d-%d %%\n", READ_ONCE(fg->start),
++		   READ_ONCE(fg->end));
++	seq_printf(m, "empty: %u looks, powering off: %d, test: %d\n",
++		   fg->empty_looks, fg->powering_off, fg->empty_test);
++	seq_printf(m, "alert: %s, %d mV (was %d mV, hysteresis %d mV)\n",
++		   fg->alert_ok ? "set" : "not set", SM5714_FG_ALERT_UV / 1000,
++		   fg->old_alert_uv / 1000, fg->old_hys_uv / 1000);
++	seq_printf(m, "interrupt: %d, requested: %d, armed: %d, wakeup: %d, mask: %04x\n",
++		   fg->irq, fg->irq_requested, fg->armed, fg->wake_set,
++		   fg->intmask);
++	seq_printf(m, "alerts: %u (%u in this run), storms: %u%s\n", fg->alerts,
++		   fg->loop_alerts, fg->storms, fg->storm ? ", off now" : "");
++	seq_printf(m, "other interrupts: %u, last source: %d\n", fg->others,
++		   fg->last_source);
++	seq_printf(m, "held awake: %d\n", fg->awake_held);
++
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(sm5714_fg_state);
++
++static void sm5714_fg_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++/*
++ * For tests, in debugfs/<i2c device>/:
++ * - state: the charge limit, the empty logic, the alert;
++ * - empty_test: 1 shows the empty logic an empty battery and logs that it
++ *   would power off; 2 powers off for real; 0 ends the test.
++ */
++static int sm5714_fg_debugfs(struct sm5714_fg *fg)
++{
++	struct dentry *dir;
++
++	dir = debugfs_create_dir(dev_name(fg->dev), NULL);
++	debugfs_create_file("state", 0400, dir, fg, &sm5714_fg_state_fops);
++	debugfs_create_file_unsafe("empty_test", 0600, dir, fg,
++				   &sm5714_fg_test_fops);
++
++	return devm_add_action_or_reset(fg->dev, sm5714_fg_debugfs_remove, dir);
++}
++
++static void sm5714_fg_stop(void *data)
++{
++	struct sm5714_fg *fg = data;
++
++	scoped_guard(mutex, &fg->lock)
++		fg->stopping = true;
++	cancel_delayed_work_sync(&fg->poll);
++	if (fg->irq_requested)
++		free_irq(fg->irq, fg);
++	cancel_delayed_work_sync(&fg->poll);
++
++	guard(mutex)(&fg->lock);
++	sm5714_fg_disarm(fg);
++	if (fg->awake_held)
++		pm_relax(fg->dev);
++	fg->awake_held = false;
++}
++
++static int sm5714_fg_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct power_supply_config cfg = {};
++	struct thermal_zone_device *tz;
++	struct sm5714_fg *fg;
++	unsigned int id;
++	int ret;
++
++	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
++	if (!fg)
++		return -ENOMEM;
++	fg->dev = dev;
++	fg->last_capacity = -1;
++	fg->start = 0;
++	fg->end = 100;
++	fg->intmask = SM5714_FG_INTMASK_ALL;
++	i2c_set_clientdata(client, fg);
++	ret = devm_mutex_init(dev, &fg->sram_lock);
++	if (ret)
++		return ret;
++	ret = devm_mutex_init(dev, &fg->lock);
++	if (ret)
++		return ret;
++
++	fg->adapter = client->adapter;
++	fg->last_source = -1;
++	fg->regmap = devm_regmap_init_i2c(client, &sm5714_fg_regmap);
++	if (IS_ERR(fg->regmap))
++		return PTR_ERR(fg->regmap);
++
++	ret = regmap_read(fg->regmap, SM5714_FG_DEVICE_ID, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "no answer\n");
++	dev_dbg(dev, "device id %04x\n", id);
++
++	sm5714_fg_quiet_irqs(fg);
++	fg->irq = client->irq;
++	/*
++	 * With wakeup-source, the i2c core has made the interrupt the wakeup
++	 * already. Not before it is requested: an interrupt nobody handles
++	 * must not wake the phone.
++	 */
++	fg->wake_capable = device_property_read_bool(dev, "wakeup-source");
++	if (fg->wake_capable)
++		dev_pm_clear_wake_irq(dev);
++	if (fg->irq > 0)
++		sm5714_fg_alert_setup(fg);
++
++	cfg.drv_data = fg;
++	cfg.fwnode = dev_fwnode(dev);
++	fg->psy = devm_power_supply_register(dev, &sm5714_fg_desc, &cfg);
++	if (IS_ERR(fg->psy))
++		return dev_err_probe(dev, PTR_ERR(fg->psy),
++				     "cannot register the power supply\n");
++	if (!fg->psy->battery_info)
++		dev_warn(dev, "no monitored-battery: a %d mAh battery assumed\n",
++			 SM5714_FG_DEFAULT_FULL_UAH / 1000);
++
++	/* without a zone the gauge still reports; only the trips are lost */
++	tz = devm_thermal_of_zone_register(dev, 0, fg, &sm5714_fg_tz_ops);
++	if (IS_ERR(tz))
++		dev_warn(dev, "no thermal zone for the battery (%ld)\n",
++			 PTR_ERR(tz));
++
++	INIT_DELAYED_WORK(&fg->poll, sm5714_fg_poll);
++	ret = devm_add_action_or_reset(dev, sm5714_fg_stop, fg);
++	if (ret)
++		return ret;
++	ret = sm5714_fg_debugfs(fg);
++	if (ret)
++		return ret;
++	queue_delayed_work(system_freezable_wq, &fg->poll, 0);
++
++	return 0;
++}
++
++static const struct of_device_id sm5714_fg_of_match[] = {
++	{ .compatible = "siliconmitus,sm5714-fuel-gauge" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sm5714_fg_of_match);
++
++static struct i2c_driver sm5714_fg_driver = {
++	.driver = {
++		.name = "sm5714-fuel-gauge",
++		.of_match_table = sm5714_fg_of_match,
++		.pm = pm_sleep_ptr(&sm5714_fg_pm),
++	},
++	.probe = sm5714_fg_probe,
++};
++module_i2c_driver(sm5714_fg_driver);
++
++MODULE_DESCRIPTION("Silicon Mitus SM5714 fuel gauge");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

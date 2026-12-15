@@ -1,0 +1,549 @@
+Description: GPU: Arm Mali GPUs driven by panfrost
+ A GpuImpl for panfrost: the model ("Mali-G71 MP2") from the driver's
+ GET_PARAM ioctl (product ID, as the kernel matches it, and the shader core
+ mask), "Arm" as the vendor, the clock and the max clock from devfreq, the
+ temperature from the device's hwmon or a thermal zone named gpu*-thermal.
+ These GPUs have no memory of their own and no video engine: no total video
+ memory (the used one is the clients' sum from fdinfo), and the encoder and
+ decoder rows are hidden. There is no busy counter in sysfs: the usage comes
+ from fdinfo (next patch), else it stays N/A. GpuImpl gains three default
+ methods (max_core_frequency, vendor_name, has_media_engine) and GpuData a
+ max_clock_speed, shown as "current / max" on the GPU page.
+Author: SM-T510 and SM-A137F ports
+Forwarded: no
+Last-Update: 2026-12-14
+---
+ src/ui/pages/gpu.rs       |  19 ++-
+ src/utils/gpu/mod.rs      |  33 ++++
+ src/utils/gpu/panfrost.rs | 373 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 418 insertions(+), 7 deletions(-)
+
+diff --git a/src/ui/pages/gpu.rs b/src/ui/pages/gpu.rs
+index 396ad2a..6bb4d8d 100644
+--- a/src/ui/pages/gpu.rs
++++ b/src/ui/pages/gpu.rs
+@@ -241,10 +241,8 @@ impl ResGPU {
+         imp.temperature.graph().set_graph_color(0xa5, 0x1d, 0x2d);
+         imp.temperature.graph().set_locked_max_y(None);
+ 
+-        imp.manufacturer.set_subtitle(
+-            &gpu.get_vendor()
+-                .map_or_else(|_| i18n("N/A"), |vendor| vendor.name().to_string()),
+-        );
++        imp.manufacturer
++            .set_subtitle(&gpu.vendor_name().unwrap_or_else(|| i18n("N/A")));
+ 
+         match gpu.gpu_identifier() {
+             GpuIdentifier::PciSlot(pci_slot) => {
+@@ -255,7 +253,10 @@ impl ResGPU {
+ 
+         imp.driver_used.set_subtitle(gpu.driver());
+ 
+-        if gpu.combined_media_engine().unwrap_or_default() {
++        if !gpu.has_media_engine() {
++            imp.encode_decode_combined_usage.set_visible(false);
++            imp.encode_decode_usage.set_visible(false);
++        } else if gpu.combined_media_engine().unwrap_or_default() {
+             imp.encode_decode_combined_usage.set_visible(true);
+             imp.encode_decode_usage.set_visible(false);
+         } else {
+@@ -285,6 +286,7 @@ impl ResGPU {
+             total_vram,
+             used_vram,
+             clock_speed,
++            max_clock_speed,
+             vram_speed,
+             temperature,
+             power_usage,
+@@ -391,8 +393,11 @@ impl ResGPU {
+         imp.power_usage.set_subtitle(&power_string);
+ 
+         if let Some(gpu_clockspeed) = clock_speed {
+-            imp.gpu_clockspeed
+-                .set_subtitle(&convert_frequency(*gpu_clockspeed));
++            let mut clockspeed_string = convert_frequency(*gpu_clockspeed);
++            if let Some(max_clockspeed) = max_clock_speed {
++                let _ = write!(clockspeed_string, " / {}", convert_frequency(*max_clockspeed));
++            }
++            imp.gpu_clockspeed.set_subtitle(&clockspeed_string);
+         } else {
+             imp.gpu_clockspeed.set_subtitle(&i18n("N/A"));
+         }
+diff --git a/src/utils/gpu/mod.rs b/src/utils/gpu/mod.rs
+index 9849ceb..2b1e669 100644
+--- a/src/utils/gpu/mod.rs
++++ b/src/utils/gpu/mod.rs
+@@ -2,12 +2,14 @@ mod amd;
+ mod intel;
+ mod nvidia;
+ mod other;
++mod panfrost;
+ mod v3d;
+ 
+ use anyhow::{Context, Result, bail};
+ use lazy_regex::{Lazy, Regex, lazy_regex};
+ use log::{debug, info, trace};
+ use process_data::{gpu_usage::GpuIdentifier, pci_slot::PciSlot};
++use panfrost::PanfrostGpu;
+ use v3d::V3dGpu;
+ 
+ use std::{
+@@ -50,6 +52,7 @@ pub struct GpuData {
+     pub used_vram: Option<u64>,
+ 
+     pub clock_speed: Option<f64>,
++    pub max_clock_speed: Option<f64>,
+     pub vram_speed: Option<f64>,
+ 
+     pub temperature: Option<f64>,
+@@ -79,6 +82,7 @@ impl GpuData {
+         let used_vram = gpu.used_vram().ok();
+ 
+         let clock_speed = gpu.core_frequency().ok();
++        let max_clock_speed = gpu.max_core_frequency().ok();
+         let vram_speed = gpu.vram_frequency().ok();
+ 
+         let temperature = gpu.temperature().ok();
+@@ -99,6 +103,7 @@ impl GpuData {
+             total_vram,
+             used_vram,
+             clock_speed,
++            max_clock_speed,
+             vram_speed,
+             temperature,
+             power_usage,
+@@ -120,6 +125,7 @@ pub enum Gpu {
+     Intel(IntelGpu),
+     Nvidia(NvidiaGpu),
+     V3d(V3dGpu),
++    Panfrost(PanfrostGpu),
+     Other(OtherGpu),
+ }
+ 
+@@ -150,6 +156,21 @@ pub trait GpuImpl {
+     fn power_cap(&self) -> Result<f64>;
+     fn power_cap_max(&self) -> Result<f64>;
+ 
++    /// The highest clock the GPU may run at now (e.g. devfreq's max_freq), where it is known
++    fn max_core_frequency(&self) -> Result<f64> {
++        bail!("max core frequency not implemented")
++    }
++
++    /// The GPU's vendor, by default from its PCI ID
++    fn vendor_name(&self) -> Option<String> {
++        self.device().map(|device| device.vendor().name().to_string())
++    }
++
++    /// Whether the GPU also encodes or decodes video (most PCI GPUs do; the GPUs of Arm SoCs leave it to a VPU)
++    fn has_media_engine(&self) -> bool {
++        true
++    }
++
+     // These are preimplemented ways of getting information through the DRM and hwmon interface.
+     // It's also used as a fallback.
+ 
+@@ -212,6 +233,7 @@ impl std::ops::Deref for Gpu {
+             Gpu::Intel(gpu) => gpu,
+             Gpu::Nvidia(gpu) => gpu,
+             Gpu::V3d(gpu) => gpu,
++            Gpu::Panfrost(gpu) => gpu,
+             Gpu::Other(gpu) => gpu,
+         }
+     }
+@@ -355,6 +377,17 @@ impl Gpu {
+                 )),
+                 "v3d",
+             )
++        } else if driver == panfrost::DRIVER_NAME {
++            (
++                Gpu::Panfrost(PanfrostGpu::new(
++                    device,
++                    gpu_identifier,
++                    driver,
++                    path.to_path_buf(),
++                    hwmon_vec.first().cloned(),
++                )),
++                "panfrost",
++            )
+         } else {
+             (
+                 Gpu::Other(OtherGpu::new(
+diff --git a/src/utils/gpu/panfrost.rs b/src/utils/gpu/panfrost.rs
+new file mode 100644
+index 0000000..a8e9c5e
+--- /dev/null
++++ b/src/utils/gpu/panfrost.rs
+@@ -0,0 +1,373 @@
++//! Arm Mali GPUs driven by panfrost (Midgard, Bifrost and the first Valhall ones), as found in many Arm SoCs.
++//!
++//! These GPUs have no memory of their own (they use the system's RAM), no hwmon and no busy counter in sysfs. What
++//! the kernel offers without special rights:
++//! - the model, through the driver's GET_PARAM ioctl on the render node (the product ID and the shader cores),
++//! - the clock, through devfreq (`device/devfreq/*/cur_freq`, `max_freq`),
++//! - the temperature, where the device tree has a thermal zone for the GPU (e.g. `gpu-thermal`),
++//! - each client's memory and, while the driver's profiling is on, its busy time in fdinfo (see process_data).
++
++use anyhow::{Context, Result, bail};
++use log::{debug, trace};
++use process_data::gpu_usage::GpuIdentifier;
++
++use std::{
++    fs::OpenOptions,
++    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
++    path::{Path, PathBuf},
++};
++
++use crate::utils::{pci::Device, read_parsed};
++
++use super::GpuImpl;
++
++pub const DRIVER_NAME: &str = "panfrost";
++
++/// struct drm_panfrost_get_param of the kernel's uapi (include/uapi/drm/panfrost_drm.h)
++#[repr(C)]
++#[derive(Debug, Default)]
++struct DrmPanfrostGetParam {
++    param: u32,
++    pad: u32,
++    value: u64,
++}
++
++/// DRM_IOWR(DRM_COMMAND_BASE + DRM_PANFROST_GET_PARAM, struct drm_panfrost_get_param): direction read|write (3 << 30),
++/// the argument's size (16 << 16), the DRM ioctl type 'd' (0x64 << 8), DRM_COMMAND_BASE (0x40) + GET_PARAM (0x04)
++const DRM_IOCTL_PANFROST_GET_PARAM: u64 = (3 << 30) | (16 << 16) | (0x64 << 8) | (0x40 + 0x04);
++
++const DRM_PANFROST_PARAM_GPU_PROD_ID: u32 = 0;
++const DRM_PANFROST_PARAM_SHADER_PRESENT: u32 = 2;
++
++/// The Mali model of a product ID as the GPU reports it. Since Bifrost the ID also carries the architecture's minor
++/// version and revision, which do not tell models apart: the kernel compares (id & 0xf00f) for those. These are the
++/// models panfrost drives.
++pub fn mali_model(product_id: u32) -> Option<&'static str> {
++    let id = if product_id & 0xf000 != 0 {
++        product_id & 0xf00f
++    } else {
++        product_id
++    };
++
++    Some(match id {
++        0x0600 => "T600",
++        0x0620 => "T620",
++        0x0720 => "T720",
++        0x0750 => "T760",
++        0x0820 => "T820",
++        0x0830 => "T830",
++        0x0860 => "T860",
++        0x0880 => "T880",
++        0x6000 => "G71",
++        0x6001 => "G72",
++        0x7000 => "G51",
++        0x7001 => "G76",
++        0x7002 => "G52",
++        0x7003 => "G31",
++        0x9001 | 0x9003 => "G57",
++        _ => return None,
++    })
++}
++
++/// "Mali-G52 MP2": the model and the number of shader cores ("MC" from Valhall on, as Arm names those)
++pub fn mali_name(product_id: u32, shader_present: u64) -> String {
++    let model = mali_model(product_id).map_or_else(
++        || format!("Mali (0x{product_id:04x})"),
++        |model| format!("Mali-{model}"),
++    );
++
++    let cores = shader_present.count_ones();
++    if cores == 0 {
++        return model;
++    }
++
++    let arch_major = (product_id >> 12) & 0xf;
++    let suffix = if arch_major >= 9 { "MC" } else { "MP" };
++
++    format!("{model} {suffix}{cores}")
++}
++
++/// Asks the driver for the model through the render node of the card (`device/drm/renderD*`)
++fn query_name(sysfs_path: &Path) -> Result<String> {
++    let render_node = std::fs::read_dir(sysfs_path.join("device/drm"))?
++        .flatten()
++        .map(|entry| entry.file_name().to_string_lossy().to_string())
++        .find(|name| name.starts_with("renderD"))
++        .context("no render node")?;
++
++    let file = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .custom_flags(libc::O_CLOEXEC)
++        .open(Path::new("/dev/dri").join(&render_node))
++        .with_context(|| format!("unable to open /dev/dri/{render_node}"))?;
++
++    let get_param = |param: u32| -> Result<u64> {
++        let mut arg = DrmPanfrostGetParam {
++            param,
++            ..Default::default()
++        };
++        // SAFETY: the request is GET_PARAM of panfrost's uapi and arg is the struct of that request, which lives for
++        // the whole call; the driver only writes its value field
++        let ret = unsafe {
++            libc::ioctl(
++                file.as_raw_fd(),
++                DRM_IOCTL_PANFROST_GET_PARAM as _,
++                &mut arg as *mut DrmPanfrostGetParam,
++            )
++        };
++        if ret != 0 {
++            bail!(
++                "DRM_IOCTL_PANFROST_GET_PARAM {param}: {}",
++                std::io::Error::last_os_error()
++            );
++        }
++        Ok(arg.value)
++    };
++
++    let product_id = get_param(DRM_PANFROST_PARAM_GPU_PROD_ID)? as u32;
++    let shader_present = get_param(DRM_PANFROST_PARAM_SHADER_PRESENT).unwrap_or_default();
++
++    debug!("panfrost GPU at {sysfs_path:?}: product ID 0x{product_id:x}, shader cores 0x{shader_present:x}");
++
++    Ok(mali_name(product_id, shader_present))
++}
++
++/// The devfreq device of a GPU's device (`device/devfreq/<name>`), if it has one
++pub fn devfreq_dir(device_path: &Path) -> Option<PathBuf> {
++    let mut dirs: Vec<PathBuf> = std::fs::read_dir(device_path.join("devfreq"))
++        .ok()?
++        .flatten()
++        .map(|entry| entry.path())
++        .collect();
++    dirs.sort();
++    dirs.into_iter().next()
++}
++
++/// The thermal zone of the GPU as device trees name it ("gpu-thermal", "gpu0-thermal", "gpu-top-thermal", …) under
++/// `thermal_class` (`/sys/class/thermal`): its temp file
++pub fn gpu_thermal_zone(thermal_class: &Path) -> Option<PathBuf> {
++    let mut zones: Vec<(String, PathBuf)> = std::fs::read_dir(thermal_class)
++        .ok()?
++        .flatten()
++        .filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
++        .filter_map(|entry| {
++            let r#type = read_parsed::<String>(entry.path().join("type")).ok()?;
++            (r#type.starts_with("gpu") && r#type.ends_with("-thermal"))
++                .then(|| (r#type, entry.path().join("temp")))
++        })
++        .collect();
++    zones.sort();
++    zones.into_iter().next().map(|(_, temp)| temp)
++}
++
++#[derive(Debug, Clone, Default)]
++pub struct PanfrostGpu {
++    pub device: Option<&'static Device>,
++    pub gpu_identifier: GpuIdentifier,
++    pub driver: String,
++    sysfs_path: PathBuf,
++    first_hwmon_path: Option<PathBuf>,
++    name: Option<String>,
++    devfreq_path: Option<PathBuf>,
++    thermal_zone_path: Option<PathBuf>,
++}
++
++impl PanfrostGpu {
++    pub fn new(
++        device: Option<&'static Device>,
++        gpu_identifier: GpuIdentifier,
++        driver: String,
++        sysfs_path: PathBuf,
++        first_hwmon_path: Option<PathBuf>,
++    ) -> Self {
++        let name = query_name(&sysfs_path)
++            .inspect_err(|e| debug!("Unable to ask panfrost for the GPU's model: {e}"))
++            .ok();
++        let devfreq_path = devfreq_dir(&sysfs_path.join("device"));
++        let thermal_zone_path = gpu_thermal_zone(Path::new("/sys/class/thermal"));
++
++        trace!("panfrost GPU {sysfs_path:?}: devfreq {devfreq_path:?}, thermal zone {thermal_zone_path:?}");
++
++        Self {
++            device,
++            gpu_identifier,
++            driver,
++            sysfs_path,
++            first_hwmon_path,
++            name,
++            devfreq_path,
++            thermal_zone_path,
++        }
++    }
++
++    fn devfreq_hz(&self, file: &str) -> Result<f64> {
++        read_parsed::<f64>(self.devfreq_path.as_ref().context("no devfreq")?.join(file))
++    }
++}
++
++impl GpuImpl for PanfrostGpu {
++    fn device(&self) -> Option<&'static Device> {
++        self.device
++    }
++
++    fn gpu_identifier(&self) -> GpuIdentifier {
++        self.gpu_identifier
++    }
++
++    fn driver(&self) -> &str {
++        &self.driver
++    }
++
++    fn sysfs_path(&self) -> &Path {
++        &self.sysfs_path
++    }
++
++    fn first_hwmon(&self) -> Option<&Path> {
++        self.first_hwmon_path.as_deref()
++    }
++
++    fn name(&self) -> Result<String> {
++        Ok(self.name.clone().unwrap_or_else(|| "Mali".into()))
++    }
++
++    fn vendor_name(&self) -> Option<String> {
++        Some("Arm".into())
++    }
++
++    fn has_media_engine(&self) -> bool {
++        // video is done by a separate unit (a VPU) on these SoCs, not by the GPU
++        false
++    }
++
++    fn usage(&self) -> Result<f64> {
++        // no busy counter in sysfs: the usage comes from the clients' fdinfo (while the driver's profiling is on)
++        bail!("no usage counter for panfrost")
++    }
++
++    fn encode_usage(&self) -> Result<f64> {
++        bail!("no video encoder in Mali GPUs")
++    }
++
++    fn decode_usage(&self) -> Result<f64> {
++        bail!("no video decoder in Mali GPUs")
++    }
++
++    fn combined_media_engine(&self) -> Result<bool> {
++        bail!("no media engine in Mali GPUs")
++    }
++
++    fn used_vram(&self) -> Result<u64> {
++        // the memory is the system's: the clients' memory is summed up from fdinfo instead
++        bail!("no video memory of its own")
++    }
++
++    fn total_vram(&self) -> Result<u64> {
++        bail!("no video memory of its own")
++    }
++
++    fn temperature(&self) -> Result<f64> {
++        self.hwmon_temperature().or_else(|_| {
++            read_parsed::<f64>(
++                self.thermal_zone_path
++                    .as_ref()
++                    .context("no thermal zone for the GPU")?,
++            )
++            .map(|millicelsius| millicelsius / 1000.0)
++        })
++    }
++
++    fn power_usage(&self) -> Result<f64> {
++        self.hwmon_power_usage()
++    }
++
++    fn core_frequency(&self) -> Result<f64> {
++        self.devfreq_hz("cur_freq")
++    }
++
++    fn max_core_frequency(&self) -> Result<f64> {
++        self.devfreq_hz("max_freq")
++    }
++
++    fn vram_frequency(&self) -> Result<f64> {
++        bail!("no video memory of its own")
++    }
++
++    fn power_cap(&self) -> Result<f64> {
++        self.hwmon_power_cap()
++    }
++
++    fn power_cap_max(&self) -> Result<f64> {
++        self.hwmon_power_cap_max()
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++    use std::fs;
++
++    #[test]
++    fn ioctl_number() {
++        // DRM_IOCTL_PANFROST_GET_PARAM as the C headers compute it
++        assert_eq!(DRM_IOCTL_PANFROST_GET_PARAM, 0xc010_6444);
++        assert_eq!(std::mem::size_of::<DrmPanfrostGetParam>(), 16);
++    }
++
++    #[test]
++    fn names() {
++        // Exynos 7904: id 0x60a0, two shader cores
++        assert_eq!(mali_name(0x60a0, 0b11), "Mali-G71 MP2");
++        // MT6768 (Helio G85): G52 with two cores
++        assert_eq!(mali_name(0x7212, 0b101), "Mali-G52 MP2");
++        assert_eq!(mali_name(0x0750, 0xf), "Mali-T760 MP4");
++        assert_eq!(mali_name(0x9093, 0b111), "Mali-G57 MC3");
++        assert_eq!(mali_name(0x7093, 0), "Mali-G31");
++        assert_eq!(mali_name(0xa867, 0b1), "Mali (0xa867) MC1");
++    }
++
++    #[test]
++    fn devfreq_and_thermal_zone() {
++        let root = std::env::temp_dir().join(format!("resources-test-panfrost-{}", std::process::id()));
++        let device = root.join("devices/11500000.gpu");
++        let devfreq = device.join("devfreq/11500000.gpu");
++        fs::create_dir_all(&devfreq).unwrap();
++        fs::write(devfreq.join("cur_freq"), "343000000\n").unwrap();
++        fs::write(devfreq.join("max_freq"), "845000000\n").unwrap();
++
++        let thermal = root.join("thermal");
++        for (i, (r#type, temp)) in [
++            ("s2mu005-fuel-gauge", "26900"),
++            ("cpu-thermal", "34000"),
++            ("gpu-thermal", "33000"),
++            ("battery-thermal", "26965"),
++        ]
++        .iter()
++        .enumerate()
++        {
++            let zone = thermal.join(format!("thermal_zone{i}"));
++            fs::create_dir_all(&zone).unwrap();
++            fs::write(zone.join("type"), format!("{type}\n")).unwrap();
++            fs::write(zone.join("temp"), format!("{temp}\n")).unwrap();
++        }
++        fs::create_dir_all(thermal.join("cooling_device0")).unwrap();
++
++        assert_eq!(devfreq_dir(&device), Some(devfreq.clone()));
++        assert_eq!(devfreq_dir(&root.join("devices/14860000.display-controller")), None);
++        assert_eq!(
++            read_parsed::<f64>(devfreq.join("cur_freq")).unwrap(),
++            343_000_000.0
++        );
++
++        assert_eq!(
++            gpu_thermal_zone(&thermal),
++            Some(thermal.join("thermal_zone2/temp"))
++        );
++
++        // a phone without a zone for its GPU
++        fs::remove_dir_all(thermal.join("thermal_zone2")).unwrap();
++        assert_eq!(gpu_thermal_zone(&thermal), None);
++
++        fs::remove_dir_all(root).unwrap();
++    }
++}

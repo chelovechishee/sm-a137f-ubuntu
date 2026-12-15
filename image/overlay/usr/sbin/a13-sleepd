@@ -1,0 +1,1216 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-sleepd: system sleep as on a phone. Once the screen has been off for
+# a while, on the battery, with nothing holding the phone awake, it puts the
+# phone into suspend to idle (s2idle) itself; after a wake that nobody
+# claims (a packet from the modem that turned out to be nothing, an RTC
+# wake) it puts it back to sleep after a few seconds.
+#
+# What wakes the phone from the sleep (each driver decides for itself):
+#   - the modem, for a call, an SMS or another packet worth it (the CCCI
+#     driver reads the modem's packets in place while asleep and wakes the
+#     system only for those; signal and icon reports never wake it:
+#     /sys/kernel/ccci/ipc_quiet);
+#   - Wi-Fi, which stays connected over the sleep (A13_SLEEP_WIFI=keep), for
+#     a frame to the phone, ARP/NS for it or an event that matters (mt7615e
+#     mt6768_sleep_wake); before each sleep WoWLAN "any" is set on the phy,
+#     and with the screen off 802.11 power save is on (A13_SLEEP_WIFI_PS=1);
+#   - the power key, the charger's cable;
+#   - the accelerometer, for a lift (a13-lift arms its motion and tilt
+#     functions while the screen is off, judges the event and lights the
+#     screen for a lift);
+#   - the RTC: a Clocks alarm, a timer of the assistant, this daemon's sync
+#     wake every A13_SLEEP_SYNC_MIN minutes (a safety net for connections
+#     that died unseen), another program's alarm timer.
+# How long it stays awake after a wake depends on what woke it: Wi-Fi
+# A13_SLEEP_WIFI_GRACE s (short: most Wi-Fi wakes are one frame that the
+# kernel answers itself), none for an 802.11k radio measurement request
+# (A13_SLEEP_WIFI_RM_GRACE); the modem A13_SLEEP_MODEM_GRACE s (a call into
+# a fresh registration came 8+ s after its wake, and a13-ril holds the
+# phone only once it knows), A13_SLEEP_MODEM_FS_GRACE s when it woke the
+# phone for its file system (ccci_fs, see below); the cable
+# A13_SLEEP_SHORT_GRACE s; the sync
+# wake A13_SLEEP_SYNC_HOLD s; the accelerometer until a13-lift's verdict
+# on the event, "lit": false in /run/a13-lift/verdict written after the
+# sleep began (it judges in about 0.2 s, at most 2; a lift lights the
+# screen, which keeps the phone awake), or A13_SLEEP_LIFT_GRACE s if no
+# verdict comes; anything else A13_SLEEP_RESUME_GRACE s. After any wake:
+#   - packets going on over Wi-Fi (A13_SLEEP_WIFI_BUSY_PKTS a second, both
+#     ways, after the first A13_SLEEP_WIFI_SETTLE s, which hold the waking
+#     frame's answer and timesyncd's NTP exchange that every resume
+#     brings) keep it awake A13_SLEEP_WIFI_BUSY s more each time, up to
+#     A13_SLEEP_WIFI_MAX s after the wake, so that the apps get their
+#     messages;
+#   - Wi-Fi connected before the sleep and not now: awake while it
+#     connects again, up to A13_SLEEP_WIFI_RECONNECT s after the wake.
+# The screen stays as it was: a call or an alarm lights it (the shell
+# does), a quiet wake does not.
+#
+# What woke it, further: the drivers name it in the kernel log at the
+# resume, read here from /dev/kmsg (the lines since the sleep began):
+#   - mt7615e: "woken by a frame of N bytes from MAC: 802.11 action frame,
+#     category 5": a radio measurement request (802.11k) of the access
+#     point. 12-11: 134 of ~204 Wi-Fi frame wakes, in bursts; mac80211 and
+#     wpa_supplicant deal with it as it comes in, nothing waits for it, so
+#     no stay (A13_SLEEP_WIFI_RM_GRACE, 0): the first look 0.5 s after the
+#     wake sleeps again, unless packets go on or something else holds it;
+#   - the CCCI driver: "woken by the modem: a packet on qN ch 14 (ccci_fs)":
+#     the modem asking for one of its NVRAM files (15 of the 24 modem wakes
+#     of 12-11, one every ~54 min). Such a wake needs no 30 s: every
+#     request that reaches a reader holds a wake event of 1 s in the kernel
+#     (pm_wakeup_dev_event: the wakeup count read below waits for it, a
+#     suspend under way is aborted, asleep it wakes the phone), and
+#     a13-mdinit's answer is written into the shared ring and signalled to
+#     the modem within its write(): once a13-mdinit sits in its poll again,
+#     nothing of the exchange is left on the AP. So such a wake stays
+#     A13_SLEEP_MODEM_FS_GRACE s (5: calls came 0.4-3 s after such a wake on
+#     12-09..12-11, they then ring without another resume), and no sleep
+#     begins while a13-mdinit (comm ccci_mdinit) is anywhere but its poll
+#     (/proc/PID/syscall), up to A13_SLEEP_MODEM_GRACE s after any wake: an
+#     answer that takes longer than the kernel's 1 s (a slow fsync) is
+#     not frozen half done.
+#
+# Why not logind's Suspend(): on every resume through logind gsd-power turns
+# the screen on (handle_resume_actions -> backlight_enable) and mutter sets
+# the idle time back to 0, so each wake by the modem would light the screen
+# and keep the phone awake for minutes. Here the kernel is asked directly,
+# as systemd-sleep does, and logind, GNOME and NetworkManager are not told.
+# GNOME's own idle suspend on the battery is off (sleep-inactive-battery-type
+# 'nothing', 92-a13-sleep.gschema.override).
+#
+# What keeps the phone awake (checked in this order, cheap ones first):
+#   - the screen on (DRM connector dpms), or off for less than OFF_DELAY;
+#   - the charger or the PC's USB (unless A13_SLEEP_ON_AC=1);
+#   - a wake less than its grace ago (see above);
+#   - sound playing: an ALSA playback stream RUNNING (the speaker, the
+#     earpiece, wired headphones: music, a ringtone, a voice message);
+#   - a logind block inhibitor on sleep (a13-ril during a call and 15 s
+#     after an SMS, the find-phone ring, an update, an app);
+#   - an ssh connection to the phone in use: data either way within
+#     A13_SLEEP_SSH_IDLE s (ss's lastsnd/lastrcv, counted in time awake);
+#   - an app's suspend inhibitor in the GNOME session (Clocks while a timer
+#     runs, a player);
+#   - a Bluetooth audio sink running in PipeWire (looked at only while a
+#     Bluetooth device is connected);
+#   - a Clocks alarm or a timer of the assistant ringing or due within
+#     ALARM_GUARD;
+#   - a13-mdinit answering a file request of the modem (see above), up to
+#     MODEM_GRACE s after the wake.
+# Before each sleep the next of those arms a CLOCK_REALTIME_ALARM timer
+# (the kernel sets the RTC from it), ALARM_EARLY seconds before it rings.
+# Clocks' alarms come from a13-alarm-wake (a user service of the session:
+# it reads them from Clocks' settings and starts Clocks in the background
+# shortly before each one, as Clocks rings only while it runs), through
+# its plan in /run/user/UID/a13-alarm-wake.json; for those the RTC is armed
+# early enough for that start too. This daemon starts no Clocks itself.
+#
+# The race between the checks and the sleep is the kernel's: the wakeup
+# count is read before the checks and written back just before the sleep;
+# a wake event in between (a modem packet, a key, the epoll of a13-ril's
+# IPC ports with EPOLLWAKEUP) makes the write or the sleep fail, and the
+# loop looks again.
+#
+# The hooks in system-sleep/ run as systemd-sleep runs them ("pre suspend",
+# "post suspend"), with A13_SLEEPD=1 in their environment.
+#
+# Records: one journal line per sleep (how long, what woke it, the stay
+# awake before it: its length, the CPU time it took, what held it), a summary
+# for each hour of screen-off time (sleeps, the share of it asleep, the
+# wakes by kind, the battery), /run/a13-sleepd.wake (CLOCK_BOOTTIME s of the
+# last wake) and /run/a13-sleepd.stats (JSON: the counters since the start).
+#
+# Settings: /etc/default/a13-sleepd (see there).
+
+import errno
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+STATE = '/sys/power/state'
+WAKE_STAMP = '/run/a13-sleepd.wake'
+STATS = '/run/a13-sleepd.stats'
+# the battery's readings at moments the phone is awake anyway (a13-power-windows)
+POWER_RUN = '/run/a13-sleepd.power'
+POWER_LOG = '/var/lib/a13-sleepd/power.jsonl'
+POWER_LOG_MAX = 4 << 20     # bytes; then one older file, .1
+POWER_ATTRS = ('capacity', 'charge_now', 'current_now', 'current_avg',
+               'voltage_now', 'voltage_avg', 'temp', 'status')
+# what the configuration was, for each reading: the kernel's build and
+# the Wi-Fi driver's settings asleep
+POWER_PARAMS = '/sys/module/mt7615e/parameters/'
+POWER_CFG = ('mt6768_sleep_fwown', 'mt6768_sleep_recycle', 'mt6768_sleep_ps',
+             'mt6768_sleep_arp', 'mt6768_ps')
+WLAN = 'wlan0'
+WAKEUP_COUNT = '/sys/power/wakeup_count'
+WAKEUP_IRQ = '/sys/power/pm_wakeup_irq'
+CHARGER = '/sys/class/power_supply/sm5714-charger/online'
+BATTERY = '/sys/class/power_supply/sm5714-battery'
+MODEM_STATE = '/sys/kernel/debug/mtk-ccci/state'
+MODEM_DEV = '/sys/devices/platform/soc/10209000.modem'
+HOOK_DIRS = ('/etc/systemd/system-sleep', '/usr/lib/systemd/system-sleep')
+IPC_QUIET = '/sys/kernel/ccci/ipc_quiet'
+CLOCK_REALTIME_ALARM = 8
+ALARM_PLAN = '/run/user/{uid}/a13-alarm-wake.json'
+LIFT_VERDICT = '/run/a13-lift/verdict'
+KMSG = '/dev/kmsg'
+# the drivers' lines at the resume (mt7615e, the CCCI driver)
+WAKE_FRAME = re.compile(r'woken by a frame of \d+ bytes from \S+: 802\.11 action frame, category (\d+)')
+WAKE_PORT = re.compile(r'woken by the modem: .* on q\d+ ch \d+ \(([^)]*)\)')
+RM_CATEGORY = 5             # WLAN_CATEGORY_RADIO_MEASUREMENT (802.11k)
+MDINIT = 'ccci_mdinit'      # a13-mdinit's name (the kernel starts the modem only for it)
+NR_PPOLL = 73               # arm64's ppoll(), poll()'s system call in glibc
+
+
+def env_num(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+ENABLED = os.environ.get('A13_SLEEP', 'on') != 'off'
+ON_AC = os.environ.get('A13_SLEEP_ON_AC', '0') == '1'
+OFF_DELAY = env_num('A13_SLEEP_OFF_DELAY', 15)
+RESUME_GRACE = env_num('A13_SLEEP_RESUME_GRACE', 8)
+ALARM_GUARD = env_num('A13_SLEEP_ALARM_GUARD', 120)
+ALARM_EARLY = env_num('A13_SLEEP_ALARM_EARLY', 60)
+WIFI_KEEP = os.environ.get('A13_SLEEP_WIFI', 'keep') == 'keep'
+WIFI_PS = os.environ.get('A13_SLEEP_WIFI_PS', '1') == '1'
+# 802.11 power save kept on over the sleep: on the phone 12-12, connected,
+# ~85-92 mA asleep on average against 130-190 mA with it off. (12-08 the
+# firmware with it on stopped hearing the router's group frames after ~40 s,
+# stage A6a; that has not come back since the firmware answers ARP itself.)
+WIFI_PS_ASLEEP = os.environ.get('A13_SLEEP_WIFI_PS_ASLEEP', '1') == '1'
+WIFI_GRACE = env_num('A13_SLEEP_WIFI_GRACE', 3)
+WIFI_MAX = env_num('A13_SLEEP_WIFI_MAX', 60)
+WIFI_SETTLE = env_num('A13_SLEEP_WIFI_SETTLE', 1)
+WIFI_BUSY = env_num('A13_SLEEP_WIFI_BUSY', 10)
+WIFI_BUSY_PKTS = env_num('A13_SLEEP_WIFI_BUSY_PKTS', 3)
+WIFI_RECONNECT = env_num('A13_SLEEP_WIFI_RECONNECT', 30)
+MODEM_GRACE = env_num('A13_SLEEP_MODEM_GRACE', 30)
+# a modem wake for its file system (ccci_fs): the kernel holds each request
+# 1 s and a13-mdinit's answers are watched (see the head); calls that came
+# right after such a wake came within 3 s
+MODEM_FS_GRACE = env_num('A13_SLEEP_MODEM_FS_GRACE', 5)
+# a Wi-Fi wake by an 802.11k radio measurement request: nothing waits for it
+WIFI_RM_GRACE = env_num('A13_SLEEP_WIFI_RM_GRACE', 0)
+SSH_IDLE = env_num('A13_SLEEP_SSH_IDLE', 60)
+SSH_PORT = 22
+SHORT_GRACE = env_num('A13_SLEEP_SHORT_GRACE', 3)
+SYNC_MIN = env_num('A13_SLEEP_SYNC_MIN', 30)
+SYNC_HOLD = env_num('A13_SLEEP_SYNC_HOLD', 15)
+LIFT_GRACE = env_num('A13_SLEEP_LIFT_GRACE', 4)
+# The modem's Samsung IPC indications (group and index, hex) that never wake
+# the phone: they wait in the ring for the next wake. The driver's own list
+# is the signal and its icons (0701 0706) and the RRC state (0d19 0f36); to
+# these come the ones a13-ril does nothing with at once: the registration
+# (0805 0803 0819 083c: the icon is right again at the next wake), the
+# modem's "big data" reports (0b0a 0b0d), and others seen around cell and
+# RAT changes. Never 02xx (calls), 04xx (SMS), 05xx (the SIM). At most 16.
+MODEM_QUIET = os.environ.get('A13_SLEEP_MODEM_QUIET',
+                             '0701 0706 0d19 0f36 0805 0803 0819 083c 0b0a 0b0d 0d0c 2701 2602 0a05 0c06 090a')
+POLL = 2.0
+POLL_FINE = 0.5             # s between looks while a wake's grace runs
+ALARMS_EVERY = 600          # s: the alarms are read again at least this often
+SUMMARY_EVERY = 3600        # s of screen-off time per summary
+# names in /proc/interrupts
+WIFI_IRQ = ('mt7615e',)
+CABLE_IRQ = ('3-0071', '3-0049', 'sm5714')
+RTC_IRQ = ('rtc',)
+KEY_IRQ = ('keys',)
+LIFT_IRQ = ('lis2ds12',)      # the accelerometer's events (st_accel: "lis2ds12-events")
+MODEM_IRQ = ('ccif', 'mdwdt', 'cldma')
+
+running = True
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def mono():
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def screen_on():
+    states = [read(p) for p in glob.glob('/sys/class/drm/card*-*/dpms')]
+    states = [s for s in states if s]
+    # no connector known: never sleep on a guess
+    return not states or any(s == 'On' for s in states)
+
+
+def on_ac():
+    return read(CHARGER) == '1'
+
+
+def battery_capacity():
+    c = read(BATTERY + '/capacity')
+    return int(c) if c and c.isdigit() else None
+
+
+def alsa_playing():
+    for p in glob.glob('/proc/asound/card*/pcm*p/sub*/status'):
+        s = read(p)
+        if s and 'state: RUNNING' in s:
+            return True
+    return False
+
+
+def user_env(uid):
+    return ['env', f'XDG_RUNTIME_DIR=/run/user/{uid}',
+            f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus']
+
+
+def bluetooth_playing(users):
+    """A Bluetooth audio sink running in PipeWire. Each connected Bluetooth
+    device has its hci0:N entry; without one this costs nothing."""
+    if not glob.glob('/sys/class/bluetooth/hci*:*'):
+        return False
+    for uid, u in users:
+        try:
+            out = subprocess.run(['runuser', '-u', u, '--'] + user_env(uid) + ['pw-dump'],
+                                 capture_output=True, text=True, timeout=5).stdout
+            objs = json.loads(out)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+        for o in objs:
+            if not str(o.get('type', '')).endswith(':Node'):
+                continue
+            info = o.get('info') or {}
+            props = info.get('props') or {}
+            if (info.get('state') == 'running'
+                    and str(props.get('media.class', '')).startswith('Audio/Sink')
+                    and (props.get('device.api') == 'bluez5'
+                         or str(props.get('node.name', '')).startswith('bluez'))):
+                return True
+    return False
+
+
+def busctl_json(args, timeout=5):
+    try:
+        out = subprocess.run(['busctl', '--json=short'] + args, capture_output=True,
+                             text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return None
+
+
+def logind_blockers():
+    r = busctl_json(['call', 'org.freedesktop.login1', '/org/freedesktop/login1',
+                     'org.freedesktop.login1.Manager', 'ListInhibitors'])
+    if r is None:
+        return ['logind does not answer']
+    who = []
+    for what, name, why, mode, _uid, _pid in r['data'][0]:
+        if mode == 'block' and 'sleep' in what.split(':'):
+            who.append(f'{name} ({why})')
+    return who
+
+
+def session_users():
+    r = busctl_json(['call', 'org.freedesktop.login1', '/org/freedesktop/login1',
+                     'org.freedesktop.login1.Manager', 'ListUsers'])
+    if r is None:
+        return []
+    return [(uid, name) for uid, name, _path in r['data'][0] if uid >= 1000]
+
+
+def gnome_inhibited(users):
+    for _uid, u in users:
+        r = busctl_json(['--user', f'--machine={u}@.host', 'call', 'org.gnome.SessionManager',
+                         '/org/gnome/SessionManager', 'org.gnome.SessionManager',
+                         'IsInhibited', 'u', '4'])
+        if r and r['data'][0]:
+            return u
+    return None
+
+
+# GNOME Clocks' alarms: a13-alarm-wake, a user service of each session,
+# reads them from Clocks' settings, starts Clocks lead s before each one and
+# writes its plan to ALARM_PLAN:
+#   {"lead": s, "alarms": [{"at": UNIX s, "until": UNIX s, "name": ...}]}
+# ("at": when it rings, a snoozed one again; "until": when it stops by
+# itself). That plan is the only source here (one reader of Clocks'
+# settings): the RTC is armed max(ALARM_EARLY, lead + RTC_MARGIN) s before
+# "at", so that the phone is awake when a13-alarm-wake starts Clocks, and
+# the phone stays awake from shortly before that until "until".
+RTC_MARGIN = 15
+no_plan = set()
+
+
+def alarm_plan(uid):
+    """(lead, [(at, until)]) of a user's a13-alarm-wake, or None"""
+    try:
+        with open(ALARM_PLAN.format(uid=uid)) as f:
+            p = json.load(f)
+        return (float(p.get('lead', 45)),
+                [(float(a['at']), float(a['until'])) for a in p.get('alarms', [])])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def clocks_alarms(users):
+    """[(ring time, ring seconds, 'alarm', s before it to be awake)]"""
+    alarms = []
+    for uid, u in users:
+        p = alarm_plan(uid)
+        if p is None:
+            if uid not in no_plan:
+                no_plan.add(uid)
+                say(f'no plan of a13-alarm-wake for {u}: Clocks alarms will not wake the phone')
+            continue
+        no_plan.discard(uid)
+        lead, items = p
+        early = max(ALARM_EARLY, lead + RTC_MARGIN)
+        alarms += [(at, max(until - at, 0.0), 'alarm', early) for at, until in items]
+    return alarms
+
+
+def assistant_timers(users):
+    """The assistant's timers: user timer units a13-timer-* on a calendar
+    time (a user timer cannot wake the system itself); each rings through
+    a13-ring for about a minute."""
+    timers = []
+    for _uid, u in users:
+        try:
+            out = subprocess.run(['systemctl', '--user', f'--machine={u}@.host', 'list-timers',
+                                  '--all', '-o', 'json', 'a13-timer-*'],
+                                 capture_output=True, text=True, timeout=5).stdout
+            rows = json.loads(out or '[]')
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+        for r in rows:
+            nxt = r.get('next')
+            if isinstance(nxt, int) and nxt > 0:
+                timers.append((nxt / 1e6, 60, 'timer', ALARM_EARLY))
+    return timers
+
+
+def wake_targets(users):
+    return sorted(clocks_alarms(users) + assistant_timers(users))
+
+
+def plan_stamp(users):
+    """When the users' alarm plans last changed (0: none)."""
+    s = 0.0
+    for uid, _u in users:
+        try:
+            s = max(s, os.stat(ALARM_PLAN.format(uid=uid)).st_mtime)
+        except OSError:
+            pass
+    return s
+
+
+class AlarmTimer:
+    """A CLOCK_REALTIME_ALARM timerfd: the kernel wakes the phone for it."""
+
+    def __init__(self):
+        self.fd = None
+        self.at = 0
+        try:
+            self.fd = os.timerfd_create(CLOCK_REALTIME_ALARM,
+                                        flags=os.TFD_CLOEXEC | os.TFD_NONBLOCK)
+        except (OSError, AttributeError) as e:
+            say(f'no alarm timer ({e}): alarms will not wake the phone')
+
+    def arm(self, at):
+        if self.fd is None or at == self.at:
+            return
+        os.timerfd_settime(self.fd, flags=os.TFD_TIMER_ABSTIME, initial=max(at, 0))
+        self.at = at
+
+    def drain(self):
+        """True if the timer ran out (it is then disarmed)."""
+        if self.fd is not None:
+            try:
+                if len(os.read(self.fd, 8)) == 8:
+                    self.at = 0
+                    return True
+            except OSError:
+                pass
+        return False
+
+
+def run_hooks(phase):
+    hooks = {}
+    for d in reversed(HOOK_DIRS):
+        for p in sorted(glob.glob(d + '/*')):
+            hooks[os.path.basename(p)] = p
+    env = dict(os.environ, SYSTEMD_SLEEP_ACTION='suspend', A13_SLEEPD='1')
+    for name in sorted(hooks):
+        p = hooks[name]
+        if not os.access(p, os.X_OK) or os.path.isdir(p):
+            continue
+        try:
+            subprocess.run([p, phase, 'suspend'], env=env, timeout=10,
+                           stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            say(f'hook {name} {phase}: {e}')
+
+
+def iw(args):
+    try:
+        out = subprocess.run(['iw'] + args, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def wifi_connected():
+    return read(f'/sys/class/net/{WLAN}/operstate') == 'up'
+
+
+def wifi_packets():
+    """Wi-Fi's packets both ways so far, or None."""
+    n = 0
+    for d in ('rx', 'tx'):
+        v = read(f'/sys/class/net/{WLAN}/statistics/{d}_packets')
+        if not v or not v.isdigit():
+            return None
+        n += int(v)
+    return n
+
+
+class Traffic:
+    """Whether packets go on over Wi-Fi after a wake: WIFI_BUSY_PKTS or more
+    within a second. The first WIFI_SETTLE s do not count: the waking
+    frame's answer (the kernel's ACK) and timesyncd's NTP exchange, which
+    every resume brings (the kernel tells the clock watchers of a resume as
+    of a clock set), come then and mean no app is at work. One packet now
+    and then (an ARP request for another host, the router's ARP for us and
+    our answer) is no traffic either."""
+
+    def __init__(self):
+        self.t0 = None
+        self.seen = []          # (when, packets): the last second or so
+
+    def start(self, t):
+        self.t0 = t
+        self.seen = []
+
+    def busy(self, now, packets):
+        if self.t0 is None or packets is None:
+            return False
+        if now - self.t0 < WIFI_SETTLE:
+            self.seen = [(now, packets)]
+            return False
+        last = self.seen[-1][1] if self.seen else packets
+        self.seen.append((now, packets))
+        while len(self.seen) > 2 and self.seen[1][0] <= now - 1.0:
+            self.seen.pop(0)
+        # new packets now, and enough of them within the second
+        return packets > last and packets - self.seen[0][1] >= WIFI_BUSY_PKTS
+
+
+def cpu_busy():
+    """CPU time used so far, all CPUs, in s (/proc/stat: all but idle and
+    iowait), or None."""
+    s = read('/proc/stat')
+    if not s:
+        return None
+    try:
+        f = [int(x) for x in s.split('\n', 1)[0].split()[1:]]
+    except ValueError:
+        return None
+    return (sum(f[:8]) - f[3] - (f[4] if len(f) > 4 else 0)) / os.sysconf('SC_CLK_TCK')
+
+
+def ssh_in_use(text=None):
+    """An ssh connection to the phone with data either way within SSH_IDLE
+    s, as ss -i gives them (lastsnd, lastrcv: ms of time awake): its
+    peer, or None."""
+    if SSH_IDLE <= 0:
+        return None
+    if text is None:
+        try:
+            text = subprocess.run(['ss', '-Htni', 'state', 'established',
+                                   f'( sport = :{SSH_PORT} )'],
+                                  capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    peer = None
+    for line in text.splitlines():
+        f = line.split()
+        if not f:
+            continue
+        if not line[0].isspace():
+            peer = f[-1] if len(f) >= 4 else None
+            continue
+        last = [int(x.split(':')[1]) for x in f
+                if x.startswith(('lastsnd:', 'lastrcv:')) and x.split(':')[1].isdigit()]
+        if peer and last and min(last) < SSH_IDLE * 1000:
+            return peer.rsplit(':', 1)[0]
+    return None
+
+
+def wakeup_events(dev):
+    """A device's wake events so far (its wakeup source), or None."""
+    for p in glob.glob(f'{dev}/wakeup/wakeup*/event_count'):
+        v = read(p)
+        if v and v.isdigit():
+            return int(v)
+    return None
+
+
+def modem_wakes():
+    """How often the modem has woken the system: the CCCI driver's count
+    ("woken by the modem N" in its debugfs state), or None."""
+    s = read(MODEM_STATE)
+    if s:
+        m = re.search(r'woken by the modem (\d+)', s)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+class Wifi:
+    """Wi-Fi over the sleep: WoWLAN "any" on its phy, power save while dark."""
+
+    def __init__(self):
+        self.ps = None          # what we last set: True, False, None (unknown)
+        self.phy_said = None
+
+    def phy(self):
+        return read(f'/sys/class/net/{WLAN}/phy80211/name')
+
+    @staticmethod
+    def wake_events():
+        """The Wi-Fi device's wake events so far (its driver's wakes), or None."""
+        return wakeup_events(f'/sys/class/net/{WLAN}/device')
+
+    def prepare(self):
+        """Before a sleep. A short word for the log, or None."""
+        phy = self.phy()
+        if not phy:
+            return None
+        show = iw(['phy', phy, 'wowlan', 'show']) or ''
+        on = 'WoWLAN is enabled' in show
+        if WIFI_KEEP and not on:
+            if iw(['phy', phy, 'wowlan', 'enable', 'any']) is None:
+                if self.phy_said != phy:
+                    say(f'Wi-Fi: {phy} takes no WoWLAN: it goes off over the sleep')
+                    self.phy_said = phy
+                return 'Wi-Fi off'
+        elif not WIFI_KEEP and on:
+            iw(['phy', phy, 'wowlan', 'disable'])
+        if not WIFI_KEEP or not wifi_connected():
+            return 'Wi-Fi off' if WIFI_KEEP else None
+        if WIFI_PS:
+            self.power_save(WIFI_PS_ASLEEP, check=True)
+        return 'Wi-Fi kept'
+
+    def power_save(self, on, check=False):
+        if not WIFI_PS or not os.path.exists(f'/sys/class/net/{WLAN}'):
+            return
+        if check:
+            got = iw(['dev', WLAN, 'get', 'power_save']) or ''
+            self.ps = True if 'on' in got.split(':')[-1] else False
+        if self.ps == on:
+            return
+        if iw(['dev', WLAN, 'set', 'power_save', 'on' if on else 'off']) is not None:
+            self.ps = on
+        else:
+            self.ps = None
+
+
+def irq_name(irq):
+    """The name /proc/interrupts gives an interrupt (after its chip, line
+    and trigger), or ''."""
+    try:
+        for line in open('/proc/interrupts'):
+            f = line.split()
+            if f and f[0] == irq + ':':
+                rest = [x for x in f[1:] if not x.isdigit()]
+                return ' '.join(rest[2:]) if len(rest) > 2 else ' '.join(rest)
+    except OSError:
+        pass
+    return ''
+
+
+def irq_counts():
+    """{name: interrupts so far} for the RTC and the keys: they sit behind
+    the PMIC's one line, which is the interrupt the PM core records."""
+    counts = {}
+    ncpu = None
+    try:
+        for line in open('/proc/interrupts'):
+            f = line.split()
+            if ncpu is None:
+                ncpu = len(f)       # the header: one column per CPU
+                continue
+            if not f or not f[0].rstrip(':').isdigit():
+                continue
+            name = irq_name(f[0].rstrip(':')).lower()
+            for key, names in (('rtc', RTC_IRQ), ('key', KEY_IRQ)):
+                if any(n in name for n in names):
+                    counts[key] = counts.get(key, 0) + sum(int(x) for x in f[1:1 + ncpu])
+    except OSError:
+        pass
+    return counts
+
+
+def snapshot():
+    """The counters a wake is told apart by."""
+    return dict(wifi=Wifi.wake_events(), modem=modem_wakes(), modem_ev=wakeup_events(MODEM_DEV),
+                irqs=irq_counts())
+
+
+def grew(before, after, key):
+    a, b = before.get(key), after.get(key)
+    return a is not None and b is not None and b > a
+
+
+TIMER_WORDS = {'sync': 'the sync timer', 'alarm': 'the RTC for a Clocks alarm',
+               'timer': "the RTC for the assistant's timer"}
+
+
+def wake_reason(before, after, fired, timer_kind, irq=None):
+    """(kind, words): what woke the phone. An armed wake interrupt (RTC,
+    key, cable) is recorded by the PM core; a driver that wakes the system
+    from its own handler (the modem, Wi-Fi) records none, its counters say."""
+    if irq is None:
+        irq = read(WAKEUP_IRQ)
+    if irq and irq.isdigit() and irq != '0':
+        name = irq_name(irq)
+        low = name.lower()
+        # the PMIC's line: which of its interrupts came
+        bi, ai = before.get('irqs') or {}, after.get('irqs') or {}
+        for key, names in (('rtc', RTC_IRQ), ('key', KEY_IRQ)):
+            if ai.get(key, 0) > bi.get(key, 0) and not any(n in low for n in names):
+                low = f'{low} {names[0]}'
+        if any(n in low for n in RTC_IRQ):
+            if fired and timer_kind in TIMER_WORDS:
+                return timer_kind, TIMER_WORDS[timer_kind]
+            return 'rtc', 'the RTC: another alarm timer (a13-battery, a system timer)'
+        if any(n in low for n in KEY_IRQ):
+            return 'key', 'the power key'
+        if any(n in low for n in LIFT_IRQ):
+            return 'lift', 'the accelerometer (a lift? a13-lift judges it)'
+        if any(n in low for n in CABLE_IRQ):
+            return 'cable', 'the cable (charger or USB)'
+        if any(n in low for n in WIFI_IRQ):
+            return 'wifi', 'Wi-Fi (its interrupt)'
+        if any(n in low for n in MODEM_IRQ):
+            return 'modem', f'the modem ({name})'
+        return 'irq', f'interrupt {irq} ({name})'
+    if grew(before, after, 'modem') or (before.get('modem') is None and grew(before, after, 'modem_ev')):
+        return 'modem', 'the modem (a packet worth it: "woken by the modem" in the kernel log)'
+    if grew(before, after, 'wifi'):
+        return 'wifi', 'Wi-Fi (mt7615e: a frame or event for us)'
+    return 'other', 'nothing recorded'
+
+
+class Kmsg:
+    """The kernel log's new lines (/dev/kmsg, read without waiting)."""
+
+    def __init__(self, path=KMSG):
+        try:
+            self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as e:
+            say(f'{path}: {e.strerror}: wakes by Wi-Fi and the modem are not told apart further')
+            self.fd = None
+        self.skip()
+
+    def skip(self):
+        """From now on: the lines so far are not wanted."""
+        if self.fd is not None:
+            try:
+                os.lseek(self.fd, 0, os.SEEK_END)
+            except OSError:
+                pass
+
+    def lines(self):
+        """The messages since the last look (one per record)."""
+        out = []
+        for _ in range(5000):
+            if self.fd is None:
+                break
+            try:
+                rec = os.read(self.fd, 8192)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.EPIPE:
+                    continue        # overwritten before it was read: the next
+                break
+            if not rec:
+                break
+            text = rec.decode(errors='replace').partition(';')[2]
+            out.append(text.split('\n', 1)[0])
+        return out
+
+
+def wake_detail(lines):
+    """What the drivers said about the wake: {'frame': the action frame's
+    category, 'port': the modem's port}, each if said."""
+    d = {}
+    for line in lines:
+        f = WAKE_FRAME.search(line)
+        if f and 'frame' not in d:
+            d['frame'] = int(f.group(1))
+        p = WAKE_PORT.search(line)
+        if p and 'port' not in d:
+            d['port'] = p.group(1)
+    return d
+
+
+def refine(kind, words, detail):
+    """The kind of a Wi-Fi or modem wake made finer by the drivers' lines."""
+    if kind == 'wifi' and detail.get('frame') == RM_CATEGORY:
+        return 'wifi-rm', 'Wi-Fi (a radio measurement request, 802.11k, of the access point)'
+    if kind == 'modem' and detail.get('port') == 'ccci_fs':
+        return 'modem-fs', 'the modem (its file system: ccci_fs)'
+    return kind, words
+
+
+class Mdinit:
+    """Whether a13-mdinit is answering a file request of the modem: it
+    serves them one by one from its poll loop, so anywhere but in poll it
+    has one in hand."""
+
+    def __init__(self, proc='/proc'):
+        self.proc = proc
+        self.pid = None
+
+    def _find(self):
+        if self.pid and read(f'{self.proc}/{self.pid}/comm') == MDINIT:
+            return self.pid
+        self.pid = None
+        for p in glob.glob(f'{self.proc}/[0-9]*/comm'):
+            if read(p) == MDINIT:
+                self.pid = p.split('/')[-2]
+                break
+        return self.pid
+
+    def busy(self):
+        """True while it has a request in hand; False when it waits in poll,
+        is not running, or cannot be looked at."""
+        pid = self._find()
+        if not pid:
+            return False
+        s = read(f'{self.proc}/{pid}/syscall')
+        if not s:
+            return False
+        nr = s.split()[0]
+        if nr == 'running':
+            return True
+        return nr.isdigit() and int(nr) != NR_PPOLL
+
+
+def wakeup_count():
+    """The kernel's wake event count; waits while a wake event is in progress."""
+    return read(WAKEUP_COUNT)
+
+
+def suspend(count):
+    """One sleep: (True, None) after it, (False, why) if it was refused."""
+    try:
+        with open(WAKEUP_COUNT, 'w') as f:
+            f.write(count)
+    except (OSError, TypeError):
+        return False, 'a wake event came in'
+    try:
+        with open(STATE, 'w') as f:
+            f.write('freeze')
+    except OSError as e:
+        return False, 'the kernel refused: ' + errno.errorcode.get(e.errno, str(e.errno))
+    return True, None
+
+
+class Stats:
+    """Counters since the start; a summary for each hour of screen-off time."""
+
+    def __init__(self):
+        self.total = self._new()
+        self.hour = None
+        self.last = None
+        self.power = PowerLog(self)
+
+    @staticmethod
+    def _new():
+        return dict(sleeps=0, refused=0, asleep_s=0.0, dark_awake_s=0.0, wakes={},
+                    cap=battery_capacity(), wall=time.time())
+
+    def dark(self, now):
+        """Every poll while the screen is off."""
+        if self.hour is None:
+            self.hour = self._new()
+        if self.last is not None:
+            d = min(now - self.last, 3 * POLL)
+            self.total['dark_awake_s'] += d
+            self.hour['dark_awake_s'] += d
+        self.last = now
+        if self.hour['asleep_s'] + self.hour['dark_awake_s'] >= SUMMARY_EVERY:
+            self.summary()
+
+    def light(self):
+        self.last = None
+        self.power.note('light')
+
+    def slept(self, seconds, kind):
+        for d in (self.total, self.hour):
+            if d is not None:
+                d['sleeps'] += 1
+                d['asleep_s'] += seconds
+                d['wakes'][kind] = d['wakes'].get(kind, 0) + 1
+        self.last = mono()
+        self.write()
+        self.power.note('resume')
+
+    def refusal(self):
+        for d in (self.total, self.hour):
+            if d is not None:
+                d['refused'] += 1
+
+    def summary(self):
+        h, self.hour = self.hour, None
+        self.power.note('summary')
+        self.power.flush()
+        if not h:
+            return
+        dark = h['asleep_s'] + h['dark_awake_s']
+        if dark < 60:
+            return
+        wakes = ', '.join(f'{k} {v}' for k, v in sorted(h['wakes'].items())) or 'none'
+        cap = battery_capacity()
+        batt = ''
+        if cap is not None and h['cap'] is not None:
+            hours = max((time.time() - h['wall']) / 3600, 1e-6)
+            batt = f'; battery {h["cap"]} -> {cap} % in {hours * 60:.0f} min'
+        say(f'summary: {dark / 60:.0f} min with the screen off, {100 * h["asleep_s"] / dark:.0f} %'
+            f' of it asleep; {h["sleeps"]} sleeps, {h["refused"]} refused; woken by: {wakes}{batt}')
+
+    def write(self):
+        try:
+            with open(STATS + '.tmp', 'w') as f:
+                json.dump(self.total, f)
+            os.replace(STATS + '.tmp', STATS)
+        except OSError:
+            pass
+
+
+class PowerLog:
+    """The battery's readings, taken only when the phone is awake anyway:
+    at each resume, as the screen goes off and on, with each summary. No
+    timer of its own and no wake: one line each into POWER_RUN (RAM),
+    which goes to the disk (POWER_LOG) with the hourly summary and at the
+    stop. Each line also has the counters of Stats.total, so that
+    a13-power-windows finds the idle stretches and their drain."""
+
+    def __init__(self, stats):
+        self.stats = stats
+
+    def note(self, ev):
+        rec = {'ev': ev, 'wall': round(time.time(), 1), 'boot': round(boottime(), 1),
+               'ac': on_ac(), 'lit': ev == 'light'}
+        for a in POWER_ATTRS:
+            v = read(f'{BATTERY}/{a}')
+            if v is None:
+                continue
+            rec[a] = int(v) if v.lstrip('-').isdigit() else v
+        cfg = [f'kernel {read("/proc/sys/kernel/version") or "?"}',
+               f'wifi {"keep" if WIFI_KEEP else "off"}, ps asleep {int(WIFI_PS_ASLEEP)},'
+               f' sync {SYNC_MIN:.0f} min']
+        for name in POWER_CFG:
+            v = read(POWER_PARAMS + name)
+            if v is not None:
+                cfg.append(f'{name.replace("mt6768_", "")} {v}')
+        rec['cfg'] = '; '.join(cfg)
+        rec['wlan'] = read(f'/sys/class/net/{WLAN}/operstate')
+        t = self.stats.total
+        rec.update(sleeps=t['sleeps'], refused=t['refused'], asleep_s=round(t['asleep_s'], 1),
+                   dark_awake_s=round(t['dark_awake_s'], 1), wakes=dict(t['wakes']))
+        try:
+            with open(POWER_RUN, 'a') as f:
+                f.write(json.dumps(rec, separators=(',', ':')) + '\n')
+        except OSError:
+            pass
+
+    def flush(self):
+        try:
+            with open(POWER_RUN) as f:
+                data = f.read()
+        except OSError:
+            return
+        if not data:
+            return
+        try:
+            os.makedirs(os.path.dirname(POWER_LOG), exist_ok=True)
+            try:
+                if os.path.getsize(POWER_LOG) > POWER_LOG_MAX:
+                    os.replace(POWER_LOG, POWER_LOG + '.1')
+            except OSError:
+                pass
+            with open(POWER_LOG, 'a') as f:
+                f.write(data)
+            os.truncate(POWER_RUN, 0)
+        except OSError as e:
+            say(f'power log: {POWER_LOG}: {e.strerror}')
+
+
+def modem_quiet():
+    """The quiet list into the modem's driver (once, at the start)."""
+    want = MODEM_QUIET.split()
+    if not want or not os.path.exists(IPC_QUIET):
+        return
+    if any(x[:2] in ('02', '04', '05') for x in want):
+        say(f'modem: {IPC_QUIET} not set: calls, SMS and the SIM (02xx 04xx 05xx) must wake the phone')
+        return
+    try:
+        with open(IPC_QUIET, 'w') as f:
+            f.write(' '.join(want[:16]))
+        say(f'modem: these indications wait for the next wake: {read(IPC_QUIET)}')
+    except OSError as e:
+        say(f'modem: {IPC_QUIET}: {e.strerror}')
+
+
+def grace_for(kind):
+    """Seconds awake after a wake of this kind that nothing claims."""
+    return {'wifi': WIFI_GRACE, 'wifi-rm': WIFI_RM_GRACE, 'modem': MODEM_GRACE,
+            'modem-fs': MODEM_FS_GRACE, 'cable': SHORT_GRACE, 'sync': SYNC_HOLD,
+            'lift': LIFT_GRACE}.get(kind, RESUME_GRACE)
+
+
+def lift_judged_no(since):
+    """a13-lift's verdict on an event after CLOCK_BOOTTIME `since` (the
+    start of the sleep it woke from): True for "no lift"."""
+    try:
+        with open(LIFT_VERDICT) as f:
+            v = json.load(f)
+        return float(v['at']) >= since and v['lit'] is False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def stop(_sig, _frm):
+    global running
+    running = False
+
+
+def main():
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    if not ENABLED:
+        say('off (A13_SLEEP=off): the phone sleeps only when asked')
+        signal.pause()
+        return
+    say(f'on: sleep {OFF_DELAY:.0f} s after the screen goes off'
+        f'{"" if ON_AC else ", on the battery only"}; back to sleep {RESUME_GRACE:.0f} s after'
+        f' a wake nobody claims, {MODEM_GRACE:.0f} s after one by the modem'
+        f' ({MODEM_FS_GRACE:.0f} s for its file system); Wi-Fi '
+        + (f'kept (power save {"on" if WIFI_PS else "as set"} while dark, awake'
+           f' {WIFI_GRACE:.0f} s after its wake)' if WIFI_KEEP else 'off over the sleep')
+        + f'; awake up to {WIFI_MAX:.0f} s while packets go on'
+        + (f'; a sync wake every {SYNC_MIN:.0f} min' if SYNC_MIN > 0 else '')
+        + f'; the RTC {ALARM_EARLY:.0f} s before an alarm or timer')
+    modem_quiet()
+    timer = AlarmTimer()
+    wifi = Wifi()
+    stats = Stats()
+    traffic = Traffic()
+    kmsg = Kmsg()
+    mdinit = Mdinit()
+    off_since = None
+    resumed = mono() - RESUME_GRACE
+    grace = RESUME_GRACE
+    kind = None
+    users, alarms, alarms_read, stamp = [], [], -1e9, 0.0
+    why_awake = None
+    refused = 0
+    nap = POLL
+    wifi_was_up = False         # Wi-Fi connected when the last sleep began
+    reconnect = None            # None, 'down' (it reconnects), 'done'
+    held = []                   # what kept the phone awake past its grace
+    cpu0 = None                 # cpu_busy() at the wake
+    slept_at = 0.0              # CLOCK_BOOTTIME when the last sleep began
+    while running:
+        time.sleep(nap)
+        nap = POLL
+        now = mono()
+        # the alarms: again when a plan changed, or now and then
+        if now - alarms_read > ALARMS_EVERY or (users and plan_stamp(users) != stamp):
+            users = session_users()
+            stamp = plan_stamp(users)
+            alarms = wake_targets(users)
+            alarms_read = now
+        if screen_on():
+            if off_since is not None:
+                wifi.power_save(False)
+                stats.light()
+            off_since = None
+            why_awake = None
+            continue
+        if off_since is None:
+            off_since = now
+            alarms_read = -1e9      # the alarms may have changed meanwhile
+            wifi.power_save(True)
+            stats.power.note('dark')
+        stats.dark(now)
+        if not ON_AC and on_ac():
+            continue
+        since = now - resumed
+        if kind == 'lift' and since < grace == LIFT_GRACE and lift_judged_no(slept_at):
+            # a13-lift judged the event no lift: back to sleep now (a grace
+            # lengthened since, by traffic or a reconnect, stays)
+            grace = since
+            held.append('judged no lift')
+        if since < WIFI_MAX:
+            # packets going on: an app is at work (its messages, a fetch)
+            if traffic.busy(now, wifi_packets()) and since + WIFI_BUSY > grace:
+                grace = min(since + WIFI_BUSY, WIFI_MAX)
+                if 'traffic' not in held:
+                    held.append('traffic')
+        if wifi_was_up and reconnect != 'done' and since < WIFI_RECONNECT:
+            # Wi-Fi lost over the sleep or at the wake: awake while it connects again
+            if not wifi_connected():
+                if reconnect is None:
+                    say('awake: Wi-Fi connects again')
+                    held.append('Wi-Fi reconnect')
+                reconnect = 'down'
+                nap = POLL_FINE
+                continue
+            if reconnect == 'down':
+                reconnect = 'done'
+                grace = max(grace, since + WIFI_BUSY)   # the address, the apps
+        if now - off_since < OFF_DELAY or since < grace:
+            if since < grace:
+                nap = POLL_FINE
+            continue
+        # from here a wake event (a modem packet, a key) makes the sleep fail
+        count = wakeup_count()
+        reason = None
+        if alsa_playing():
+            reason = 'sound plays'
+        if not reason:
+            b = logind_blockers()
+            if b:
+                reason = 'held by ' + ', '.join(b)
+        if not reason:
+            peer = ssh_in_use()
+            if peer:
+                reason = f'an ssh connection from {peer} in use'
+        if not reason:
+            if mono() - alarms_read > ALARMS_EVERY:
+                users = session_users()
+                stamp = plan_stamp(users)
+                alarms = wake_targets(users)
+                alarms_read = mono()
+            u = gnome_inhibited(users)
+            if u:
+                reason = f'an app of {u} holds off suspend'
+        if not reason and bluetooth_playing(users):
+            reason = 'Bluetooth audio plays'
+        if not reason and mono() - resumed < MODEM_GRACE and mdinit.busy():
+            reason = "a13-mdinit answers the modem's file request"
+            nap = POLL_FINE
+        wall = time.time()
+        if not reason:
+            for t, length, what, early in alarms:
+                if t - max(ALARM_GUARD, early + 2 * RTC_MARGIN) <= wall <= t + length:
+                    reason = 'an alarm rings soon' if what == 'alarm' else 'a timer rings soon'
+                    break
+        if reason:
+            if reason != why_awake:
+                say(f'awake: {reason}')
+                why_awake = reason
+                if reason not in held:
+                    held.append(reason)
+            continue
+        why_awake = None
+        nxt = [(t - early, what) for t, _, what, early in alarms if t - early > wall]
+        at, timer_kind = min(nxt) if nxt else (0, None)
+        sync_at = wall + SYNC_MIN * 60 if SYNC_MIN > 0 else 0
+        if sync_at and (not at or sync_at < at):
+            at, timer_kind = sync_at, 'sync'
+        timer.arm(at)
+        wifi_said = wifi.prepare()
+        wifi_was_up = wifi_said == 'Wi-Fi kept'
+        # the stay before this sleep: how long, the CPU it took, what held it
+        cpu = cpu_busy()
+        stay = (f'; before it awake {mono() - resumed:.1f} s'
+                + (f', CPU {cpu - cpu0:.1f} s' if cpu is not None and cpu0 is not None else '')
+                + (f' ({", ".join(held)})' if held else ''))
+        run_hooks('pre')
+        kmsg.skip()
+        before = snapshot()
+        t0, b0 = mono(), boottime()
+        slept_at = b0
+        ok, err = suspend(count)
+        busy = mono() - t0         # awake inside the kernel: suspend + resume
+        slept = max(0.0, (boottime() - b0) - busy)
+        run_hooks('post')
+        after = snapshot()
+        fired = timer.drain()
+        resumed = mono()
+        cpu0 = cpu_busy()
+        traffic.start(resumed)
+        reconnect = None
+        held = []
+        wifi.power_save(True)       # awake and dark again: power save back on
+        try:
+            with open(WAKE_STAMP, 'w') as f:
+                f.write(f'{boottime():.0f}\n')
+        except OSError:
+            pass
+        detail = wake_detail(kmsg.lines())
+        # the first look soon: a verdict of a13-lift or no stay at all
+        nap = POLL_FINE
+        if ok:
+            refused = 0
+            kind, words = refine(*wake_reason(before, after, fired, timer_kind), detail)
+            stats.slept(slept, kind)
+            grace = grace_for(kind)
+            say(f'sleep {stats.total["sleeps"]}: {slept:.1f} s asleep, {busy:.1f} s to go and come back;'
+                f' woken by {words}; awake {grace:.0f} s{", " + wifi_said if wifi_said else ""}{stay}')
+            if busy > 10:
+                say(f'sleep {stats.total["sleeps"]}: the way into or out of the sleep took {busy:.0f} s:'
+                    ' a stall (journalctl -k: "PM: suspend entry" to "Freezing user space")')
+            if kind in ('alarm', 'timer', 'rtc'):
+                alarms_read = -1e9  # (the other wakes change no alarm)
+        elif grew(before, after, 'wifi'):
+            # a frame for us came in on the way into the sleep
+            kind = refine('wifi', '', detail)[0]
+            grace = grace_for(kind)
+            refused = 0
+            stats.refusal()
+            say(f'no sleep: Wi-Fi woke it on the way in ({err}'
+                + ('; a radio measurement request' if kind == 'wifi-rm' else '')
+                + f'); awake {grace:.0f} s')
+        else:
+            kind = None
+            grace = RESUME_GRACE
+            refused += 1
+            stats.refusal()
+            if refused in (1, 10) or not refused % 100:
+                say(f'no sleep ({refused} in a row): {err}')
+            # the grace as after a wake (the event is most likely a packet
+            # for a13-ril), longer for a storm of refusals
+            resumed += min(refused - 1, 30)
+    stats.summary()
+    say('stopped')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

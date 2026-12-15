@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-tz-country: the country (ISO 3166 alpha-2) of the phone's time zone,
+# from tzdata's zone.tab; nothing and exit 1 for UTC and the zones of no
+# country. /etc/default/a13-wifi takes the Wi-Fi country from it.
+TAB=/usr/share/zoneinfo/zone.tab
+tz=$(readlink /etc/localtime 2>/dev/null)
+tz=${tz#*zoneinfo/}
+[ -n "$tz" ] || tz=$(cat /etc/timezone 2>/dev/null)
+[ -n "$tz" ] && [ -r "$TAB" ] || exit 1
+cc() { awk -v z="$1" '$1 !~ /^#/ && $3 == z { print $1; exit }' "$TAB"; }
+c=$(cc "$tz")
+if [ -z "$c" ]; then
+	# an old name kept as a link (Europe/Kiev): the zone it names
+	# (tzdata.zi: "L Europe/Kyiv Europe/Kiev")
+	to=$(awk -v z="$tz" '$1 == "L" && $3 == z { print $2; exit }' /usr/share/zoneinfo/tzdata.zi 2>/dev/null)
+	[ -n "$to" ] && c=$(cc "$to")
+fi
+case $c in
+[A-Z][A-Z]) echo "$c" ;;
+*) exit 1 ;;
+esac

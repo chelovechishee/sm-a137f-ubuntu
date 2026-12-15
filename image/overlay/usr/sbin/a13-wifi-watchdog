@@ -1,0 +1,497 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-wifi-watchdog: Wi-Fi associated, but no traffic (seen 2026-12-02: wlan0
+# stayed connected with its lease, the phone's own requests went out and
+# came back, yet the LAN's ARP requests (broadcast) got no answer for 30
+# minutes and more, until Wi-Fi was turned off and on).
+#
+# Every PERIOD s, while wlan0 is associated with an address and a gateway
+# (NetworkManager is asked only before a step):
+# - unicast: an ARP request for the gateway, sent broadcast from wlan0; the
+#   gateway's reply (unicast to us) must come within 2 s (3 tries; then one
+#   ping of the gateway, if it ever answered one on this connection);
+# - group frames: the Wi-Fi driver's counters (debugfs mt6768_rxpath):
+#   broadcast and multicast frames received, and those passed up to
+#   mac80211. The AP sends our own broadcast probe back into the BSS, so on
+#   a healthy link "passed up" grows every round. Frames received but none
+#   passed (taken for replays by the PN check) is a failure at once; no
+#   group frame at all is one only on an AP seen to send ours back.
+# After GROUP_FAIL_ROUNDS (or UNICAST_FAIL_ROUNDS) failed rounds in a row:
+# a snapshot of the state (a13-wifi-snapshot, into /var/log/a13-wifi), then
+# the least that may help, one step more each time it did not:
+#   1 the same connection made again (nmcli connection up: new keys);
+#   2 Wi-Fi off and on, as the person did (nmcli radio wifi);
+#   3 the Wi-Fi device made again (a13-wifi-mainline), only if MAX_LEVEL=3.
+# At most MAX_PER_HOUR steps an hour. Nothing is done while Wi-Fi is off or
+# not connected (a13-wifi-rescue looks after that), nor for GRACE s after a
+# connection, a wake from sleep or a step of ours. DRY_RUN=1: logs only.
+import glob
+import json
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+IF = os.environ.get('WIFI_IF', 'wlan0')
+PERIOD = max(10, env_int('PERIOD', 30))
+GRACE = env_int('GRACE', 90)
+GROUP_FAIL_ROUNDS = max(2, env_int('GROUP_FAIL_ROUNDS', 4))
+UNICAST_FAIL_ROUNDS = max(2, env_int('UNICAST_FAIL_ROUNDS', 3))
+MAX_LEVEL = min(3, max(1, env_int('MAX_LEVEL', 2)))
+MAX_PER_HOUR = max(1, env_int('MAX_PER_HOUR', 4))
+# a step that did not help is followed by the next one within this time
+INCIDENT = env_int('INCIDENT', 900)
+# rounds with group frames passed up, in a row, before an AP counts as one
+# that sends our broadcast back (then silence is a failure too)
+ECHO_ROUNDS = 5
+DRY_RUN = os.environ.get('DRY_RUN', '0') == '1'
+
+STATE_DIR = '/var/lib/a13-wifi-watchdog'
+RADIO_MARK = os.path.join(STATE_DIR, 'radio-off')
+BSS_FILE = os.path.join(STATE_DIR, 'bss.json')
+LOG_DIR = '/var/log/a13-wifi'
+SNAPSHOT = '/usr/sbin/a13-wifi-snapshot'
+SNAPSHOTS_KEPT = 10
+
+ETH_P_ARP = 0x0806
+PACKET_OUTGOING = 4
+
+
+def log(msg):
+    print('a13-wifi-watchdog: ' + msg, flush=True)
+
+
+def run(cmd, timeout=10):
+    """(exit status, stdout); -1 when it could not run or timed out"""
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return -1, ''
+
+
+def boottime_gap():
+    """CLOCK_BOOTTIME - CLOCK_MONOTONIC: grows by the time spent asleep"""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+# ---- the link ----------------------------------------------------------
+
+class Link:
+    def __init__(self):
+        self.ok = False
+        self.why = ''
+        self.uuid = None
+        self.bssid = None
+        self.mac = None
+        self.ip = None
+        self.gw = None
+        self.phy = None
+
+
+def ipv4_of(ifname):
+    """the interface's IPv4 address (SIOCGIFADDR), or None"""
+    import fcntl
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            req = struct.pack('256s', ifname.encode()[:15])
+            return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, req)[20:24])
+    except OSError:
+        return None
+
+
+def gateway_of(ifname):
+    """the IPv4 default route's gateway through the interface (lowest metric)"""
+    best = None
+    for line in (read('/proc/net/route') or '').splitlines()[1:]:
+        f = line.split()
+        try:
+            if (len(f) < 8 or f[0] != ifname or f[1] != '00000000' or
+                    f[7] != '00000000' or not int(f[3], 16) & 2):
+                continue
+            metric = int(f[6])
+            gw = socket.inet_ntoa(struct.pack('<I', int(f[2], 16)))
+        except ValueError:
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, gw)
+    return best[1] if best else None
+
+
+def link_state():
+    """wlan0 as the kernel sees it (no NetworkManager call: cheap each
+    round); ok when associated with an IPv4 address and a gateway"""
+    k = Link()
+    if (read(f'/sys/class/net/{IF}/operstate') or '').strip() != 'up':
+        k.why = 'down'
+        return k
+    rc, out = run(['iw', 'dev', IF, 'link'], 5)
+    m = re.search(r'Connected to ([0-9a-f:]{17})', out)
+    if not m:
+        k.why = 'not associated'
+        return k
+    k.bssid = m.group(1)
+    k.phy = (read(f'/sys/class/net/{IF}/phy80211/name') or '').strip() or None
+    try:
+        k.mac = bytes.fromhex((read(f'/sys/class/net/{IF}/address') or '')
+                              .strip().replace(':', ''))
+    except ValueError:
+        k.mac = b''
+    k.ip, k.gw = ipv4_of(IF), gateway_of(IF)
+    if len(k.mac) != 6 or not k.ip or not k.gw:
+        k.why = 'no address or gateway'
+        return k
+    k.ok = True
+    return k
+
+
+def nm_connection():
+    """(NetworkManager has wlan0 connected, the active connection's UUID)"""
+    rc, out = run(['nmcli', '-t', '-g', 'GENERAL.STATE', 'device', 'show', IF], 10)
+    m = re.match(r'(\d+)', out.strip())
+    if rc != 0 or not m or int(m.group(1)) != 100:
+        return False, None
+    rc, out = run(['nmcli', '-t', '-f', 'DEVICE,UUID', 'connection', 'show',
+                   '--active'], 10)
+    for line in out.splitlines():
+        dev, _, uuid = line.partition(':')
+        if dev == IF and uuid:
+            return True, uuid
+    return True, None
+
+
+# ---- unicast: the gateway's ARP reply ----------------------------------
+
+def arp_probe(k, tries=3):
+    """True if the gateway answered our broadcast ARP request (unicast)"""
+    ip = socket.inet_aton(k.ip)
+    gw = socket.inet_aton(k.gw)
+    frame = (b'\xff' * 6 + k.mac + struct.pack('!H', ETH_P_ARP) +
+             struct.pack('!HHBBH6s4s6s4s', 1, 0x0800, 6, 4, 1,
+                         k.mac, ip, b'\0' * 6, gw))
+    try:
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                          socket.htons(ETH_P_ARP))
+    except OSError as e:
+        log(f'no ARP socket: {e}')
+        return None
+    try:
+        s.bind((IF, ETH_P_ARP))
+        s.setblocking(False)
+        for _ in range(tries):
+            s.send(frame)
+            end = time.monotonic() + 2
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                r, _, _ = select.select([s], [], [], left)
+                if not r:
+                    break
+                try:
+                    data, addr = s.recvfrom(128)
+                except BlockingIOError:
+                    continue
+                if addr[2] == PACKET_OUTGOING or len(data) < 42:
+                    continue
+                op, _sha, spa, tha = struct.unpack('!6xH6s4s6s4x', data[14:42])
+                if op == 2 and spa == gw and tha == k.mac:
+                    return True
+        return False
+    except OSError as e:
+        log(f'ARP probe failed: {e}')
+        return None
+    finally:
+        s.close()
+
+
+def ping_gw(k):
+    rc, _ = run(['ping', '-n', '-q', '-c', '2', '-W', '2', '-I', IF, k.gw], 8)
+    return rc == 0
+
+
+# ---- group frames: the driver's counters --------------------------------
+
+def rxpath(k):
+    """{'broadcast'|'multicast': [frames, up, PN rejects]} or None"""
+    paths = []
+    if k.phy:
+        paths.append(f'/sys/kernel/debug/ieee80211/{k.phy}/mt76/mt6768_rxpath')
+    paths += sorted(glob.glob('/sys/kernel/debug/ieee80211/phy*/mt76/mt6768_rxpath'))
+    for p in paths:
+        text = read(p)
+        if text:
+            break
+    else:
+        return None
+    res, cur = {}, None
+    for line in text.splitlines():
+        m = re.match(r'(broadcast|multicast): (\d+) frames, up to mac80211 (\d+)',
+                     line)
+        if m:
+            cur = m.group(1)
+            res[cur] = [int(m.group(2)), int(m.group(3)), 0]
+            continue
+        if not line.startswith(' '):
+            cur = None
+            continue
+        m = re.search(r'PN not above the last (\d+)', line)
+        if m and cur:
+            res[cur][2] = int(m.group(1))
+    if 'broadcast' not in res or 'multicast' not in res:
+        return None
+    return res
+
+
+def group_delta(a, b):
+    """frames, up, PN rejects from a to b (both kinds); None if reset"""
+    d = [sum(b[t][i] - a[t][i] for t in ('broadcast', 'multicast'))
+         for i in range(3)]
+    if min(d) < 0:
+        return None
+    return d
+
+
+# ---- what was learnt of each AP -----------------------------------------
+
+def load_bss():
+    try:
+        with open(BSS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_bss(data):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = BSS_FILE + '.new'
+        with open(tmp, 'w') as f:
+            json.dump(data, f)
+        os.replace(tmp, BSS_FILE)
+    except OSError:
+        pass
+
+
+# ---- the steps -----------------------------------------------------------
+
+def snapshot(why):
+    if not os.access(SNAPSHOT, os.X_OK):
+        return
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        old = sorted(glob.glob(os.path.join(LOG_DIR, 'stall-*.txt')))
+        for p in old[:max(0, len(old) - SNAPSHOTS_KEPT + 1)]:
+            os.unlink(p)
+    except OSError:
+        pass
+    out = os.path.join(LOG_DIR, time.strftime('stall-%Y%m%d-%H%M%S.txt'))
+    rc, _ = run([SNAPSHOT, '--out', out, '--why', why], 60)
+    log(f'snapshot {out} ({"done" if rc == 0 else "failed: " + str(rc)})')
+
+
+def radio_on():
+    for _ in range(3):
+        rc, _ = run(['nmcli', 'radio', 'wifi', 'on'], 15)
+        if rc == 0:
+            break
+        time.sleep(2)
+    try:
+        os.unlink(RADIO_MARK)
+    except OSError:
+        pass
+    return rc == 0
+
+
+def step(level, k):
+    if DRY_RUN:
+        log(f'step {level} not taken (DRY_RUN)')
+        return
+    if level == 1:
+        if k.uuid:
+            cmd = ['nmcli', '--wait', '30', 'connection', 'up', 'uuid', k.uuid,
+                   'ifname', IF]
+        else:
+            cmd = ['nmcli', '--wait', '30', 'device', 'connect', IF]
+        log('step 1: the connection made again')
+        rc, _ = run(cmd, 40)
+        log(f'step 1: nmcli {rc}')
+    elif level == 2:
+        log('step 2: Wi-Fi off and on')
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            open(RADIO_MARK, 'w').close()
+        except OSError:
+            pass
+        try:
+            rc, _ = run(['nmcli', 'radio', 'wifi', 'off'], 15)
+            log(f'step 2: off {rc}')
+            time.sleep(3)
+        finally:
+            log(f'step 2: on {"ok" if radio_on() else "FAILED"}')
+    else:
+        log('step 3: the Wi-Fi device made again')
+        rc, _ = run(['systemctl', 'restart', 'a13-wifi-mainline.service'], 90)
+        log(f'step 3: systemctl {rc}')
+
+
+# ---- the loop ------------------------------------------------------------
+
+def main():
+    if os.geteuid() != 0:
+        log('needs root')
+        return 1
+    # a Wi-Fi left off by a step that was cut short is turned on again
+    if os.path.exists(RADIO_MARK):
+        log('Wi-Fi was left off by an earlier step 2: on again')
+        radio_on()
+
+    log(f'{IF}: every {PERIOD} s; group failure after {GROUP_FAIL_ROUNDS} '
+        f'rounds, unicast after {UNICAST_FAIL_ROUNDS}; steps up to '
+        f'{MAX_LEVEL}{", DRY_RUN" if DRY_RUN else ""}')
+    bss = load_bss()
+    conn = None             # (uuid, bssid) of the connection watched
+    quiet_until = 0.0       # monotonic: no judgement before
+    prev = None             # driver counters at the end of the last round
+    group_bad = unicast_bad = 0
+    echo_run = 0
+    pinged = False          # the gateway answered a ping on this connection
+    last_state = 'ok'
+    steps = []              # monotonic times of the steps taken
+    level, last_step = 0, 0.0
+    gap = boottime_gap()
+
+    while True:
+        time.sleep(PERIOD)
+        now = time.monotonic()
+        g = boottime_gap()
+        if g - gap > 5:
+            log(f'woke after {int(g - gap)} s asleep')
+            quiet_until = max(quiet_until, now + GRACE)
+            prev = None
+        gap = g
+
+        k = link_state()
+        if not k.ok:
+            if conn:
+                log(f'{IF} {k.why}: not watched')
+            conn, prev = None, None
+            group_bad = unicast_bad = echo_run = 0
+            continue
+        if conn != (k.bssid, k.ip, k.gw):
+            if conn:
+                log(f'{IF}: another connection ({k.bssid})')
+            conn = (k.bssid, k.ip, k.gw)
+            quiet_until = max(quiet_until, now + GRACE)
+            prev = None
+            group_bad = unicast_bad = echo_run = 0
+            pinged = False
+
+        uni = arp_probe(k)
+        if uni is False and pinged:
+            uni = ping_gw(k)
+        elif uni and not pinged:
+            pinged = ping_gw(k)
+        cnt = rxpath(k)
+        d = group_delta(prev, cnt) if prev and cnt else None
+        prev = cnt
+        if now < quiet_until or uni is None:
+            continue
+
+        # unicast
+        unicast_bad = 0 if uni else unicast_bad + 1
+
+        # group frames, from the driver's counters over the round
+        group_fail = None
+        info = bss.setdefault(k.bssid, {})
+        if d is not None:
+            frames, up, rejects = d
+            if up > 0:
+                echo_run += 1
+                if echo_run >= ECHO_ROUNDS and not info.get('echo'):
+                    info['echo'] = True
+                    save_bss(bss)
+                    log(f'{k.bssid}: group frames pass every round (our '
+                        f'broadcast comes back): silence counts from now on')
+            else:
+                echo_run = 0
+                if frames > 0:
+                    group_fail = (f'{frames} group frames received, none '
+                                  f'passed up ({rejects} taken for replays)')
+                elif info.get('echo') and uni:
+                    group_fail = 'no group frame received'
+        group_bad = group_bad + 1 if group_fail else 0
+
+        state = ('unicast' if unicast_bad else
+                 'group' if group_bad else 'ok')
+        if state != last_state:
+            if state == 'ok':
+                log(f'traffic again ({last_state} failure over)')
+            elif state == 'unicast':
+                log(f'no ARP reply from the gateway {k.gw}')
+            else:
+                log(f'group frames: {group_fail}')
+            last_state = state
+
+        due = (unicast_bad >= UNICAST_FAIL_ROUNDS or
+               group_bad >= GROUP_FAIL_ROUNDS)
+        if not due:
+            if state == 'ok' and level and now - last_step > INCIDENT:
+                level = 0
+            continue
+
+        steps = [t for t in steps if now - t < 3600]
+        if len(steps) >= MAX_PER_HOUR:
+            if len(steps) == MAX_PER_HOUR:
+                log(f'{MAX_PER_HOUR} steps in the last hour: waiting')
+                steps.append(now)   # logged once
+            continue
+        connected, k.uuid = nm_connection()
+        if not connected:
+            log(f'{IF}: NetworkManager has it not connected: no step')
+            continue
+        level = level + 1 if level and now - last_step < INCIDENT else 1
+        level = min(level, MAX_LEVEL)
+        why = (f'{state}: ' + (f'no ARP reply from {k.gw} for {unicast_bad} '
+                               f'rounds' if state == 'unicast' else
+                               f'{group_fail}, {group_bad} rounds'))
+        log(f'{IF} connected to {k.bssid} but {why}')
+        snapshot(why)
+        step(level, k)
+        steps.append(time.monotonic())
+        last_step = time.monotonic()
+        quiet_until = last_step + GRACE
+        prev = None
+        group_bad = unicast_bad = echo_run = 0
+        conn = None
+        last_state = 'ok'
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

@@ -1,0 +1,9 @@
+# Started by a13-boot-ok.timer; after multi-user.target, so a boot still
+# starting its services at two minutes is not counted as up yet
+[Unit]
+Description=This boot has run for two minutes: the next one is a normal boot again
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/rm -f /.boot-attempt

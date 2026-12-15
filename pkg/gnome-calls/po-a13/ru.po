@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for the strings of the A13 port's patches to GNOME Calls (pkg/gnome-calls/*.patch),
+# and our wording where it differs from upstream's ru.po. The build
+# (pkg/a13-deb.sh) merges this file into the source's po/ru.po before
+# building, ours first (msgcat --use-first), so these entries win.
+msgid ""
+msgstr ""
+"Project-Id-Version: gnome-calls a13\n"
+"PO-Revision-Date: 2026-12-11 09:00+0000\n"
+"Last-Translator: A13 port\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#. a13: the main window banner when the modem has no SIM card
+msgid "No SIM card"
+msgstr "Нет SIM-карты"
+
+#. a13: the favourite contacts at the top of the contacts page
+msgid "Favourites"
+msgstr "Избранное"
+
+#. a13: a long press on a contact
+msgid "Add to Favourites"
+msgstr "Добавить в избранное"
+
+#. a13: a long press on a favourite contact
+msgid "Remove from Favourites"
+msgstr "Убрать из избранного"
+
+#. a13: the phone's block list (calls-a13-block.c)
+msgid "_Block Number"
+msgstr "За_блокировать номер"
+
+msgid "_Unblock Number"
+msgstr "Раз_блокировать номер"
+
+msgid "_Blocked Numbers"
+msgstr "За_блокированные номера"
+
+msgid "Blocked Numbers"
+msgstr "Заблокированные номера"
+
+#, c-format
+msgid "Block %s?"
+msgstr "Заблокировать %s?"
+
+msgid "Calls from this number will be declined at once, without ringing, and its messages will come without a notification, into the archive of Chats."
+msgstr "Звонки с этого номера будут сразу сбрасываться, телефон не зазвонит, а SMS с него будут приходить без уведомления, в архив «Сообщений»."
+
+msgid "_Block"
+msgstr "За_блокировать"
+
+msgid "_Unblock"
+msgstr "Раз_блокировать"
+
+msgid "Calls from these numbers are declined without ringing; their messages come without a notification, into the archive of Chats. To block a number, long-press its call in the history, or use the menu of its chat in Chats."
+msgstr "Звонки с этих номеров сбрасываются, телефон не звонит; SMS с них приходят без уведомления, в архив «Сообщений». Чтобы заблокировать номер, нажмите и подержите его звонок в списке вызовов или откройте меню его разговора в «Сообщениях»."
+
+msgid "No blocked numbers"
+msgstr "Нет заблокированных номеров"
+
+msgid "Calls Without a Number"
+msgstr "Звонки со скрытого номера"
+
+msgid "Decline the calls that come with a hidden number"
+msgstr "Сбрасывать звонки, которые приходят без номера"

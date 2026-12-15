@@ -1,0 +1,102 @@
+From ea2d537a0c5077c27f7bd4c25efcb8daf2014f13 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 74/84] arm64: dts: mediatek: a13ve: the backlight
+
+The KTZ8864 on I2C2, register for register a TI LM36274: two LED strings
+and the panel's bias, which LK programs. Its LED current is the
+backlight (led-backlight); the KTZ8864 multiplies it by the duty of the
+PWM the panel's controller sends it. Samsung's kernel sets the current
+code to 1555 and dims with the PWM alone: never more current here.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/lcm/smcdsd_panel/panels/a13ve_hx83112f_boe_param.h
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 57 +++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 8a436d098..866bc3804 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -37,6 +37,17 @@ aliases {
+ 		i2c6 = &i2c6;
+ 	};
+ 
++	/*
++	 * The backlight: the KTZ8864's LED current, which it multiplies by
++	 * the duty of the PWM the panel's controller sends it (DCS 0x51 on
++	 * the panel sets that one; LK leaves it lit). 0 turns the LEDs off,
++	 * the panel goes on showing the picture in the dark.
++	 */
++	backlight: backlight {
++		compatible = "led-backlight";
++		leds = <&backlight_led>;
++	};
++
+ 	/*
+ 	 * The battery (5000 mAh at 3.86 V nominal): for the fuel gauge's
+ 	 * charge and energy, and the charger's safety timer
+@@ -156,6 +167,43 @@ &i2c0 {
+ 	status = "okay";
+ };
+ 
++/* the LCD's backlight and bias supplies */
++&i2c2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c2_pins>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/*
++	 * Kinetic's KTZ8864, register for register a TI LM36274: two LED
++	 * strings and the panel's +5.5 V and -5.5 V. LK programs it; the
++	 * bias outputs follow their enable pins (ENP on GPIO 160, ENN on
++	 * GPIO 152), which LK leaves high, and are not touched here.
++	 */
++	led-controller@11 {
++		compatible = "kinetic,ktz8864", "ti,lm36274";
++		reg = <0x11>;
++		enable-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
++
++		backlight {
++			compatible = "ti,lm36274-backlight";
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			backlight_led: led@0 {
++				reg = <0>;
++				led-sources = <0 1>;
++				label = "white:backlight";
++				/*
++				 * Samsung's kernel sets the code to 1555 and
++				 * dims with the PWM alone: never more current
++				 */
++				max-brightness = <1555>;
++			};
++		};
++	};
++};
++
+ /* the SM5714: charger, fuel gauge and USB switch */
+ &i2c3 {
+ 	pinctrl-names = "default";
+@@ -259,6 +307,15 @@ pins-bus {
+ 		};
+ 	};
+ 
++	i2c2_pins: i2c2-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO103__FUNC_SCL2>,
++				 <PINMUX_GPIO104__FUNC_SDA2>;
++			/* as LK leaves them */
++			bias-pull-up;
++		};
++	};
++
+ 	i2c3_pins: i2c3-pins {
+ 		pins-bus {
+ 			pinmux = <PINMUX_GPIO50__FUNC_SCL3>,
+-- 
+2.53.0
+

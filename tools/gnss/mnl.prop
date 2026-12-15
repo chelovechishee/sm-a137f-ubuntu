@@ -1,0 +1,25 @@
+# a13-gnss: mnld's settings on this phone (ours; replaces the vendor's
+# /vendor/etc/gnss/mnl.prop inside the GNSS root by a bind mount).
+# Nothing online: no predicted orbits from MediaTek (EPO, QEPO, MTKNAV),
+# no SUPL, no requests for a network location. Turning any of these on
+# needs the person's yes (it sends requests to MediaTek's or Google's
+# servers); mnld also runs without a network (a13-gnss-run).
+EPO_enabled=0
+BEE_enabled=0
+SUPL_enabled=0
+SUPLSI_enabled=0
+EPO_DOWNLOAD_ENABLE=0
+QEPO_DOWNLOAD_ENABLE=0
+NLP_enable=0
+AOSP_NLP_SWITCH=0
+# no debug log files (they would hold positions)
+debug.dbg2file=0
+# the antenna path losses Samsung set for this board
+RfPathLossDb_Ap=5.0
+RfPathLossDb_Up=5.0
+RfPathLossDb_Cp=5.0
+# as Samsung's: the engine's own suspend mode not offered
+SUSPEND_ext_available=0
+# on a stop mnld closes the receiver instead of keeping it suspended (our
+# driver has no hardware suspend yet)
+SUSPEND_enabled=0

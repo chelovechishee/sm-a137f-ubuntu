@@ -1,0 +1,39 @@
+// a13: automatic updates (Ubuntu's unattended-upgrades, on since
+// the first boot; 50unattended-upgrades picks Ubuntu's security pocket).
+// - Chrome's updates too: its repository (google-chrome.sources) is the
+//   browser's only source of security fixes.
+// - Only on the charger: apt-daily-upgrade.service has ConditionACPower,
+//   and with powermgmt-base unattended-upgrades also stops between its
+//   steps when the charger is pulled out.
+// - Never over mobile data (a metered connection in NetworkManager).
+// - Before it, a13-update-snapshot keeps the package versions and /etc
+//   (/var/backups/a13-updates); a13-updates shows what changed and goes
+//   back (apt-daily-upgrade.service.d/10-a13.conf).
+// - Our own repository (Origin A13, suite resolute; a13.sources): every
+//   update of ours, a13-support, a13-kernel, the features and our +a13
+//   rebuilds of Ubuntu's apps. The kernel too: a13-boot-image writes BOOT
+//   only with the last kernel that came up in RECOVERY (Volume Up + Power
+//   goes back), and it starts at the next restart, never by itself
+//   (Automatic-Reboot false).
+// Our builds of Ubuntu's apps (+a13.N, /etc/apt/preferences.d priority
+// 1001) are always the candidate: Ubuntu's own version never replaces them.
+// Ubuntu's other updates (not security) stay by hand: sudo apt update &&
+// sudo apt full-upgrade. Software Updater is hidden on the phone (its
+// window does not fit the portrait screen).
+Unattended-Upgrade::Allowed-Origins:: "Google LLC:stable";
+Unattended-Upgrade::Allowed-Origins:: "A13:resolute";
+Unattended-Upgrade::OnlyOnACPower "true";
+Unattended-Upgrade::Skip-Updates-On-Metered-Connections "true";
+Unattended-Upgrade::Automatic-Reboot "false";
+// A setting file the person changed (a conffile under /etc) never stops an
+// update: without these dpkg options unattended-upgrades would leave every
+// package with a changed conffile out, for good (its conffile prompt has
+// nobody to answer it). With them dpkg keeps the person's version and puts
+// ours beside it as FILE.dpkg-dist; an unchanged file takes ours. These
+// options hold for every dpkg run (apt in a terminal, Settings' Extras),
+// which then asks no conffile question either (docs/maintenance.md,
+// "Conffiles").
+Dpkg::Options {
+   "--force-confdef";
+   "--force-confold";
+};

@@ -1,0 +1,416 @@
+From 712274c46690f19c35b02f1e1aa949251a1f1900 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 19:14:18 +0000
+Subject: [PATCH 159/174] media: i2c: add a Fitipower FP5529 lens voice coil
+ driver
+
+A V4L2 lens sub-device with V4L2_CID_FOCUS_ABSOLUTE (0-1023, the DAC).
+The chip runs in its ring mode, so a new position is reached along a
+damped profile instead of a step that rings; the mode, its timing and
+four more registers as Samsung's kernel sets them for this module.
+
+The supply is on while the sub-device is open (runtime PM). A camera
+service keeps it open all the time, so position 0 means parked: the
+chip goes into power-down, which also ends the coil current, and the
+next position wakes it. The probe reads the ID register once for the
+log and does not fail without an answer: the camera's media graph waits
+for this sub-device, and both cameras would be lost with it.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/lens/mtk/main/common/fp5529af/FP5529AF.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/Kconfig  |   7 +
+ drivers/media/i2c/Makefile |   1 +
+ drivers/media/i2c/fp5529.c | 350 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 358 insertions(+)
+ create mode 100644 drivers/media/i2c/fp5529.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 8badeb79b..f10d37d1d 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -959,6 +959,13 @@ config VIDEO_DW9807_VCM
+ 	  capability. This is designed for linear control of
+ 	  voice coil motors, controlled via I2C serial interface.
+ 
++config VIDEO_FP5529
++	tristate "Fitipower FP5529 lens voice coil support"
++	help
++	  This is a driver for the Fitipower FP5529 camera lens voice coil
++	  motor driver: a 10-bit current DAC with a damped ("ring") move,
++	  controlled over I2C. The Samsung Galaxy A13's rear camera has it.
++
+ endif
+ 
+ menu "Flash devices"
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 216fa4fff..00d490a24 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -37,6 +37,7 @@ obj-$(CONFIG_VIDEO_DW9719) += dw9719.o
+ obj-$(CONFIG_VIDEO_DW9768) += dw9768.o
+ obj-$(CONFIG_VIDEO_DW9807_VCM) += dw9807-vcm.o
+ obj-$(CONFIG_VIDEO_ET8EK8) += et8ek8/
++obj-$(CONFIG_VIDEO_FP5529) += fp5529.o
+ obj-$(CONFIG_VIDEO_GC0308) += gc0308.o
+ obj-$(CONFIG_VIDEO_GC0310) += gc0310.o
+ obj-$(CONFIG_VIDEO_GC05A2) += gc05a2.o
+diff --git a/drivers/media/i2c/fp5529.c b/drivers/media/i2c/fp5529.c
+new file mode 100644
+index 000000000..3ac8a6a55
+--- /dev/null
++++ b/drivers/media/i2c/fp5529.c
+@@ -0,0 +1,350 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fitipower FP5529: a voice coil motor (VCM) driver with a 10-bit current
++ * DAC, controlled over I2C. It moves the lens of the Samsung Galaxy A13's
++ * rear main camera.
++ *
++ * The chip moves the lens in its "ring" (smart actuator control) mode: a
++ * new position is reached along a damped profile of its own, in about a
++ * resonance period of the lens, instead of a step that rings.
++ *
++ * Power: the supply is on while the sub-device is open. A client that keeps
++ * the device open all the time (a camera service) parks the lens at 0;
++ * there the chip is put into power-down, which also cuts the coil current,
++ * and woken again by the next position.
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-subdev.h>
++
++#define FP5529_REG_ID			0x00
++#define FP5529_REG_CONTROL		0x02
++#define FP5529_CONTROL_PD		BIT(0)	/* power-down */
++#define FP5529_CONTROL_RING		BIT(1)	/* ring (damped) mode */
++#define FP5529_REG_DAC_MSB		0x03	/* bits 9..8 */
++#define FP5529_REG_DAC_LSB		0x04	/* bits 7..0 */
++#define FP5529_REG_MODE			0x06	/* ring mode and prescaler */
++#define FP5529_REG_TIMING		0x07	/* ring timing */
++
++/*
++ * The ring mode's settings and four more registers as Samsung's kernel
++ * writes them for this camera module (mode 5 with prescaler 2, the
++ * longest timing).
++ */
++#define FP5529_MODE_DEFAULT		0xa2
++#define FP5529_TIMING_DEFAULT		0x3f
++
++static const struct {
++	u8 reg;
++	u8 val;
++} fp5529_init_regs[] = {
++	{ 0x0a, 0x00 },
++	{ 0x0b, 0x01 },
++	{ 0x0c, 0xff },
++	{ 0x11, 0x00 },
++};
++
++#define FP5529_POS_MAX			1023
++/* the supply's ramp, then the chip's own start (Samsung: 5 ms each) */
++#define FP5529_POWER_DELAY_US		5000
++#define FP5529_WAKE_DELAY_US		5000
++
++struct fp5529 {
++	struct v4l2_subdev sd;
++	struct v4l2_ctrl_handler ctrls;
++	struct regulator *vdd;
++	struct v4l2_ctrl *focus;
++	bool asleep;			/* in power-down, parked at 0 */
++};
++
++static inline struct fp5529 *sd_to_fp5529(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct fp5529, sd);
++}
++
++static int fp5529_write(struct fp5529 *fp, u8 reg, u8 val)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&fp->sd);
++
++	return i2c_smbus_write_byte_data(client, reg, val);
++}
++
++static int fp5529_set_position(struct fp5529 *fp, u16 pos)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&fp->sd);
++	u8 buf[3] = { FP5529_REG_DAC_MSB, pos >> 8, pos & 0xff };
++	int ret;
++
++	/* the two DAC registers in one transfer (the address increments) */
++	ret = i2c_master_send(client, buf, sizeof(buf));
++	return ret < 0 ? ret : 0;
++}
++
++/* out of power-down into the ring mode (the registers are rewritten) */
++static int fp5529_wake(struct fp5529 *fp)
++{
++	unsigned int i;
++	int ret;
++
++	ret = fp5529_write(fp, FP5529_REG_CONTROL, FP5529_CONTROL_PD);
++	if (!ret)
++		ret = fp5529_write(fp, FP5529_REG_CONTROL, 0);
++	if (ret)
++		return ret;
++
++	usleep_range(FP5529_WAKE_DELAY_US, FP5529_WAKE_DELAY_US + 500);
++
++	ret = fp5529_write(fp, FP5529_REG_CONTROL, FP5529_CONTROL_RING);
++	if (!ret)
++		ret = fp5529_write(fp, FP5529_REG_MODE, FP5529_MODE_DEFAULT);
++	if (!ret)
++		ret = fp5529_write(fp, FP5529_REG_TIMING, FP5529_TIMING_DEFAULT);
++	for (i = 0; !ret && i < ARRAY_SIZE(fp5529_init_regs); i++)
++		ret = fp5529_write(fp, fp5529_init_regs[i].reg,
++				   fp5529_init_regs[i].val);
++	if (!ret)
++		fp->asleep = false;
++
++	return ret;
++}
++
++static int fp5529_sleep(struct fp5529 *fp)
++{
++	int ret;
++
++	ret = fp5529_set_position(fp, 0);
++	if (!ret)
++		ret = fp5529_write(fp, FP5529_REG_CONTROL, FP5529_CONTROL_PD);
++	if (!ret)
++		fp->asleep = true;
++
++	return ret;
++}
++
++static int fp5529_apply(struct fp5529 *fp, u16 pos)
++{
++	int ret;
++
++	if (!pos)
++		return fp->asleep ? 0 : fp5529_sleep(fp);
++
++	if (fp->asleep) {
++		ret = fp5529_wake(fp);
++		if (ret)
++			return ret;
++	}
++
++	return fp5529_set_position(fp, pos);
++}
++
++static int fp5529_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct fp5529 *fp = container_of(ctrl->handler, struct fp5529, ctrls);
++	struct device *dev = fp->sd.dev;
++	int ret;
++
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return -EINVAL;
++
++	/* powered while the sub-device is open; else applied at power-on */
++	if (pm_runtime_get_if_in_use(dev) <= 0)
++		return 0;
++
++	ret = fp5529_apply(fp, ctrl->val);
++	pm_runtime_put(dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops fp5529_ctrl_ops = {
++	.s_ctrl = fp5529_set_ctrl,
++};
++
++static int fp5529_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	return pm_runtime_resume_and_get(sd->dev);
++}
++
++static int fp5529_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	pm_runtime_put(sd->dev);
++
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops fp5529_internal_ops = {
++	.open = fp5529_open,
++	.close = fp5529_close,
++};
++
++static const struct v4l2_subdev_ops fp5529_ops = { };
++
++static int fp5529_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct fp5529 *fp = sd_to_fp5529(sd);
++
++	/* parked first: the lens comes to rest along the ring profile */
++	if (!fp->asleep)
++		fp5529_sleep(fp);
++
++	return regulator_disable(fp->vdd);
++}
++
++static int fp5529_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct fp5529 *fp = sd_to_fp5529(sd);
++	int ret;
++
++	ret = regulator_enable(fp->vdd);
++	if (ret)
++		return ret;
++
++	usleep_range(FP5529_POWER_DELAY_US, FP5529_POWER_DELAY_US + 500);
++
++	/* a fresh chip: in power-down until a position comes */
++	ret = fp5529_write(fp, FP5529_REG_CONTROL, FP5529_CONTROL_PD);
++	if (ret)
++		goto err;
++	fp->asleep = true;
++
++	ret = fp5529_apply(fp, fp->focus->val);
++	if (ret)
++		goto err;
++
++	return 0;
++
++err:
++	dev_err(dev, "the motor does not answer: %d\n", ret);
++	regulator_disable(fp->vdd);
++	return ret;
++}
++
++static int fp5529_init_controls(struct fp5529 *fp)
++{
++	struct v4l2_ctrl_handler *hdl = &fp->ctrls;
++
++	v4l2_ctrl_handler_init(hdl, 1);
++	fp->focus = v4l2_ctrl_new_std(hdl, &fp5529_ctrl_ops,
++				      V4L2_CID_FOCUS_ABSOLUTE, 0,
++				      FP5529_POS_MAX, 1, 0);
++	if (hdl->error)
++		return hdl->error;
++
++	fp->sd.ctrl_handler = hdl;
++	return 0;
++}
++
++/*
++ * The chip's ID register, read once with the supply on, for the log. The
++ * probe goes on without an answer: the camera's media graph waits for this
++ * sub-device, and both cameras would be lost with it.
++ */
++static void fp5529_identify(struct fp5529 *fp, struct i2c_client *client)
++{
++	int id;
++
++	if (regulator_enable(fp->vdd))
++		return;
++
++	usleep_range(FP5529_POWER_DELAY_US, FP5529_POWER_DELAY_US + 500);
++	id = i2c_smbus_read_byte_data(client, FP5529_REG_ID);
++	if (id < 0)
++		dev_warn(&client->dev, "no answer at 0x%02x: %d\n",
++			 client->addr, id);
++	else
++		dev_info(&client->dev, "motor driver, ID register 0x%02x\n", id);
++
++	regulator_disable(fp->vdd);
++}
++
++static int fp5529_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct fp5529 *fp;
++	int ret;
++
++	fp = devm_kzalloc(dev, sizeof(*fp), GFP_KERNEL);
++	if (!fp)
++		return -ENOMEM;
++
++	fp->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(fp->vdd))
++		return dev_err_probe(dev, PTR_ERR(fp->vdd), "no vdd supply\n");
++
++	v4l2_i2c_subdev_init(&fp->sd, client, &fp5529_ops);
++	fp->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	fp->sd.internal_ops = &fp5529_internal_ops;
++	fp->sd.entity.function = MEDIA_ENT_F_LENS;
++	fp->asleep = true;
++
++	ret = fp5529_init_controls(fp);
++	if (ret)
++		goto err_ctrls;
++
++	ret = media_entity_pads_init(&fp->sd.entity, 0, NULL);
++	if (ret)
++		goto err_ctrls;
++
++	fp5529_identify(fp, client);
++
++	pm_runtime_enable(dev);
++
++	ret = v4l2_async_register_subdev(&fp->sd);
++	if (ret)
++		goto err_pm;
++
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	media_entity_cleanup(&fp->sd.entity);
++err_ctrls:
++	v4l2_ctrl_handler_free(&fp->ctrls);
++	return ret;
++}
++
++static void fp5529_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct fp5529 *fp = sd_to_fp5529(sd);
++
++	v4l2_async_unregister_subdev(&fp->sd);
++	v4l2_ctrl_handler_free(&fp->ctrls);
++	media_entity_cleanup(&fp->sd.entity);
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		fp5529_power_off(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(fp5529_pm_ops, fp5529_power_off,
++				 fp5529_power_on, NULL);
++
++static const struct of_device_id fp5529_of_match[] = {
++	{ .compatible = "fitipower,fp5529" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fp5529_of_match);
++
++static struct i2c_driver fp5529_i2c_driver = {
++	.driver = {
++		.name = "fp5529",
++		.pm = pm_ptr(&fp5529_pm_ops),
++		.of_match_table = fp5529_of_match,
++	},
++	.probe = fp5529_probe,
++	.remove = fp5529_remove,
++};
++module_i2c_driver(fp5529_i2c_driver);
++
++MODULE_DESCRIPTION("Fitipower FP5529 voice coil motor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

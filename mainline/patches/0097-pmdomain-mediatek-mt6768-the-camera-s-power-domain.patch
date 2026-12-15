@@ -1,0 +1,175 @@
+From 2e01fc9920840f56e5da367041bed11ecf55fc38 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 13:31:02 +0000
+Subject: [PATCH 097/131] pmdomain: mediatek: mt6768: the camera's power domain
+
+CAM holds the camera subsystem: the sensor interface (SENINF), the CAMSV
+DMA engines, the ISP's first stage and SMI larb 3, through which they
+reach memory. It nests in DIS and is off until a camera driver asks.
+Its control register is SPM 0x344, its status bit 7; it has two SRAM
+power-down bits (8 and 9, acknowledged in 12 and 13). It needs cam_sel,
+and SMI's gate for the camera's larb from power-up on, before its SRAM.
+
+Its bus protection has three steps, as Samsung's kernel sets them:
+bits 19 and 21 of INFRACFG's second bank, bit 20 of the first, then
+SMI common's clamp of larb 3 (bit 3 of SMI_CLAMP at 0x3c0, set and
+clear at 0x3c4 and 0x3c8). The last needs SMI common's registers as a
+second access controller, so the SoC's DT gets SMI common's node and
+names it in the same change: the driver counts the access controllers
+against its table, and either half alone would leave every domain
+unregistered. No driver binds SMI common's node, so the power controller
+names it in post-init-providers too: fw_devlink would otherwise hold the
+power controller back until the end of the boot, and the connsys power
+node, probed in between, would find no power domain (Wi-Fi and Bluetooth
+lost).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768-pg.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 32 ++++++++++++-
+ drivers/pmdomain/mediatek/mt6768-pm-domains.h | 45 ++++++++++++++++++-
+ 2 files changed, 74 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index caee2fc73..20df7ea29 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -562,7 +562,15 @@ spm: power-controller {
+ 				#address-cells = <1>;
+ 				#size-cells = <0>;
+ 				#power-domain-cells = <1>;
+-				access-controllers = <&infracfg_ao>;
++				access-controllers = <&infracfg_ao>, <&smi_common>;
++				/*
++				 * SMI common's clamps are a plain register block
++				 * that no driver binds: without this, fw_devlink
++				 * holds the power controller back until the end of
++				 * the boot, and a consumer probed in between (the
++				 * connsys power node) finds no power domain
++				 */
++				post-init-providers = <&smi_common>;
+ 
+ 				/* Wi-Fi, Bluetooth, GPS and FM */
+ 				power-domain@MT6768_POWER_DOMAIN_CONN {
+@@ -581,7 +589,18 @@ power-domain@MT6768_POWER_DOMAIN_DIS {
+ 						 <&mmsys CLK_MM_CAM_MDP>;
+ 					clock-names = "mm", "mm-0", "mm-1", "mm-2",
+ 						      "mm-3", "mm-4";
+-					#power-domain-cells = <0>;
++					#address-cells = <1>;
++					#size-cells = <0>;
++					#power-domain-cells = <1>;
++
++					/* the camera: SENINF, CAMSV, ISP, larb 3 */
++					power-domain@MT6768_POWER_DOMAIN_CAM {
++						reg = <MT6768_POWER_DOMAIN_CAM>;
++						clocks = <&topckgen CLK_TOP_CAM_SEL>,
++							 <&mmsys CLK_MM_SMI_CAM>;
++						clock-names = "cam", "cam-0";
++						#power-domain-cells = <0>;
++					};
+ 				};
+ 
+ 				/* the GPU: its bus bridge, the GPU, its two cores */
+@@ -1019,6 +1038,15 @@ mutex: mutex@14001000 {
+ 			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
+ 		};
+ 
++		/*
++		 * SMI common: only its clamps of the larbs' ports, which the
++		 * power domains set as part of their bus protection
++		 */
++		smi_common: syscon@14002000 {
++			compatible = "mediatek,mt6768-smi-common", "syscon";
++			reg = <0 0x14002000 0 0x1000>;
++		};
++
+ 		/*
+ 		 * The display path: OVL0, RDMA0, COLOR0, CCORR0, AAL0,
+ 		 * GAMMA0, DITHER0 and DSI0. The engines read memory through
+diff --git a/drivers/pmdomain/mediatek/mt6768-pm-domains.h b/drivers/pmdomain/mediatek/mt6768-pm-domains.h
+index 1ff7bdd6f..48562c49a 100644
+--- a/drivers/pmdomain/mediatek/mt6768-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6768-pm-domains.h
+@@ -33,6 +33,13 @@
+  * leaves it on with the display running in it, and it stays on: powered
+  * off, it loses MMSYS's routes and gates and SMI larb 0's port setup,
+  * whose ports then come back translated by the M4U.
++ *
++ * CAM (the camera subsystem: sensor interface, CAMSV, the ISP's first
++ * stage, SMI larb 3) nests in DIS. It needs cam_sel, and SMI's gate for
++ * the camera's larb before its SRAM is powered up. Its bus protection
++ * has three steps: bits 19 and 21 in the second bank, then bit 20 in the
++ * first, then SMI's clamp of larb 3 (bit 3 of SMI_CLAMP, in SMI common).
++ * It is off until the camera's drivers ask.
+  */
+ 
+ #define MT6768_SPM_PWR_STATUS			0x0180
+@@ -43,10 +50,12 @@
+ #define MT6768_SPM_CONN_PWR_CON			0x032c
+ #define MT6768_SPM_MFG_ASYNC_PWR_CON		0x0334
+ #define MT6768_SPM_MFG_PWR_CON			0x0338
++#define MT6768_SPM_CAM_PWR_CON			0x0344
+ #define MT6768_SPM_MFG_CORE0_PWR_CON		0x034c
+ 
+ #define MT6768_PWR_STATUS_CONN			BIT(1)
+ #define MT6768_PWR_STATUS_DIS			BIT(5)
++#define MT6768_PWR_STATUS_CAM			BIT(7)
+ #define MT6768_PWR_STATUS_MFG			BIT(11)
+ #define MT6768_PWR_STATUS_MFG_CORE0		BIT(12)
+ #define MT6768_PWR_STATUS_MFG_CORE1		BIT(13)
+@@ -68,9 +77,16 @@
+ #define MT6768_TOP_AXI_PROT_EN_1_DIS_STEP2	(BIT(16) | BIT(17))
+ #define MT6768_TOP_AXI_PROT_EN_DIS_STEP3	(BIT(10) | BIT(11))
+ #define MT6768_TOP_AXI_PROT_EN_DIS_STEP4	(BIT(1) | BIT(2))
++#define MT6768_TOP_AXI_PROT_EN_1_CAM_STEP1	(BIT(19) | BIT(21))
++#define MT6768_TOP_AXI_PROT_EN_CAM_STEP2	BIT(20)
++
++#define MT6768_SMI_COMMON_CLAMP			0x03c0
++#define MT6768_SMI_COMMON_CLAMP_SET		0x03c4
++#define MT6768_SMI_COMMON_CLAMP_CLR		0x03c8
++#define MT6768_SMI_COMMON_CLAMP_CAM		BIT(3)
+ 
+ static enum scpsys_bus_prot_block scpsys_bus_prot_blocks_mt6768[] = {
+-	BUS_PROT_BLOCK_INFRA,
++	BUS_PROT_BLOCK_INFRA, BUS_PROT_BLOCK_SMI,
+ };
+ 
+ static const struct scpsys_domain_data scpsys_domain_data_mt6768[] = {
+@@ -133,6 +149,33 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6768[] = {
+ 					MT6768_TOP_AXI_PROT_EN_STA1),
+ 		},
+ 	},
++	[MT6768_POWER_DOMAIN_CAM] = {
++		.name = "cam",
++		.sta_mask = MT6768_PWR_STATUS_CAM,
++		.ctl_offs = MT6768_SPM_CAM_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = GENMASK(9, 8),
++		.sram_pdn_ack_bits = GENMASK(13, 12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_1_CAM_STEP1,
++					MT6768_TOP_AXI_PROT_EN_1_SET,
++					MT6768_TOP_AXI_PROT_EN_1_CLR,
++					MT6768_TOP_AXI_PROT_EN_1_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_CAM_STEP2,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++			BUS_PROT_WR_IGN(SMI,
++					MT6768_SMI_COMMON_CLAMP_CAM,
++					MT6768_SMI_COMMON_CLAMP_SET,
++					MT6768_SMI_COMMON_CLAMP_CLR,
++					MT6768_SMI_COMMON_CLAMP),
++		},
++	},
+ 	[MT6768_POWER_DOMAIN_MFG_ASYNC] = {
+ 		.name = "mfg_async",
+ 		.sta_mask = MT6768_PWR_STATUS_MFG_ASYNC,
+-- 
+2.53.0
+

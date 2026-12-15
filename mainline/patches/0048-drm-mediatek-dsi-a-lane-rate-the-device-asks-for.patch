@@ -1,0 +1,69 @@
+From 95fd13b834e1a5e2ed039df76a8b8ac452b6adf6 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 48/84] drm/mediatek: dsi: a lane rate the device asks for
+
+A DSI device may ask for a lane rate (hs_rate) above what its pixels
+need: a panel tuned for a burst mode clock, such as the Galaxy A13's.
+The D-PHY then runs at that rate, while the line timing is still set
+from the mode's porches; the time the lanes gain carries the D-PHY's
+switches each line, so the per-line low-power adjustment leaves the
+porches as they are.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_dsi.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 6c4a0f60a..fb0ee7961 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -212,6 +212,7 @@ struct mtk_dsi {
+ 	struct clk *hs_clk;
+ 
+ 	u32 data_rate;
++	unsigned long hs_rate;	/* the device's lane rate, if it asks one */
+ 
+ 	unsigned long mode_flags;
+ 	enum mipi_dsi_pixel_format format;
+@@ -537,7 +538,13 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
+ 	horizontal_front_back_byte = horizontal_frontporch_byte + horizontal_backporch_byte;
+ 	data_phy_cycles_byte = data_phy_cycles * dsi->lanes + delta;
+ 
+-	if (horizontal_front_back_byte > data_phy_cycles_byte) {
++	if (dsi->hs_rate && dsi->data_rate == dsi->hs_rate) {
++		/*
++		 * Lanes faster than the pixels need (the device's own rate):
++		 * the time they gain carries the D-PHY's switches each line,
++		 * and the porches stay as they are.
++		 */
++	} else if (horizontal_front_back_byte > data_phy_cycles_byte) {
+ 		horizontal_frontporch_byte -= data_phy_cycles_byte *
+ 					      horizontal_frontporch_byte /
+ 					      horizontal_front_back_byte;
+@@ -721,6 +728,13 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 
+ 	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
+ 					  dsi->lanes);
++	/*
++	 * A device may ask for a lane rate above what its pixels need (a
++	 * panel tuned for a burst mode clock); the line timing below is
++	 * still set from the mode's porches.
++	 */
++	if (dsi->hs_rate > dsi->data_rate)
++		dsi->data_rate = dsi->hs_rate;
+ 
+ 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
+ 	if (ret < 0) {
+@@ -1065,6 +1079,7 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ 	dsi->lanes = device->lanes;
+ 	dsi->format = device->format;
+ 	dsi->mode_flags = device->mode_flags;
++	dsi->hs_rate = device->hs_rate;
+ 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
+ 	if (IS_ERR(dsi->next_bridge)) {
+ 		ret = PTR_ERR(dsi->next_bridge);
+-- 
+2.53.0
+

@@ -1,0 +1,19 @@
+# Development only: notes, phone dumps and backups stay local.
+backup/
+firmware/
+diag/
+SPEC.md
+PLAN.md
+*.tar
+*.zip
+*.img
+*.bin
+*.enc4
+__pycache__/
+src/
+out/
+dl/
+logs/
+# the main checkout's out/ and backup/, linked into a worktree
+/out
+/backup

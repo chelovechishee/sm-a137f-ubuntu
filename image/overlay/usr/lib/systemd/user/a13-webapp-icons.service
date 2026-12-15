@@ -1,0 +1,8 @@
+[Unit]
+Description=Round the icons of Chrome's web apps
+
+[Service]
+Type=oneshot
+# Chrome writes the launcher before or after the icons: let it finish
+ExecStartPre=/usr/bin/sleep 3
+ExecStart=/usr/bin/a13-webapp-icons

@@ -1,0 +1,12 @@
+# Ends the photos over USB (a13-mtp@%i) when the phone locks, when the
+# session of %i leaves the screen or when no computer is on the cable for 5 s:
+# root's own check, whatever the session's a13-mtp-notify does.
+[Unit]
+Description=Photos over USB for %i: off when locked or unplugged
+BindsTo=a13-mtp@%i.service
+After=a13-mtp@%i.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/a13-mtp guard %i
+SyslogIdentifier=a13-mtp

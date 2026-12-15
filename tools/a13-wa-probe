@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-wa-probe [SECONDS]: what a WhatsApp call in Waydroid looks like to the
+# phone (run as root on the phone during test calls; output
+# on stdout).
+#
+# PRIVATE BY DESIGN: it never prints what a notification says (title and body
+# are replaced by their lengths), never a number or a name, never a message.
+# It prints only the shapes the design depends on:
+#   - each notification Waydroid's bridge sends (desktop-entry waydroid.*):
+#     category, urgency, resident/transient/suppress-sound, its buttons'
+#     ids and labels (Android's words such as «Ответить»), replaces-id,
+#     and when Android withdraws it (CloseNotification) or GNOME emits
+#     ActionInvoked;
+#   - Android's audio mode and output once a second (a13-waydroid-route's
+#     parser: the "Phone state" and "Output devices" lines), as they change;
+#   - the sound streams of Waydroid's audio HAL in PipeWire (application
+#     name, class, rate/channels) and the card's profile, as they change;
+#   - Waydroid's container: memory.current and CPU time at start and end.
+import json
+import os
+import pwd
+import subprocess
+import sys
+import threading
+import time
+
+SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 300
+ROUTE = '/usr/sbin/a13-waydroid-route'
+CG = '/sys/fs/cgroup/lxc.payload.waydroid'
+T0 = time.monotonic()
+
+
+def out(*a):
+    print(f'{time.monotonic() - T0:7.1f}', *a, flush=True)
+
+
+def person():
+    for p in pwd.getpwall():
+        if 1000 <= p.pw_uid < 60000 and os.path.isdir(f'/run/user/{p.pw_uid}'):
+            return p
+    sys.exit('no session of a person')
+
+
+P = person()
+ENV = {'XDG_RUNTIME_DIR': f'/run/user/{P.pw_uid}', 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
+       'DBUS_SESSION_BUS_ADDRESS': f'unix:path=/run/user/{P.pw_uid}/bus'}
+AS = ['setpriv', f'--reuid={P.pw_uid}', f'--regid={P.pw_gid}', '--init-groups']
+
+
+def container():
+    r = {}
+    for name in ('memory.current', 'memory.swap.current'):
+        try:
+            r[name] = int(open(f'{CG}/{name}').read()) // (1 << 20)
+        except (OSError, ValueError):
+            pass
+    try:
+        r['cpu_s'] = int(open(f'{CG}/cpu.stat').read().split()[1]) / 1e6
+    except (OSError, ValueError, IndexError):
+        pass
+    return r
+
+
+def unpack(v):
+    # busctl --json=short: {"type": "s", "data": ...}
+    return v.get('data') if isinstance(v, dict) else v
+
+
+def notifications():
+    p = subprocess.Popen(AS + ['busctl', '--user', 'monitor', '--json=short',
+                               'org.freedesktop.Notifications'],
+                         stdout=subprocess.PIPE, text=True, env=ENV)
+    for line in p.stdout:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        member = m.get('member')
+        data = (m.get('payload') or {}).get('data') or []
+        if member == 'Notify' and len(data) >= 7:
+            app, replaces, _icon, summary, body, actions, hints = data[:7]
+            hints = {k: unpack(v) for k, v in (hints or {}).items()}
+            entry = hints.get('desktop-entry', '')
+            if not str(entry).startswith('waydroid.'):
+                continue
+            out('NOTIFY', json.dumps({
+                'entry': entry, 'app': app, 'replaces': replaces,
+                'category': hints.get('category'), 'urgency': hints.get('urgency'),
+                'resident': hints.get('resident'), 'transient': hints.get('transient'),
+                'suppress-sound': hints.get('suppress-sound'),
+                'image': 'image-data' in hints, 'title_len': len(summary or ''),
+                'body_len': len(body or ''),
+                'buttons': [[actions[i], actions[i + 1]] for i in range(0, len(actions) - 1, 2)],
+            }, ensure_ascii=False))
+        elif member in ('CloseNotification', 'NotificationClosed', 'ActionInvoked'):
+            out(member.upper(), json.dumps(data, ensure_ascii=False))
+        elif member == 'Notify' and m.get('type') == 'method_return':
+            out('NOTIFY-ID', json.dumps(data))
+
+
+def android_audio():
+    import importlib.machinery
+    route = importlib.machinery.SourceFileLoader('route', ROUTE).load_module()
+    last = None
+    while True:
+        state = route.android()
+        if state != last:
+            out('ANDROID', json.dumps({'mode': state[0], 'out': state[1]}))
+            last = state
+        time.sleep(1)
+
+
+def pipewire():
+    last = None
+    while True:
+        try:
+            objs = json.loads(subprocess.run(AS + ['pw-dump'], capture_output=True, text=True,
+                                             env=ENV, timeout=10).stdout or '[]')
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            objs = []
+        streams, profile = [], None
+        for o in objs:
+            info = o.get('info') or {}
+            props = info.get('props') or {}
+            if o.get('type') == 'PipeWire:Interface:Node' and \
+                    'android' in (props.get('application.name', '') +
+                                  props.get('application.process.binary', '')).lower():
+                fmt = (info.get('params') or {}).get('Format') or [{}]
+                streams.append({'app': props.get('application.name'),
+                                'class': props.get('media.class'),
+                                'role': props.get('media.role'),
+                                'rate': fmt[0].get('rate'), 'channels': fmt[0].get('channels'),
+                                'state': info.get('state')})
+            if o.get('type') == 'PipeWire:Interface:Device' and \
+                    props.get('device.name') == 'alsa_card.platform-sound':
+                cur = (info.get('params') or {}).get('Profile') or [{}]
+                profile = cur[0].get('description') or cur[0].get('name')
+        state = json.dumps({'profile': profile, 'android_streams': streams}, ensure_ascii=False)
+        if state != last:
+            out('PIPEWIRE', state)
+            last = state
+        time.sleep(2)
+
+
+out('START', json.dumps({'person_uid': P.pw_uid, 'container': container()}))
+for f in (notifications, android_audio, pipewire):
+    threading.Thread(target=f, daemon=True).start()
+try:
+    time.sleep(SECONDS)
+except KeyboardInterrupt:
+    pass
+out('END', json.dumps({'container': container()}))

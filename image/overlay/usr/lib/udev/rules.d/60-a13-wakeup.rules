@@ -1,0 +1,3 @@
+# Only the power key and the RTC alarm wake the phone: not the USB port,
+# whose host (a PC) talks to it all the time and would end every sleep at once
+ACTION=="add", SUBSYSTEM=="platform", DRIVER=="musb-hdrc", ATTR{power/wakeup}="disabled"

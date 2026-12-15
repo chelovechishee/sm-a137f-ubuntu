@@ -1,0 +1,30 @@
+From 98908bdadabcd9ca6d050c4bcce3b11946efd1ff Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:49:27 +0000
+Subject: [PATCH 1/2] mkcompile_h: only the first ' version ' line of $CC -v
+
+clang on a host with CUDA also prints "Found CUDA installation: ...,
+version", which went into LINUX_COMPILER and broke init/version.c.
+Mainline takes the first line too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/mkcompile_h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/mkcompile_h b/scripts/mkcompile_h
+index 1f10d91cc..58ce7293b 100755
+--- a/scripts/mkcompile_h
++++ b/scripts/mkcompile_h
+@@ -73,7 +73,7 @@ UTS_TRUNCATE="cut -b -$UTS_LEN"
+   echo \#define LINUX_COMPILE_BY \"`echo $LINUX_COMPILE_BY | $UTS_TRUNCATE`\"
+   echo \#define LINUX_COMPILE_HOST \"`echo $LINUX_COMPILE_HOST | $UTS_TRUNCATE`\"
+ 
+-  CC_VERSION=$($CC -v 2>&1 | grep ' version ' | sed 's/[[:space:]]*$//')
++  CC_VERSION=$($CC -v 2>&1 | grep ' version ' | head -n 1 | sed 's/[[:space:]]*$//')
+   LD_VERSION=$($LD -v | head -n1 | sed 's/(compatible with [^)]*)//' \
+ 		      | sed 's/[[:space:]]*$//')
+   printf '#define LINUX_COMPILER "%s"\n' "$CC_VERSION, $LD_VERSION"
+-- 
+2.53.0
+

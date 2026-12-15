@@ -1,0 +1,37 @@
+From 4c126c10f6c121aead99a7bd79688b9927229315 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 13:00:11 +0000
+Subject: [PATCH 168/174] arm64: dts: mediatek: a13ve: the RTC's power-on alarm
+
+An alarm set at power-off powers the A13 on, as Samsung's kernel
+arranges it with the preloader (Android's power-off alarm).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index bf5c034b9..4f148ec19 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -1013,10 +1013,15 @@ audio-codec {
+ 			compatible = "mediatek,mt6358-sound";
+ 		};
+ 
+-		/* LK and Samsung's kernel count its years from 1968 */
++		/*
++		 * LK and Samsung's kernel count its years from 1968. An alarm
++		 * set at power-off powers the phone on, as Samsung's kernel
++		 * arranges it with the preloader (its "power-off alarm")
++		 */
+ 		rtc {
+ 			compatible = "mediatek,mt6358-rtc";
+ 			mediatek,year-base = <1968>;
++			mediatek,power-on-alarm;
+ 		};
+ 
+ 		/*
+-- 
+2.53.0
+

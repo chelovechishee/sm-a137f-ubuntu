@@ -1,0 +1,46 @@
+From 5cc12a8c3315a06337d25803db349a552650ed75 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:24:43 +0000
+Subject: [PATCH 2/2] usb: gadget: u_ether: linearize skbs sent without
+ multi-packet transfers
+
+MediaTek's u_ether sets NETIF_F_SG on the network device but copies the
+page fragments of an skb only when it packs several packets into one
+transfer. A Linux host (rndis_host, cdc_ether) never negotiates that, so
+the skb went out as req->buf = skb->data with skb->len: the fragments
+were missing and the host dropped the TCP segments as bad checksums
+(InCsumErrors); ping and the first short segments got through. Every
+TCP connection over the USB network stalled after its first segment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/function/u_ether.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/usb/gadget/function/u_ether.c b/drivers/usb/gadget/function/u_ether.c
+index 44154452c..c075cae37 100644
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -763,6 +763,19 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 		/* ignores USB_CDC_PACKET_TYPE_DIRECTED */
+ 	}
+ 
++	/*
++	 * Without multi-packet transfers the skb itself becomes the USB
++	 * request (req->buf = skb->data, length = skb->len): the page
++	 * fragments of a scatter-gather skb (NETIF_F_SG) would not be sent
++	 * and the host would get TCP segments with garbage and a wrong
++	 * checksum. Linux hosts never ask for multi-packet transfers.
++	 */
++	if (!multi_pkt_xfer && skb_linearize(skb)) {
++		dev->net->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
+ 	spin_lock_irqsave(&dev->lock, flags);
+ 	if (dev->wrap && dev->port_usb)
+ 		skb = dev->wrap(dev->port_usb, skb);
+-- 
+2.53.0
+

@@ -1,0 +1,186 @@
+From fcc173ac95c983dce4f11b8b887ab41b21807410 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:36 +0000
+Subject: [PATCH 52/84] drm/mediatek: physical addresses where no IOMMU is
+ described
+
+The MT6768 has no SMI larb or M4U driver yet; its display engines hand
+SMI larb 0 physical addresses. A larb port that the M4U still translates
+would send them to it, and with no page table set up that stalls the
+memory bus: no memory master may start then. So the SoC's data names the
+larb and the display's ports, and binding and every crtc start check
+that those ports are as the bootloader left them (physical), refusing to
+start otherwise. Buffers then come from contiguous memory (CMA) and must
+lie below 4 GiB, which the engines' 32-bit addresses reach: a plane
+beyond that is refused.
+
+This is a stopgap until an SMI larb and M4U driver for the MT6768
+exists.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_crtc.c    |  5 +++
+ drivers/gpu/drm/mediatek/mtk_drm_drv.c | 49 ++++++++++++++++++++++++++
+ drivers/gpu/drm/mediatek/mtk_drm_drv.h | 11 ++++++
+ drivers/gpu/drm/mediatek/mtk_plane.c   | 14 ++++++++
+ 4 files changed, 79 insertions(+)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+index 30f386cbf..bb4f13acf 100644
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -354,6 +354,11 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 	if (WARN_ON(!crtc->state))
+ 		return -EINVAL;
+ 
++	/* larb ports physical, before any engine starts */
++	ret = mtk_drm_phys_larb_check(dev->dev_private);
++	if (ret)
++		return ret;
++
+ 	width = crtc->state->adjusted_mode.hdisplay;
+ 	height = crtc->state->adjusted_mode.vdisplay;
+ 	vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index 5d5eb4909..235594f58 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <linux/aperture.h>
++#include <linux/io.h>
++#include <linux/sizes.h>
+ #include <linux/component.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -619,6 +621,39 @@ static int compare_dev(struct device *dev, void *data)
+ 	return dev == (struct device *)data;
+ }
+ 
++/* a larb port's own control register: bit 0 sends it through the M4U */
++#define SMI_LARB_NONSEC_CON(port)	(0x380 + 4 * (port))
++#define SMI_LARB_MMU_EN			BIT(0)
++
++/*
++ * Where no IOMMU is described (MT6768 so far) the engines hand the larb
++ * physical addresses. A port the M4U still translates would send them
++ * to it, and with no page table set up that stalls the memory bus: no
++ * memory master may start then. Until an SMI larb driver sets the ports
++ * up, they must be as the bootloader left them.
++ */
++int mtk_drm_phys_larb_check(struct mtk_drm_private *private)
++{
++	unsigned long ports = private->data->phys_larb_ports;
++	unsigned int port;
++	u32 val;
++
++	if (!private->phys_larb)
++		return 0;
++
++	for_each_set_bit(port, &ports, 32) {
++		val = readl(private->phys_larb + SMI_LARB_NONSEC_CON(port));
++		if (val & SMI_LARB_MMU_EN) {
++			dev_err(private->dev,
++				"larb port %u goes through the M4U (%08x): no display\n",
++				port, val);
++			return -EPERM;
++		}
++	}
++
++	return 0;
++}
++
+ static int mtk_drm_bind(struct device *dev)
+ {
+ 	struct mtk_drm_private *private = dev_get_drvdata(dev);
+@@ -650,6 +685,20 @@ static int mtk_drm_bind(struct device *dev)
+ 	private->mtk_drm_bound = true;
+ 	private->dev = dev;
+ 
++	if (private->data->phys_larb && !private->phys_larb) {
++		private->phys_larb = devm_ioremap(dev, private->data->phys_larb,
++						  SZ_4K);
++		if (!private->phys_larb) {
++			put_device(private->mutex_dev);
++			return -ENOMEM;
++		}
++	}
++	ret = mtk_drm_phys_larb_check(private);
++	if (ret) {
++		put_device(private->mutex_dev);
++		return ret;
++	}
++
+ 	if (!mtk_drm_get_all_drm_priv(dev)) {
+ 		put_device(private->mutex_dev);
+ 		return 0;
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.h b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+index 7f6b41635..551edb333 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+@@ -51,6 +51,14 @@ struct mtk_mmsys_driver_data {
+ 	u16 min_width;
+ 	u16 min_height;
+ 
++	/*
++	 * With no SMI larb or IOMMU driver (MT6768 so far): the larb whose
++	 * display ports must read physical addresses, and those ports; no
++	 * memory master starts otherwise.
++	 */
++	phys_addr_t phys_larb;
++	u32 phys_larb_ports;
++
+ 	/* the mutex starts only once the output is on (mtk_crtc.c) */
+ 	bool mutex_after_output;
+ };
+@@ -69,8 +77,11 @@ struct mtk_drm_private {
+ 	struct drm_atomic_commit *suspend_state;
+ 	unsigned int mbox_index;
+ 	struct mtk_drm_private **all_drm_private;
++	void __iomem *phys_larb;	/* see mtk_mmsys_driver_data */
+ };
+ 
++int mtk_drm_phys_larb_check(struct mtk_drm_private *private);
++
+ extern struct platform_driver mtk_disp_aal_driver;
+ extern struct platform_driver mtk_disp_ccorr_driver;
+ extern struct platform_driver mtk_disp_color_driver;
+diff --git a/drivers/gpu/drm/mediatek/mtk_plane.c b/drivers/gpu/drm/mediatek/mtk_plane.c
+index 2598c8edb..ed918a4aa 100644
+--- a/drivers/gpu/drm/mediatek/mtk_plane.c
++++ b/drivers/gpu/drm/mediatek/mtk_plane.c
+@@ -11,9 +11,11 @@
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_print.h>
+ #include <linux/align.h>
++#include <linux/sizes.h>
+ 
+ #include "mtk_crtc.h"
+ #include "mtk_ddp_comp.h"
+@@ -242,6 +244,18 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
+ 	if (WARN_ON(!new_plane_state->crtc))
+ 		return 0;
+ 
++	/*
++	 * With no IOMMU (phys_larb set), the engines read physical addresses
++	 * of 32 bits; refuse a buffer beyond them.
++	 */
++	if (((struct mtk_drm_private *)plane->dev->dev_private)->phys_larb) {
++		struct drm_gem_dma_object *dma_obj = drm_fb_dma_get_gem_obj(fb, 0);
++
++		if (!dma_obj ||
++		    (u64)dma_obj->dma_addr + dma_obj->base.size > SZ_4G)
++			return -EINVAL;
++	}
++
+ 	ret = mtk_crtc_plane_check(new_plane_state->crtc, plane,
+ 				   to_mtk_plane_state(new_plane_state));
+ 	if (ret)
+-- 
+2.53.0
+

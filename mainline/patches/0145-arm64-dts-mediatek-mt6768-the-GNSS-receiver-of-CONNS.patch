@@ -1,0 +1,55 @@
+From b7fd3a4b3d25164f7088a926321424e9c8e9e145 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 15:31:29 +0000
+Subject: [PATCH 145/151] arm64: dts: mediatek: mt6768: the GNSS receiver of
+ CONNSYS; its LNA on the A13
+
+The receiver's child node in CONNSYS (a device on request only, as
+Bluetooth's) and, on the A13, the enable of the LNA on the GNSS antenna:
+GPIO166, as Samsung's device tree drives it for GPS.
+
+Data-Source: this phone's stock device tree (Samsung's, in its boot image)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts | 5 +++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi              | 8 ++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 0cf07fd87..08a69e1e2 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -1172,6 +1172,11 @@ &connsys {
+ 	status = "okay";
+ };
+ 
++/* the LNA on the GNSS antenna: GPIO166, as Samsung's tree has it */
++&connsys_gnss {
++	lna-enable-gpios = <&pio 166 GPIO_ACTIVE_HIGH>;
++};
++
+ &mfg {
+ 	domain-supply = <&mt6358_vgpu_reg>;
+ };
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 3d02b68ea..6a0e0f3bc 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -1259,6 +1259,14 @@ wifi {
+ 			bluetooth {
+ 				compatible = "mediatek,mt6768-bluetooth";
+ 			};
++
++			/*
++			 * the GNSS receiver, on BTIF's STP channel 2: a device
++			 * on request only, for now
++			 */
++			connsys_gnss: gnss {
++				compatible = "mediatek,mt6768-gnss";
++			};
+ 		};
+ 	};
+ 
+-- 
+2.53.0
+

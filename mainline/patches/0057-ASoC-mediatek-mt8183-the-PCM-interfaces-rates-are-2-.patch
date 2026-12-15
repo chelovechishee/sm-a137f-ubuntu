@@ -1,0 +1,64 @@
+From d7097ec0c470a0a6ac6a37e21a2cd441699f6782 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:36 +0000
+Subject: [PATCH 57/84] ASoC: mediatek: mt8183: the PCM interfaces' rates are
+ 2-bit fields
+
+PCM_INTF_CON1's PCM_MODE and PCM2_INTF_CON's PCM2_MODE take 0 for 8 kHz,
+1 for 16 kHz, 2 for 32 kHz and 3 for 48 kHz. The general rate code
+(MTK_AFE_RATE_48K = 10) shifted into them set PCM2_MODE to 2 and spilt
+into the AFIFO bit: the modem's PCM 2 ran at 32 kHz against a 48 kHz
+interconnect, both FIFOs overran, and a call's voice came out chopped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/mediatek/mt8183/mt8183-afe-pcm.c | 27 ++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c b/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
+index 263469953..2c90edb22 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
++++ b/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
+@@ -115,12 +115,39 @@ static unsigned int dai_memif_rate_transform(struct device *dev,
+ 	}
+ }
+ 
++/*
++ * PCM_INTF_CON1's PCM_MODE and PCM2_INTF_CON's PCM2_MODE are 2-bit fields
++ * (0 8k, 1 16k, 2 32k, 3 48k). The general code (MTK_AFE_RATE_48K = 10)
++ * shifted into them sets PCM2_MODE to 2 (32 kHz) and spills into the AFIFO
++ * bit: the modem's PCM 2 then runs at 32 kHz against a 48 kHz interconnect,
++ * both FIFOs overrun and a call's voice comes out chopped ("robotic").
++ */
++static unsigned int pcm_rate_transform(struct device *dev, unsigned int rate)
++{
++	switch (rate) {
++	case 8000:
++		return MTK_AFE_PCM_RATE_8K;
++	case 16000:
++		return MTK_AFE_PCM_RATE_16K;
++	case 32000:
++		return MTK_AFE_PCM_RATE_32K;
++	case 48000:
++		return MTK_AFE_PCM_RATE_48K;
++	default:
++		dev_warn(dev, "PCM rate %u not supported, 48 kHz instead\n", rate);
++		return MTK_AFE_PCM_RATE_48K;
++	}
++}
++
+ unsigned int mt8183_rate_transform(struct device *dev,
+ 				   unsigned int rate, int aud_blk)
+ {
+ 	switch (aud_blk) {
+ 	case MT8183_MEMIF_MOD_DAI:
+ 		return dai_memif_rate_transform(dev, rate);
++	case MT8183_DAI_PCM_1:
++	case MT8183_DAI_PCM_2:
++		return pcm_rate_transform(dev, rate);
+ 	default:
+ 		return mt8183_general_rate_transform(dev, rate);
+ 	}
+-- 
+2.53.0
+

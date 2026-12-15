@@ -1,0 +1,65 @@
+From f48b7671a55d810d82ea9e9181caba900e28fec9 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 14:38:19 +0000
+Subject: [PATCH 169/174] phy: mediatek: tphy: force the session valid in host
+ mode too
+
+With "mediatek,force-vbus" the session was forced valid only in device
+mode. A port whose VBUS is sensed by the charger and driven by its boost
+is a host too (USB OTG on the Galaxy A13): force VBUSVALID, AVALID,
+BVALID, the ID pull-up and the end of SESSEND in host mode as well, as
+MediaTek's vendor kernels do. Device mode writes the same bits as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/phy/mediatek/phy-mtk-tphy.c | 27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
+index f8aead4e0..93f7acda4 100644
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -942,19 +942,6 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 	switch (mode) {
+ 	case PHY_MODE_USB_DEVICE:
+ 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
+-		/*
+-		 * No VBUS detection wired to the PHY (it is the charger's):
+-		 * a cable is taken to be there, the session valid, as the
+-		 * vendor kernels of such phones force it
+-		 */
+-		if (instance->force_vbus) {
+-			tmp &= ~P2C_RG_SESSEND;
+-			tmp |= P2C_RG_VBUSVALID | P2C_RG_AVALID | P2C_RG_BVALID |
+-			       P2C_RG_IDPULLUP;
+-			tmp |= P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND |
+-			       P2C_FORCE_BVALID | P2C_FORCE_AVALID |
+-			       P2C_FORCE_IDPULLUP;
+-		}
+ 		break;
+ 	case PHY_MODE_USB_HOST:
+ 		tmp |= P2C_FORCE_IDDIG;
+@@ -966,6 +953,20 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 	default:
+ 		return;
+ 	}
++	/*
++	 * No VBUS detection wired to the PHY (it is the charger's): in either
++	 * role the session is taken to be valid, as the vendor kernels of
++	 * such phones force it; as a host, the port's own controller (the
++	 * Type-C one) has put VBUS out before the role is set
++	 */
++	if (instance->force_vbus && mode != PHY_MODE_USB_OTG) {
++		tmp &= ~P2C_RG_SESSEND;
++		tmp |= P2C_RG_VBUSVALID | P2C_RG_AVALID | P2C_RG_BVALID |
++		       P2C_RG_IDPULLUP;
++		tmp |= P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND |
++		       P2C_FORCE_BVALID | P2C_FORCE_AVALID |
++		       P2C_FORCE_IDPULLUP;
++	}
+ 	writel(tmp, u2_banks->com + U3P_U2PHYDTM1);
+ }
+ 
+-- 
+2.53.0
+

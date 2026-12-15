@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-wifi-rescue: unstick a Wi-Fi scan that never finishes (seen 2026-11-28:
+# wpa_supplicant kept "Reject scan trigger since one is already pending" for
+# hours, NetworkManager never saw the AP again and stayed offline).
+# Runs from a13-wifi-rescue.timer every 2 min; acts at most once per 10 min.
+set -u
+IF=wlan0
+STAMP=/run/a13-wifi-rescue.last
+log() { echo "a13-wifi-rescue: $*"; }
+
+[ "$(nmcli -t radio wifi 2>/dev/null)" = enabled ] || exit 0
+state=$(nmcli -t -g GENERAL.STATE device show "$IF" 2>/dev/null | cut -d' ' -f1)
+# connected (100) is fine; only act while disconnected / unavailable
+[ "${state:-0}" -ge 100 ] && exit 0
+
+now=$(cut -d. -f1 /proc/uptime)
+if [ -f "$STAMP" ] && [ $((now - $(cat "$STAMP"))) -lt 600 ]; then exit 0; fi
+
+# NetworkManager's LastScan is CLOCK_BOOTTIME in ms
+path=$(nmcli -t -g GENERAL.DBUS-PATH device show "$IF" 2>/dev/null)
+last=$(busctl get-property org.freedesktop.NetworkManager "$path" \
+	org.freedesktop.NetworkManager.Device.Wireless LastScan 2>/dev/null | awk '{print $2}')
+[ -n "${last:-}" ] || exit 0
+age=$((now - last / 1000))
+# after a sleep, count from the wake (a13-sleepd writes CLOCK_BOOTTIME s)
+wake=$(cat /run/a13-sleepd.wake 2>/dev/null || echo 0)
+[ $((now - ${wake%.*})) -lt "$age" ] && age=$((now - ${wake%.*}))
+[ "$age" -lt 600 ] && exit 0
+
+echo "$now" > "$STAMP"
+log "no finished scan for ${age} s while $IF is not connected; rescuing"
+wpa_cli -i "$IF" status 2>/dev/null | grep -E '^(wpa_state|freq)=' | sed 's/^/a13-wifi-rescue: wpa: /'
+wpa_cli -i "$IF" radio_work show 2>/dev/null | sed 's/^/a13-wifi-rescue: radio_work: /'
+iw dev "$IF" scan abort >/dev/null 2>&1
+wpa_cli -i "$IF" abort_scan >/dev/null 2>&1
+nmcli device wifi rescan ifname "$IF" >/dev/null 2>&1
+sleep 30
+last2=$(busctl get-property org.freedesktop.NetworkManager "$path" \
+	org.freedesktop.NetworkManager.Device.Wireless LastScan 2>/dev/null | awk '{print $2}')
+state=$(nmcli -t -g GENERAL.STATE device show "$IF" 2>/dev/null | cut -d' ' -f1)
+if [ "${last2:-0}" = "$last" ] && [ "${state:-0}" -lt 100 ]; then
+	log "scan still stuck; restarting wpa_supplicant"
+	systemctl restart wpa_supplicant.service
+else
+	log "scan finished again"
+fi

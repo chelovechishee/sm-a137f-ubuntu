@@ -1,0 +1,17 @@
+# Lift to wake: a13-lift arms the accelerometer's motion and tilt functions
+# while the screen is off (their interrupt wakes the phone from its
+# sleep), judges each event from the accelerometer's readings and has the
+# Shell (a13-phone@a13 lift.js) light the screen for a lift.
+# Settings: /etc/default/a13-lift; the person's switch: «Лицо» › «Экран».
+[Unit]
+Description=Lift to wake (a13-lift)
+After=systemd-logind.service
+
+[Service]
+EnvironmentFile=-/etc/default/a13-lift
+ExecStart=/usr/sbin/a13-lift
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

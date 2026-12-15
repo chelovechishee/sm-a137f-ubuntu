@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-wallpaper-import: a person's video (or picture) for the lock screen.
+
+    a13-wallpaper-import [options] VIDEO          the moving background
+    a13-wallpaper-import --still [options] IMAGE  the still picture
+    a13-wallpaper-import --probe FILE             what it is, what it would make
+
+Runs on the phone as the person (no root), at low priority. GStreamer
+decodes the file ONCE into the lock screen's .a13f (grey, one byte a pixel,
+the format of tools/a13-make-frames.sh; wallpaper.js shows it):
+  ~/.local/share/a13-wallpaper/frames.a13f   (a video; Settings: moving = own)
+  ~/.local/share/a13-wallpaper/still.a13f    (--still;  Settings: still = own)
+written as NAME.part and renamed when complete, so the old background stays
+until the new one is whole; a cancel (SIGTERM, SIGINT) leaves it as it was.
+
+Limits: the source at most 4K (4096 x 2160 either way) and 500 MB; the loop
+2 to 15 s (a longer video: --start and --length pick the part, by default
+its first 8 s). The picture is cropped to the screen's shape (9:20; a
+landscape clip: its middle, or --crop 0..1 across), scaled to 384 x 856 and
+kept at 15 fps (WIDTH x HEIGHT x FPS x SECONDS bytes in the GPU while the
+lock screen shows: 39 MB for 8 s; never over wallpaper.js's 96 MiB, the fps
+is lowered first). --fade S (default 0.5, 0 off) cross-fades the clip's
+continuation into its first frames so the loop has no jump.
+
+Output on stdout, one JSON object a line, for Settings' panel:
+  {"state": "probe", "width":.., "height":.., "seconds":.., "landscape":..,
+   "frames":.., "fps":.., "mb":.., "start":.., "length":.., "warnings": [..]}
+  {"state": "progress", "frame": 63, "frames": 120}
+  {"state": "done", "file": "...", "frames": 120, "fps": 15, "mb": 39.4}
+  {"state": "error", "code": "...", "message": "..."}   (exit 1)
+  {"state": "cancelled"}                                (exit 130)
+Error codes: not-found, too-big (MB), too-large (pixels), too-short,
+too-long (--length over 15), cannot-play (no decoder or not a video),
+battery-low (under 30 % off the charger; --force goes on), failed.
+Warnings: blurry (a landscape source under 720 lines), long (a source over
+15 s: a part of it is used).
+"""
+import argparse
+import json
+import os
+import signal
+import struct
+import sys
+
+import gi
+gi.require_version('Gst', '1.0')
+gi.require_version('GstApp', '1.0')
+gi.require_version('GstPbutils', '1.0')
+from gi.repository import GLib, Gst, GstApp, GstPbutils  # noqa: E402,F401  (GstApp: appsink's methods)
+
+OUT_W, OUT_H = 384, 856
+FPS = 15
+MIN_S, MAX_S, DEFAULT_PART_S = 2.0, 15.0, 8.0
+MAX_FILE = 500 * 1000 * 1000
+MAX_LONG, MAX_SHORT = 4096, 2160
+MAX_BYTES = 96 << 20                  # wallpaper.js refuses more
+BATTERY_MIN = 30
+HEADER = 32
+DIR = os.path.join(GLib.get_user_data_dir(), 'a13-wallpaper')
+ROTATED = ('rotate-90', 'rotate-270', 'flip-rotate-90', 'flip-rotate-270')
+
+cancelled = False
+
+
+def say(**obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def low_priority():
+    """nice 19 and the idle I/O class: the phone stays quick meanwhile"""
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+    nr = {'aarch64': 30, 'x86_64': 251}.get(os.uname().machine)
+    if nr:
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall(nr, 1, 0, 3 << 13)     # IOPRIO_WHO_PROCESS, self, IDLE
+        except OSError:
+            pass
+
+
+def battery_low():
+    base = '/sys/class/power_supply'
+    try:
+        for name in os.listdir(base):
+            d = os.path.join(base, name)
+            with open(os.path.join(d, 'type')) as f:
+                if f.read().strip() != 'Battery':
+                    continue
+            with open(os.path.join(d, 'capacity')) as f:
+                cap = int(f.read())
+            with open(os.path.join(d, 'status')) as f:
+                status = f.read().strip()
+            return cap < BATTERY_MIN and status not in ('Charging', 'Full')
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def probe(path, still):
+    """width and height as shown (the rotation tag applied), seconds, rotation"""
+    if not os.path.isfile(path):
+        raise Failure('not-found', f'{path}: no such file')
+    size = os.path.getsize(path)
+    if size > MAX_FILE:
+        raise Failure('too-big', f'{size / 1e6:.0f} MB, at most {MAX_FILE / 1e6:.0f} MB')
+    try:
+        info = GstPbutils.Discoverer.new(15 * Gst.SECOND).discover_uri(Gst.filename_to_uri(path))
+    except GLib.Error as e:
+        raise Failure('cannot-play', e.message)
+    if info.get_result() != GstPbutils.DiscovererResult.OK:
+        raise Failure('cannot-play', f'{info.get_result().value_nick}: {path}')
+    videos = info.get_video_streams()
+    if not videos:
+        raise Failure('cannot-play', 'no picture in the file')
+    v = videos[0]
+    w, h = v.get_width(), v.get_height()
+    tags = v.get_tags()
+    orientation = None
+    if tags:
+        ok, orientation = tags.get_string(Gst.TAG_IMAGE_ORIENTATION)
+        if not ok:
+            orientation = None
+    if orientation in ROTATED:
+        w, h = h, w
+    if max(w, h) > MAX_LONG or min(w, h) > MAX_SHORT:
+        raise Failure('too-large', f'{w}x{h}, at most 4K')
+    seconds = 0.0 if still or v.is_image() else info.get_duration() / Gst.SECOND
+    return w, h, seconds
+
+
+def plan(a, w, h, seconds):
+    """the part used, the frames and the crop; raises on a source too short"""
+    warnings = []
+    landscape = w > h
+    if landscape and h < 720:
+        warnings.append('blurry')
+    if a.still:
+        return dict(start=0.0, length=0.0, fps=FPS, frames=1, fade=0, landscape=landscape,
+                    warnings=warnings)
+    if seconds < MIN_S:
+        raise Failure('too-short', f'{seconds:.1f} s, at least {MIN_S:.0f} s')
+    start = min(max(a.start, 0.0), max(seconds - MIN_S, 0.0))
+    if a.length is not None:
+        length = a.length
+        if length > MAX_S:
+            raise Failure('too-long', f'{length:.1f} s, at most {MAX_S:.0f} s')
+    else:
+        length = seconds - start if seconds - start <= MAX_S else DEFAULT_PART_S
+    if seconds > MAX_S:
+        warnings.append('long')
+    length = min(length, seconds - start)
+    if length < MIN_S:
+        raise Failure('too-short', f'{length:.1f} s from {start:.1f} s, at least {MIN_S:.0f} s')
+    fps = FPS
+    while OUT_W * OUT_H * fps * length > MAX_BYTES and fps > 5:
+        fps -= 1
+    # in whole frames: the fade needs that many frames of the clip after the
+    # loop's end; where the clip ends sooner, the loop gives them up (but
+    # stays MIN_S long: then the fade is shorter)
+    have = int((seconds - start) * fps + 1e-6)
+    frames = round(length * fps)
+    fade = round(max(a.fade, 0.0) * fps)
+    least = round(MIN_S * fps)
+    if frames + fade > have:
+        frames = max(least, have - fade)
+        fade = max(0, min(fade, have - frames))
+    return dict(start=start, length=frames / fps, fps=fps, frames=frames,
+                fade=fade, landscape=landscape, warnings=warnings)
+
+
+def crop_box(w, h, across):
+    """left, right, top, bottom to cut for the screen's shape (cover)"""
+    want = OUT_W / OUT_H
+    if w / h > want:                       # too wide: cut the sides
+        keep = round(h * want)
+        left = round((w - keep) * min(max(across, 0.0), 1.0))
+        return left, w - keep - left, 0, 0
+    keep = round(w / want)                 # too tall: cut top and bottom evenly
+    top = (h - keep) // 2
+    return 0, 0, top, h - keep - top
+
+
+def pipeline(path, p, w, h, across, still):
+    left, right, top, bottom = crop_box(w, h, across)
+    rate = '' if still else f'videorate ! video/x-raw,framerate={p["fps"]}/1 ! '
+    desc = (f'uridecodebin uri="{Gst.filename_to_uri(path)}" name=dec ! queue ! '
+            'videoconvert ! videoflip video-direction=auto ! '
+            f'videocrop left={left} right={right} top={top} bottom={bottom} ! '
+            f'{rate}videoscale method=lanczos ! videoconvert ! '
+            f'video/x-raw,format=GRAY8,width={OUT_W},height={OUT_H},pixel-aspect-ratio=1/1 ! '
+            'appsink name=sink sync=false max-buffers=8 drop=false')
+    return Gst.parse_launch(desc)
+
+
+def blend(a, b, t):
+    """the bytes a and b mixed, t of b (numpy when it is there)"""
+    try:
+        import numpy as np
+        x = np.frombuffer(a, np.uint8).astype(np.float32)
+        y = np.frombuffer(b, np.uint8).astype(np.float32)
+        return np.rint(x + (y - x) * t).astype(np.uint8).tobytes()
+    except ImportError:
+        k = round(t * 256)
+        return bytes((c * (256 - k) + o * k + 128) >> 8 for c, o in zip(a, b))
+
+
+def wait_state(pipe, state):
+    pipe.set_state(state)
+    ret, cur, _pending = pipe.get_state(30 * Gst.SECOND)
+    if ret == Gst.StateChangeReturn.FAILURE:
+        msg = pipe.get_bus().pop_filtered(Gst.MessageType.ERROR)
+        raise Failure('cannot-play', msg.parse_error()[0].message if msg else 'no decoder')
+
+
+def bus_error(pipe):
+    msg = pipe.get_bus().pop_filtered(Gst.MessageType.ERROR)
+    if msg:
+        err, _dbg = msg.parse_error()
+        raise Failure('cannot-play', err.message)
+
+
+def decode(path, p, w, h, across, still, out):
+    """the frames into out.part, then renamed; the first FADE frames are
+    blended with the clip's continuation after the loop's end"""
+    pipe = pipeline(path, p, w, h, across, still)
+    sink = pipe.get_by_name('sink')
+    size = OUT_W * OUT_H
+    want = p['frames'] + p['fade']
+    tmp = out + '.part'
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    head = []                     # the first FADE frames, kept to blend
+    got = 0
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(b'\0' * HEADER)
+            wait_state(pipe, Gst.State.PAUSED)
+            if not still and p['start'] > 0:
+                pipe.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE,
+                                 int(p['start'] * Gst.SECOND))
+            wait_state(pipe, Gst.State.PLAYING)
+            while got < want and not cancelled:
+                sample = sink.try_pull_sample(Gst.SECOND // 2)
+                if sample is None:
+                    bus_error(pipe)
+                    if sink.is_eos():
+                        break
+                    continue
+                buf = sample.get_buffer()
+                ok, info = buf.map(Gst.MapFlags.READ)
+                if not ok:
+                    raise Failure('failed', 'a frame could not be read')
+                try:
+                    data = bytes(info.data[:size])
+                finally:
+                    buf.unmap(info)
+                if len(data) < size:
+                    raise Failure('failed', f'a frame of {len(data)} bytes')
+                if got < p['frames']:
+                    if got < p['fade']:
+                        head.append(data)
+                    f.seek(HEADER + got * size)
+                    f.write(data)
+                else:                       # the continuation: into the head
+                    j = got - p['frames']
+                    t = j / p['fade']       # 0 at the loop's end, towards 1
+                    blended = blend(data, head[j], t) if t > 0 else data
+                    f.seek(HEADER + j * size)
+                    f.write(blended)
+                got += 1
+                if not still:
+                    say(state='progress', frame=min(got, p['frames']), frames=p['frames'])
+            if cancelled:
+                raise KeyboardInterrupt
+            count = min(got, p['frames'])
+            if count < (1 if still else round(MIN_S * p['fps'])):
+                bus_error(pipe)
+                raise Failure('too-short' if got else 'cannot-play',
+                              f'{got} frames decoded')
+            # a short clip: the head frames not blended stay as they were
+            f.seek(0)
+            f.write(struct.pack('<4sHHHHHHH14x', b'A13F', 1, 0, OUT_W, OUT_H, count, p['fps'], 1))
+            f.truncate(HEADER + count * size)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, out)
+        return count
+    finally:
+        pipe.set_state(Gst.State.NULL)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main():
+    global cancelled
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('file')
+    ap.add_argument('--still', action='store_true', help='a still picture (one frame)')
+    ap.add_argument('--probe', action='store_true', help='only say what it would make')
+    ap.add_argument('--start', type=float, default=0.0, help='seconds into the video')
+    ap.add_argument('--length', type=float, help='the loop, 2..15 s')
+    ap.add_argument('--crop', type=float, default=0.5, help='landscape: 0 left .. 1 right')
+    ap.add_argument('--fade', type=float, default=0.5, help='loop cross-fade, seconds')
+    ap.add_argument('--out', help='instead of ~/.local/share/a13-wallpaper/...')
+    ap.add_argument('--force', action='store_true', help='also on a low battery')
+    a = ap.parse_args()
+
+    def stop(_sig, _frame):
+        global cancelled
+        cancelled = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    Gst.init(None)
+    try:
+        w, h, seconds = probe(a.file, a.still)
+        p = plan(a, w, h, seconds)
+        mb = OUT_W * OUT_H * p['frames'] / 1e6
+        say(state='probe', width=w, height=h, seconds=round(seconds, 3),
+            landscape=p['landscape'], frames=p['frames'], fps=p['fps'], mb=round(mb, 1),
+            start=round(p['start'], 3), length=round(p['length'], 3), warnings=p['warnings'])
+        if a.probe:
+            return 0
+        if not a.force and battery_low():
+            raise Failure('battery-low', f'under {BATTERY_MIN} % off the charger')
+        low_priority()
+        out = a.out or os.path.join(DIR, 'still.a13f' if a.still else 'frames.a13f')
+        count = decode(a.file, p, w, h, a.crop, a.still, out)
+        say(state='done', file=out, frames=count, fps=p['fps'],
+            mb=round(OUT_W * OUT_H * count / 1e6, 1))
+        return 0
+    except KeyboardInterrupt:
+        say(state='cancelled')
+        return 130
+    except Failure as e:
+        if cancelled:
+            say(state='cancelled')
+            return 130
+        say(state='error', code=e.code, message=str(e))
+        return 1
+    except (GLib.Error, OSError) as e:
+        say(state='error', code='failed', message=str(e))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,39 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-update-snapshot: the system's state before the automatic updates
+# (apt-daily-upgrade.service.d/10-a13.conf runs it first): every installed
+# package's version and a copy of /etc, in /var/backups/a13-updates/<time>,
+# the time in UTC as Ubuntu's snapshot archive names it (20261206T031500Z).
+# a13-updates shows what changed since and puts the old versions back.
+#
+# A new snapshot only when the packages changed since the last one: the
+# last one is then still the state before the next update. The newest 10
+# are kept (about 2 MB each).
+set -euo pipefail
+D=/var/backups/a13-updates
+KEEP=10
+umask 077
+mkdir -p "$D"
+
+list=$(dpkg-query -W -f '${db:Status-Abbrev}${binary:Package}=${Version}\n' | sed -n 's/^ii *//p' | sort)
+last=$(ls -1d "$D"/2*Z 2>/dev/null | tail -1 || true)
+if [ -n "$last" ] && [ "$list" = "$(cat "$last/packages" 2>/dev/null)" ]; then
+	echo "a13-update-snapshot: no package changed since $(basename "$last")"
+	exit 0
+fi
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+new="$D/.$stamp"
+mkdir "$new"
+printf '%s\n' "$list" > "$new/packages"
+apt-mark showhold > "$new/held" 2>/dev/null || true
+# /etc without the Android container's images (2+ GB, its own download)
+# (tar's 1 is "a file changed while read": still a good copy)
+{ tar -C / --one-file-system --exclude=./etc/waydroid-extra -cf - ./etc 2>/dev/null || [ $? -eq 1 ]; } |
+	zstd -q -6 -o "$new/etc.tar.zst"
+mv "$new" "$D/$stamp"
+echo "a13-update-snapshot: $stamp, $(wc -l < "$D/$stamp/packages") packages"
+
+ls -1d "$D"/2*Z | head -n -"$KEEP" | while read -r old; do
+	rm -rf -- "$old"
+done

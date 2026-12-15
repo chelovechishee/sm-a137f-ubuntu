@@ -1,0 +1,131 @@
+# The system: USB network and ssh, Wi-Fi, and the desktop below. Both
+# profiles of image/build-rootfs.sh install this list without recommends;
+# A13_PROFILE=owner adds packages-owner.txt to it, and the features of
+# A13_PROFILE=release are packages of their own (image/features/*.list).
+systemd-sysv
+systemd-resolved
+systemd-timesyncd
+udev
+dbus
+kmod
+sudo
+openssh-server
+iproute2
+iputils-ping
+netbase
+ca-certificates
+curl
+less
+nano
+vim-tiny
+bash-completion
+locales
+tzdata
+htop
+usbutils
+e2fsprogs
+f2fs-tools
+dosfstools
+wpasupplicant
+iw
+wireless-regdb
+rfkill
+network-manager
+# the mixer by hand (amixer)
+alsa-utils
+# the phone's sound devices for PipeWire (our UCM in the overlay needs it)
+alsa-ucm-conf
+# event sounds and the ringtone (feedbackd, GNOME Shell: GSound, libcanberra)
+# through PipeWire's PulseAudio server: libcanberra's ALSA backend does not
+# stop a sound it was told to cancel, so a song as the ringtone played on to
+# its end after the call was answered or declined
+libcanberra-pulse
+# the ring and the vibration of a call, the taps' ticks (GNOME Calls and the
+# Shell ask it over D-Bus): only a Recommends of theirs, so named here; rc3
+# went out without it and an incoming call neither rang nor buzzed
+feedbackd
+# a13-ringtone converts the user's song with gst-launch-1.0
+gstreamer1.0-tools
+# Bluetooth: bluetoothd, btmgmt (a13-bt gives the controller the phone's
+# address with it), bluetoothctl; GNOME's panel and PipeWire's Bluetooth
+# audio (gnome-bluetooth, libspa-0.2-bluetooth) are in already
+bluez
+# the battery for the desktop (Samsung's sec-battery charges by itself)
+upower
+# automatic security updates (on the charger only: powermgmt-base tells it;
+# etc/apt/apt.conf.d/52a13-unattended-upgrades)
+unattended-upgrades
+powermgmt-base
+# Samsung's vendor partition is mapped out of super (a13-lpmap, a13-vendor)
+dmsetup
+zstd
+
+# X: gdm3 and gnome-settings-daemon need xset/xrandr from
+# x11-xserver-utils; the X server itself is for KERNEL=samsung only
+# (packages-x11.txt): GNOME 50 on 26.04 has no X11 session
+x11-xserver-utils
+fonts-dejavu-core
+
+# GNOME on Wayland (KMS from a13fb, drawn by llvmpipe) with GDM; the first
+# boot asks for the language, the time zone and the account
+# (gnome-initial-setup). The on-screen keyboard follows the text fields
+# through IBus: GTK's IBus modules and the accessibility bus with it.
+gdm3
+gnome-session
+gnome-shell
+gnome-shell-extension-prefs
+gnome-settings-daemon
+gnome-control-center
+gnome-initial-setup
+gnome-keyring
+libpam-gnome-keyring
+gnome-terminal
+nautilus
+gnome-text-editor
+loupe
+gnome-calculator
+gnome-clocks
+network-manager-gnome
+dbus-user-session
+polkitd
+pkexec
+accountsservice
+adwaita-icon-theme
+# the apps' icons (Numix Circle; the theme A13, image/overlay/usr/share/icons)
+numix-icon-theme-circle
+fonts-cantarell
+libgl1-mesa-dri
+mesa-utils
+xdg-user-dirs
+ibus
+ibus-gtk3
+ibus-gtk4
+at-spi2-core
+# realtime priority for PipeWire and the Shell's KMS thread
+rtkit
+# emoji in the Shell, GTK and the browser
+fonts-noto-color-emoji
+# contacts for the dialer and the messages (evolution-data-server)
+gnome-contacts
+# the zram swap (/usr/lib/systemd/zram-generator.conf.d/50-a13.conf: half the RAM, zstd);
+# the kernel needs CONFIG_ZRAM (a13.fragment), else boot waits 90 s for it
+systemd-zram-generator
+# the accelerometer and light sensors to D-Bus (screen rotation, automatic
+# brightness); udev starts it only once the kernel has such a sensor
+iio-sensor-proxy
+# Python access to the address book (EDS), for importing contacts as vCards
+gir1.2-ebook-1.2
+gir1.2-edataserver-1.2
+gir1.2-ebookcontacts-1.2
+dialog
+libopengl0
+# the camera through GStreamer (libcamerasrc, gstreamer1.0-libcamera +a13.N
+# from LOCAL_DEBS when there), also from Python (face unlock, Compass)
+gstreamer1.0-libcamera
+gir1.2-gstreamer-1.0
+python3-gi
+gir1.2-adw-1
+# the photos to a computer over the USB cable (MTP, umtprd on FunctionFS;
+# usr/sbin/a13-mtp, a13-mtp-notify): from universe, its unit is not
+# enabled by the package and stays off
+umtp-responder

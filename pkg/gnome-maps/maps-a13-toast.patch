@@ -1,0 +1,205 @@
+Description: Maps for the SM-A137F: toasts that fit a 540 px screen
+ An AdwToast title is one ellipsized line: «Включите слу…» beside a
+ «Параметры м…» button on the phone (540 px, text 1.4).
+ - utils.js createToast(): the text is a wrapping label (24 characters
+   wide at most: AdwToastOverlay gives a toast the height for its natural
+   width, so a wider label would wrap within it and overflow); with
+   buttonBelow the button goes under the text. A toast with a button stays
+   10 s instead of 5.
+ - All of Maps' toasts use it; "Turn on location services" puts «Параметры
+   местоположения» under the text when the window is narrow.
+ - CSS: toasts get 24 px corners instead of a pill's round ends, which
+   would clip two or three lines.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-09
+
+diff -ruN a/data/gnome-maps.css b/data/gnome-maps.css
+--- a/data/gnome-maps.css
++++ b/data/gnome-maps.css
+@@ -178,3 +178,14 @@
+     color: var(--popover-fg-color);
+     box-shadow: 0 1px 3px 1px alpha(black, 0.12), 0 2px 8px 2px alpha(black, 0.12);
+ }
++
++/* a13: toasts (Utils.createToast): their text may wrap to two or three
++ * lines, which a pill's round ends would clip
++ */
++toast {
++    border-radius: 24px;
++}
++
++.a13-toast-below {
++    margin: 4px 0 8px 0;
++}
+diff -ruN a/src/favoriteListRow.js b/src/favoriteListRow.js
+--- a/src/favoriteListRow.js
++++ b/src/favoriteListRow.js
+@@ -26,6 +26,7 @@
+ import Gtk from 'gi://Gtk';
+ 
+ import {PlaceListRow} from './placeListRow.js';
++import * as Utils from './utils.js';
+ 
+ const _ = gettext.gettext;
+ 
+@@ -38,13 +39,14 @@
+     }
+ 
+     _onRemoveClicked() {
+-        const undoToast =
+-            new Adw.Toast({ title:        _("Favorite removed"),
+-                            button_label: _("_Undo") });
+-
+-        undoToast.connect('button-clicked', () => {
+-            this._placeItem.isFavorite = true;
+-            this._filter.changed(Gtk.FilterChange.DIFFERENT);
++        // a13: the text wraps (Utils.createToast)
++        const undoToast = Utils.createToast({
++            title: _("Favorite removed"),
++            buttonLabel: _("_Undo"),
++            onButton: () => {
++                this._placeItem.isFavorite = true;
++                this._filter.changed(Gtk.FilterChange.DIFFERENT);
++            }
+         });
+ 
+         this.get_root().addToast(undoToast);
+diff -ruN a/src/mainWindow.js b/src/mainWindow.js
+--- a/src/mainWindow.js
++++ b/src/mainWindow.js
+@@ -655,20 +655,25 @@
+ 
+             case Geoclue.State.DENIED:
+                 this._cancelLocating();
+-                let locationServiceToast =
+-                    new Adw.Toast({ title: _("Turn on location services"),
+-                                    button_label: _("Location Settings") });
++                /* a13: the text wraps, and on a narrow window the button
++                 * goes under it («Включите слу…» / «Параметры м…» beside
++                 * each other at 540 px)
++                 */
++                let locationServiceToast = Utils.createToast({
++                    title: _("Turn on location services"),
++                    buttonLabel: _("Location Settings"),
++                    buttonBelow: this.application.adaptive_mode,
++                    onButton: () => {
++                        let privacyInfo =
++                            Gio.DesktopAppInfo.new('gnome-location-panel.desktop');
+ 
+-                locationServiceToast.connect('button-clicked', () => {
+-                    let privacyInfo =
+-                        Gio.DesktopAppInfo.new('gnome-location-panel.desktop');
++                        try {
++                            let display = Gdk.Display.get_default();
+ 
+-                    try {
+-                        let display = Gdk.Display.get_default();
+-
+-                        privacyInfo.launch([], display.get_app_launch_context());
+-                    } catch(e) {
+-                        Utils.debug('launching privacy panel failed: ' + e);
++                            privacyInfo.launch([], display.get_app_launch_context());
++                        } catch(e) {
++                            Utils.debug('launching privacy panel failed: ' + e);
++                        }
+                     }
+                 });
+ 
+diff -ruN a/src/mapView.js b/src/mapView.js
+--- a/src/mapView.js
++++ b/src/mapView.js
+@@ -1320,13 +1320,14 @@
+         let viewport = this.map.viewport;
+ 
+         if (viewport.zoom_level < OSMEdit.MIN_ADD_LOCATION_ZOOM_LEVEL) {
+-            let zoomInToast =
+-                new Adw.Toast({ title: _("Zoom in to add location"),
+-                                button_label: _("Zoom In") });
+-
+-            zoomInToast.connect('button-clicked', () => {
+-                this.map.go_to_full(this._latitude, this._longitude,
+-                                    OSMEdit.MIN_ADD_LOCATION_ZOOM_LEVEL);
++            // a13: the text wraps (Utils.createToast)
++            let zoomInToast = Utils.createToast({
++                title: _("Zoom in to add location"),
++                buttonLabel: _("Zoom In"),
++                onButton: () => {
++                    this.map.go_to_full(this._latitude, this._longitude,
++                                        OSMEdit.MIN_ADD_LOCATION_ZOOM_LEVEL);
++                }
+             });
+ 
+             this._mainWindow.addToast(zoomInToast);
+diff -ruN a/src/utils.js b/src/utils.js
+--- a/src/utils.js
++++ b/src/utils.js
+@@ -28,6 +28,7 @@
+ import Gio from 'gi://Gio';
+ import Gtk from 'gi://Gtk';
+ import Adw from 'gi://Adw';
++import Pango from 'gi://Pango';
+ import GWeather from 'gi://GWeather';
+ 
+ import {Settings} from './settings.js';
+@@ -410,12 +411,55 @@
+     return normalized.replace(ACCENTS_REGEX, '');
+ }
+ 
+-export function showToastInOverlay(message, overlay) {
+-    let toast = new Adw.Toast({
+-        title: message,
+-    });
++/* a13: a toast whose text wraps: an AdwToast title is one ellipsized
++ * line («Включите слу…» on a 540 px phone with large text). With
++ * buttonBelow its button goes under the text, for a long button label
++ * beside a long text leaves room for neither. A toast with a button stays
++ * 10 s instead of 5: time to read two lines and reach for it.
++ */
++export function createToast({ title, buttonLabel = null, onButton = null,
++                              buttonBelow = false }) {
++    let toast = new Adw.Toast({ timeout: buttonLabel ? 10 : 5 });
++    /* AdwToastOverlay gives a toast the height for its natural width:
++     * a label as wide as the screen would wrap in a smaller one and
++     * overflow it; a label narrower than the screen is laid out as
++     * measured
++     */
++    let label = new Gtk.Label({ label: title,
++                                wrap: true,
++                                wrap_mode: Pango.WrapMode.WORD_CHAR,
++                                max_width_chars: 24,
++                                xalign: 0,
++                                hexpand: true });
++
++    if (buttonLabel && buttonBelow) {
++        let button = new Gtk.Button({ label: buttonLabel,
++                                      use_underline: true,
++                                      halign: Gtk.Align.START });
++        button.connect('clicked', () => {
++            toast.dismiss();
++            onButton();
++        });
++
++        let box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL,
++                                spacing: 8,
++                                css_classes: ['a13-toast-below'] });
++        box.append(label);
++        box.append(button);
++        toast.custom_title = box;
++    } else {
++        toast.custom_title = label;
++        if (buttonLabel) {
++            toast.button_label = buttonLabel;
++            toast.connect('button-clicked', onButton);
++        }
++    }
++
++    return toast;
++}
+ 
+-    overlay.add_toast(toast);
++export function showToastInOverlay(message, overlay) {
++    overlay.add_toast(createToast({ title: message }));
+ }
+ 
+ let decoder = new TextDecoder('utf-8');

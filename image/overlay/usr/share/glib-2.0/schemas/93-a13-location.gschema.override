@@ -1,0 +1,7 @@
+# Location on: GNOME Maps shows where the phone is (the person's wish,
+# 12-08). It comes only from the phone's own GPS, which runs only while an
+# app asks for an exact position (a13-location); GeoClue has no online
+# source here (etc/geoclue/conf.d/90-a13-location.conf). The switch in
+# Settings › Конфиденциальность › Местоположение turns it all off.
+[org.gnome.system.location]
+enabled=true

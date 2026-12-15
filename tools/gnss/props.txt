@@ -1,0 +1,18 @@
+# a13-gnss: the Android properties Samsung's mnld, libmnl, libnvram and the
+# GPS HAL read (found in the binaries), with the values this phone's Android
+# had. Nothing identifying. Read by libgnss-shim.so (A13_GNSS_PROPS).
+ro.build.type=user
+ro.debuggable=0
+ro.hardware=mt6768
+ro.boot.hardware=mt6768
+ro.product.first_api_level=31
+ro.vendor.mtk_gps_support=1
+ro.vendor.mtk_log_hide_gps=2
+ro.vendor.mtk_eccci_c2k=1
+ro.vendor.mtk_protocol1_rat_config=C/Lf/Lt/W/T/G
+persist.vendor.connsys.chipid=0x6768
+vendor.connsys.adie.chipid=0x0000
+vendor.connsys.driver.ready=yes
+vendor.service.nvram_init=Ready
+vendor.debug.gps.support.l5=1
+vendor.gpsdbglog.enable=0

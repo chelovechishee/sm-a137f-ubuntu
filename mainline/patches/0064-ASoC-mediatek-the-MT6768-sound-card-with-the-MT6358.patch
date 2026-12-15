@@ -1,0 +1,351 @@
+From 8f7e64d38f7ccaee4fc328d6101b4f8583ef5650 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 64/84] ASoC: mediatek: the MT6768 sound card with the MT6358
+
+The sound card of MT6768 phones with the MT6358 codec: the earpiece, the
+headset jack and the microphones on the codec through the ADDA interface
+(MTKAIF), the loudspeaker on an I2S amplifier on I2S1, named by the
+device tree. Playback_1/2 go to ADDA or I2S1, Capture_1/2 come from
+ADDA; the hostless speech stream clocks the path between the modem's PCM
+2 and the codec in a call. Which back end a stream goes to is the AFE's
+mixer, set by user space (ALSA UCM).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), sound/soc/mediatek/mt6768/mt6768-mt6358.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/mediatek/Kconfig                |  11 +
+ sound/soc/mediatek/mt8183/Makefile        |   1 +
+ sound/soc/mediatek/mt8183/mt6768-mt6358.c | 287 ++++++++++++++++++++++
+ 3 files changed, 299 insertions(+)
+ create mode 100644 sound/soc/mediatek/mt8183/mt6768-mt6358.c
+
+diff --git a/sound/soc/mediatek/Kconfig b/sound/soc/mediatek/Kconfig
+index e53e8258d..6c9da3833 100644
+--- a/sound/soc/mediatek/Kconfig
++++ b/sound/soc/mediatek/Kconfig
+@@ -151,6 +151,17 @@ config SND_SOC_MT8183
+ 	  Select Y if you have such device.
+ 	  If unsure select "N".
+ 
++config SND_SOC_MT6768_MT6358
++	tristate "ASoC Audio driver for MT6768 with the MT6358 codec"
++	depends on SND_SOC_MT8183 && I2C
++	select SND_SOC_MT6358
++	help
++	  This adds the sound card of MT6768 phones with the MT6358 codec
++	  (earpiece, headset, microphones) and an I2S speaker amplifier,
++	  such as the Samsung Galaxy A13 (SM-A137F).
++	  Select Y if you have such device.
++	  If unsure select "N".
++
+ config SND_SOC_MT8183_MT6358_TS3A227E_MAX98357A
+ 	tristate "ASoC Audio driver for MT8183 with MT6358 TS3A227E MAX98357A RT1015 codec"
+ 	depends on I2C && GPIOLIB
+diff --git a/sound/soc/mediatek/mt8183/Makefile b/sound/soc/mediatek/mt8183/Makefile
+index 0d0dcdde0..eeac534f9 100644
+--- a/sound/soc/mediatek/mt8183/Makefile
++++ b/sound/soc/mediatek/mt8183/Makefile
+@@ -11,5 +11,6 @@ snd-soc-mt8183-afe-y := \
+ 	mt8183-dai-adda.o
+ 
+ obj-$(CONFIG_SND_SOC_MT8183) += snd-soc-mt8183-afe.o
++obj-$(CONFIG_SND_SOC_MT6768_MT6358) += mt6768-mt6358.o
+ obj-$(CONFIG_SND_SOC_MT8183_MT6358_TS3A227E_MAX98357A) += mt8183-mt6358-ts3a227-max98357.o
+ obj-$(CONFIG_SND_SOC_MT8183_DA7219_MAX98357A) += mt8183-da7219-max98357.o
+diff --git a/sound/soc/mediatek/mt8183/mt6768-mt6358.c b/sound/soc/mediatek/mt8183/mt6768-mt6358.c
+new file mode 100644
+index 000000000..04af726e2
+--- /dev/null
++++ b/sound/soc/mediatek/mt8183/mt6768-mt6358.c
+@@ -0,0 +1,287 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The sound card of MT6768 phones with the MT6358 codec: the earpiece,
++ * the headset jack and the microphones on the codec, through the ADDA
++ * interface (MTKAIF); the loudspeaker on an I2S amplifier on I2S1, named
++ * by the device tree.
++ *
++ * The streams the front end can play and record, and the back ends:
++ *
++ *   Playback_1 (DL1), Playback_2 (DL2)    ->  ADDA (the codec), I2S1 (speaker)
++ *   Capture_1 (UL1), Capture_2 (UL2)      <-  ADDA (the codec's microphones)
++ *   Hostless_Speech                       <-> ADDA, PCM 2 (the modem)
++ *
++ * Which back end a stream goes to is the AFE's mixer ("I2S1_CH1 DL1_CH1",
++ * "ADDA_DL_CH1 DL1_CH1", ...), set by user space (ALSA UCM). In a call the
++ * voice goes between the modem's PCM 2 and the codec inside the AFE; the
++ * hostless stream only clocks that path, no data reaches memory.
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++/* the playback streams: what the codec and the amplifier both take */
++static int mt6768_mt6358_fe_startup(struct snd_pcm_substream *substream)
++{
++	static const unsigned int rates[] = { 48000 };
++	static const struct snd_pcm_hw_constraint_list rate_list = {
++		.count = ARRAY_SIZE(rates),
++		.list = rates,
++	};
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	ret = snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
++					 &rate_list);
++	if (ret < 0)
++		return ret;
++
++	return snd_pcm_hw_constraint_minmax(runtime,
++					    SNDRV_PCM_HW_PARAM_CHANNELS, 1, 2);
++}
++
++static const struct snd_soc_ops mt6768_mt6358_fe_ops = {
++	.startup = mt6768_mt6358_fe_startup,
++};
++
++/* I2S1: two 32-bit slots a frame, whatever the stream's format */
++static int mt6768_mt6358_i2s_fixup(struct snd_soc_pcm_runtime *rtd,
++				   struct snd_pcm_hw_params *params)
++{
++	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++	snd_mask_none(fmt);
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
++	return 0;
++}
++
++SND_SOC_DAILINK_DEFS(playback1,
++	DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(playback2,
++	DAILINK_COMP_ARRAY(COMP_CPU("DL2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(capture1,
++	DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(capture2,
++	DAILINK_COMP_ARRAY(COMP_CPU("UL2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(hostless_speech,
++	DAILINK_COMP_ARRAY(COMP_CPU("Hostless Speech DAI")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(primary_codec,
++	DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
++	DAILINK_COMP_ARRAY(COMP_CODEC("mt6358-sound", "mt6358-snd-codec-aif1")),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(pcm2,
++	DAILINK_COMP_ARRAY(COMP_CPU("PCM 2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++/* the codec is filled in from the device tree */
++SND_SOC_DAILINK_DEFS(i2s1,
++	DAILINK_COMP_ARRAY(COMP_CPU("I2S1")),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++#define MT6768_FE(_name, _link, _playback)				\
++	{								\
++		.name = _name,						\
++		.stream_name = _name,					\
++		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,			\
++			     SND_SOC_DPCM_TRIGGER_PRE },		\
++		.dynamic = 1,						\
++		.playback_only = _playback,				\
++		.capture_only = !(_playback),				\
++		.ops = &mt6768_mt6358_fe_ops,				\
++		SND_SOC_DAILINK_REG(_link),				\
++	}
++
++static struct snd_soc_dai_link mt6768_mt6358_links[] = {
++	MT6768_FE("Playback_1", playback1, 1),
++	MT6768_FE("Playback_2", playback2, 1),
++	MT6768_FE("Capture_1", capture1, 0),
++	MT6768_FE("Capture_2", capture2, 0),
++	{
++		.name = "Hostless_Speech",
++		.stream_name = "Hostless_Speech",
++		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
++			     SND_SOC_DPCM_TRIGGER_PRE },
++		.dynamic = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(hostless_speech),
++	},
++
++	{
++		.name = "Primary Codec",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(primary_codec),
++	},
++	{
++		.name = "PCM 2",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(pcm2),
++	},
++	{
++		.name = "Speaker",
++		.no_pcm = 1,
++		.playback_only = 1,
++		.ignore_suspend = 1,
++		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
++			   SND_SOC_DAIFMT_CBC_CFC,
++		.be_hw_params_fixup = mt6768_mt6358_i2s_fixup,
++		SND_SOC_DAILINK_REG(i2s1),
++	},
++};
++
++static const struct snd_soc_dapm_widget mt6768_mt6358_widgets[] = {
++	SND_SOC_DAPM_SPK("Speaker", NULL),
++	SND_SOC_DAPM_SPK("Earpiece", NULL),
++	SND_SOC_DAPM_HP("Headphones", NULL),
++	SND_SOC_DAPM_MIC("Main Mic", NULL),
++	SND_SOC_DAPM_MIC("Sub Mic", NULL),
++	SND_SOC_DAPM_MIC("Headset Mic", NULL),
++	/* the codec's own sine generator ("DAC In Mux" Sgen), for tests */
++	SND_SOC_DAPM_SIGGEN("Sine Generator"),
++	/*
++	 * The modem at the far end of PCM 2. On a fully routed card the
++	 * AFE's own MD1_TO_AFE/AFE_TO_MD1 input and output are no endpoints:
++	 * without these PCM 2's DAI widgets have no complete path, stay off,
++	 * and so does PCM2_INTF_CON's enable (its PCM_2_EN supply).
++	 */
++	SND_SOC_DAPM_SPK("Modem Uplink", NULL),
++	SND_SOC_DAPM_MIC("Modem Downlink", NULL),
++};
++
++static const struct snd_soc_dapm_route mt6768_mt6358_routes[] = {
++	{ "Modem Uplink", NULL, "AFE_TO_MD1" },
++	{ "MD1_TO_AFE", NULL, "Modem Downlink" },
++};
++
++static const struct snd_kcontrol_new mt6768_mt6358_controls[] = {
++	SOC_DAPM_PIN_SWITCH("Speaker"),
++	SOC_DAPM_PIN_SWITCH("Earpiece"),
++	SOC_DAPM_PIN_SWITCH("Headphones"),
++};
++
++static struct snd_soc_card mt6768_mt6358_card = {
++	.name = "mt6768-mt6358",
++	.owner = THIS_MODULE,
++	.dai_link = mt6768_mt6358_links,
++	.num_links = ARRAY_SIZE(mt6768_mt6358_links),
++	.dapm_widgets = mt6768_mt6358_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(mt6768_mt6358_widgets),
++	.dapm_routes = mt6768_mt6358_routes,
++	.num_dapm_routes = ARRAY_SIZE(mt6768_mt6358_routes),
++	.controls = mt6768_mt6358_controls,
++	.num_controls = ARRAY_SIZE(mt6768_mt6358_controls),
++	.fully_routed = true,
++};
++
++static struct snd_soc_dai_link *mt6768_mt6358_speaker_link(void)
++{
++	struct snd_soc_card *card = &mt6768_mt6358_card;
++	struct snd_soc_dai_link *link;
++	int i;
++
++	for_each_card_prelinks(card, i, link)
++		if (!strcmp(link->name, "Speaker"))
++			return link;
++
++	return NULL;
++}
++
++static int mt6768_mt6358_probe(struct platform_device *pdev)
++{
++	struct snd_soc_card *card = &mt6768_mt6358_card;
++	struct snd_soc_dai_link *link, *speaker_link;
++	struct device *dev = &pdev->dev;
++	struct device_node *platform, *speaker;
++	int i, ret;
++
++	card->dev = dev;
++
++	ret = snd_soc_of_parse_card_name(card, "model");
++	if (ret)
++		return ret;
++
++	ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
++	if (ret)
++		return ret;
++
++	platform = of_parse_phandle(dev->of_node, "mediatek,platform", 0);
++	if (!platform)
++		return dev_err_probe(dev, -EINVAL,
++				     "no mediatek,platform (the AFE)\n");
++
++	for_each_card_prelinks(card, i, link)
++		if (!link->platforms->name)
++			link->platforms->of_node = platform;
++
++	/* the loudspeaker's amplifier, if the board has one on I2S1 */
++	speaker_link = mt6768_mt6358_speaker_link();
++	speaker = of_get_child_by_name(dev->of_node, "speaker-codecs");
++	if (speaker) {
++		ret = snd_soc_of_get_dai_link_codecs(dev, speaker, speaker_link);
++		of_node_put(speaker);
++		if (ret) {
++			of_node_put(platform);
++			return dev_err_probe(dev, ret,
++					     "no speaker amplifier\n");
++		}
++	} else {
++		speaker_link->ignore = 1;
++	}
++
++	ret = devm_snd_soc_register_card(dev, card);
++	if (ret && speaker)
++		snd_soc_of_put_dai_link_codecs(speaker_link);
++
++	of_node_put(platform);
++	return ret;
++}
++
++static void mt6768_mt6358_remove(struct platform_device *pdev)
++{
++	struct snd_soc_dai_link *speaker_link = mt6768_mt6358_speaker_link();
++
++	if (!speaker_link->ignore)
++		snd_soc_of_put_dai_link_codecs(speaker_link);
++}
++
++static const struct of_device_id mt6768_mt6358_dt_match[] = {
++	{ .compatible = "mediatek,mt6768-mt6358-sound" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6768_mt6358_dt_match);
++
++static struct platform_driver mt6768_mt6358_driver = {
++	.driver = {
++		.name = "mt6768-mt6358",
++		.of_match_table = mt6768_mt6358_dt_match,
++		.pm = &snd_soc_pm_ops,
++	},
++	.probe = mt6768_mt6358_probe,
++	.remove = mt6768_mt6358_remove,
++};
++module_platform_driver(mt6768_mt6358_driver);
++
++MODULE_DESCRIPTION("MT6768 with MT6358 ALSA SoC machine driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

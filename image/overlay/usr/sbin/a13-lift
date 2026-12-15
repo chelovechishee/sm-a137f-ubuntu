@@ -1,0 +1,825 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-lift: lift to wake. Picking the phone up and holding it to look at
+# lights the screen on the lock screen, as the power key does, also from
+# the system sleep (s2idle).
+#
+# The accelerometer (LIS2DS12, st_accel) watches while the screen is off:
+# its INT1 reaches GPIO2, an EINT that wakes the system. This daemon turns
+# its two event functions on when the screen goes off and off when it
+# comes on (sysfs, events/):
+#   - motion, the chip's wake-up (in_accel_roc_either_*): any axis moving
+#     faster than a threshold; the quick path;
+#   - tilt (in_accel_mag_referenced_rising_en): gravity turned by more than
+#     35 degrees from where it last was (the first one held for 2 s); slow
+#     but rare in a pocket: it alone stays on while the quick path pauses
+#     and while the phone lies in a pocket's pose (see below).
+# The chip then samples at 25 Hz in its low-power mode (5.5 uA). An event
+# resumes the system (a13-sleepd counts it as the person's wake, kind
+# "lift"), and this daemon reads the accelerometer at RATE Hz for up to
+# DECIDE s to judge it. Each verdict goes to /run/a13-lift/verdict
+# ({"at": CLOCK_BOOTTIME s, "lit": bool}, written after the chip is armed
+# again): a13-sleepd, which keeps the phone awake A13_SLEEP_LIFT_GRACE s
+# after such a wake, sleeps again at once on "lit": false (a lift lights
+# the screen, which keeps the phone awake); with no verdict (nothing
+# armed, the daemon gone) the grace runs out. A lift is:
+#   - a reading pose: the screen up and toward the face, PITCH_MIN to
+#     PITCH_MAX degrees from flat, rolled at most ROLL_MAX, held steady
+#     for HOLD s (each axis within STEADY g of the window's mean, |a|
+#     within MAG_TOL of 1 g): a walk, a ride, a bag never hold that still;
+#   - turned into it: at least TURN degrees from the last steady pose seen
+#     with the screen off (a phone in a pocket, on a bed, in a holder, or
+#     held on after the screen went off, has not turned); with no such pose
+#     known, the steady pose must have been reached during the read.
+# For KEY_GUARD s after the power key turned the screen off nothing is
+# armed: the person putting the phone away moves it as much as a lift
+# does, and the phone is awake then anyway (a13-sleepd waits longer), so
+# such events cost no wake, only a judgement and a log line each (12 % of
+# the events of 12-11). It is armed when that time is up, from the pose it
+# has come to then.
+# A lift writes /run/a13-lift/wake; the Shell (a13-phone@a13 lift.js)
+# lights the screen as the power key does (face unlock then starts as on
+# any wake). If no touch, key or unlock follows within a few seconds, it
+# turns the screen off again and says so ("used": false).
+#
+# Resting: a phone lying still on a table feels the table (a knock, a
+# keyboard, a door): the quick path's event, a resume and a13-sleepd's
+# grace, then a verdict of the same steady pose as before. The first such
+# event (any trigger: a steady pose turned less than TURN from the last
+# one) raises the motion threshold to REST_THS at once: one step per event
+# cost a wake per step (12-11: 42 events at 1/64, 26 at 2/64, 40 at 3/64),
+# while a pick-up, which moves far more than a table shakes, still fires
+# it (and tilt still watches). Only an event that finds the phone moved (no
+# steady pose, or turned TURN or more), whatever fired it, or the screen
+# coming on puts the threshold back to WAKE_THS: a tilt event of the same
+# pose (the chip's reference left behind by a slow drift) is a knock too
+# (12-11 14:38:29: such a tilt put it back to 1/64, 9 events in 20 s).
+#
+# Pockets: when the last steady pose is one no phone lies in on a table or
+# is read in (the top down, pitch below POCKET_BELOW, which a face-down
+# phone is too; leaning back past POCKET_ABOVE; an edge up more than
+# POCKET_ROLL), the motion path is off and tilt alone watches, until an
+# event finds another pose or the screen comes on. Those poses gave a
+# third of the events of 12-11, a walk or a bag shaking the phone; taking
+# it out of a pocket or a bag turns it 90 degrees or more, which tilt
+# sees (9 of the day's 10 real lifts came by tilt, judged in 0.2-1.6 s).
+#
+# Restless spells: after PAUSE_FAST events judged no lift within
+# PAUSE_FAST_MIN minutes that found the phone moving (no steady pose, or
+# another one: a walk, a ride, a bag, which come in bursts; knocks on a
+# table, the same pose each time, are the resting threshold's and do not
+# count: a pause then would miss a pick-up from the table, which turns it
+# less than tilt's 35 degrees), the quick path pauses for PAUSE_MIN minutes (tilt alone); an event that
+# finds the phone lying in a new pose that is no pocket's (put down on a
+# table) ends that pause. After PAUSE_UNUSED lifts nobody used within
+# PAUSE_UNUSED_MIN minutes, or PAUSE_REJECT events judged no lift within
+# PAUSE_REJECT_MIN minutes (a slow trickle of them with nobody using the
+# phone), it pauses for PAUSE_MIN minutes too; PAUSE_UNUSED or
+# PAUSE_REJECT again during a pause and nothing is armed until it ends.
+# The person turning the screen on (the key, a lift used) ends a pause at
+# once.
+#
+# The Shell's side: /run/user/UID/a13-lift.json, written by lift.js:
+#   {"enabled": bool (org.a13.phone lift-to-wake, «Включать экран при
+#    подъёме»), "screen": "on"|"off", "by": "key"|"lift"|"other" (what
+#    turned it so), "lift": {"seq": N, "used": bool} (the outcome of lift
+#    N)}
+# No Shell file (no session): nothing armed. A connector lit in sysfs
+# overrides a stale "off".
+#
+# Records: one journal line per judged event (what fired, the verdict, the
+# pose in degrees, the turn, how long it took: nothing else), one per pause,
+# one per change of the resting threshold, one per pocket entered or left.
+#
+# Settings: /etc/default/a13-lift (see there).
+
+import ctypes
+import errno
+import fcntl
+import glob
+import json
+import math
+import os
+import select
+import struct
+import sys
+import time
+
+
+def env_num(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+ENABLED = os.environ.get('A13_LIFT', 'on') != 'off'
+WAKE_THS = int(env_num('A13_LIFT_WAKE_THS', 1))     # 64ths of the full scale (31 mg at 2 g)
+TILT = os.environ.get('A13_LIFT_TILT', 'on') != 'off'
+REST_THS = int(env_num('A13_LIFT_REST_THS', 3))     # while resting (94 mg)
+# the chip in the A13's body, when the kernel names no mount-matrix (our DT
+# names none): mounted y = chip x (upright chip x = -1 g), mounted x = chip y
+# (left edge up chip y = +1 g); the compass's DEFAULT_ACCEL_MATRIX agrees
+MATRIX = os.environ.get('A13_LIFT_MATRIX', '0, 1, 0; 1, 0, 0; 0, 0, 1')
+PITCH_MIN = env_num('A13_LIFT_PITCH_MIN', 20)
+PITCH_MAX = env_num('A13_LIFT_PITCH_MAX', 86)
+ROLL_MAX = env_num('A13_LIFT_ROLL_MAX', 50)
+HOLD = env_num('A13_LIFT_HOLD', 0.2)
+STEADY = env_num('A13_LIFT_STEADY', 0.12)
+MAG_TOL = env_num('A13_LIFT_MAG_TOL', 0.2)
+TURN = env_num('A13_LIFT_TURN', 15)
+MOVED = env_num('A13_LIFT_MOVED', 0.15)
+DECIDE = env_num('A13_LIFT_DECIDE', 1.6)
+RATE = env_num('A13_LIFT_RATE', 25)
+KEY_GUARD = env_num('A13_LIFT_KEY_GUARD', 3)
+# a pocket's or a bag's poses (degrees): motion off, tilt alone
+POCKET_BELOW = env_num('A13_LIFT_POCKET_BELOW', -30)
+POCKET_ABOVE = env_num('A13_LIFT_POCKET_ABOVE', 100)
+POCKET_ROLL = env_num('A13_LIFT_POCKET_ROLL', 60)
+PAUSE_FAST = int(env_num('A13_LIFT_PAUSE_FAST', 6))
+PAUSE_FAST_MIN = env_num('A13_LIFT_PAUSE_FAST_MIN', 3)
+PAUSE_UNUSED = int(env_num('A13_LIFT_PAUSE_UNUSED', 3))
+PAUSE_UNUSED_MIN = env_num('A13_LIFT_PAUSE_UNUSED_MIN', 10)
+PAUSE_REJECT = int(env_num('A13_LIFT_PAUSE_REJECT', 12))
+PAUSE_REJECT_MIN = env_num('A13_LIFT_PAUSE_REJECT_MIN', 30)
+PAUSE_MIN = env_num('A13_LIFT_PAUSE_MIN', 15)
+
+IIO = '/sys/bus/iio/devices'
+NAME = 'lis2ds12'
+RUN = '/run/a13-lift'
+WAKE_FILE = RUN + '/wake'
+VERDICT = 'verdict'
+SHELL_FILE = 'a13-lift.json'
+USERS = '/run/user'
+SLEEPD_WAKE = 'a13-sleepd.wake'
+EV = {'motion': 'in_accel_roc_either_en', 'tilt': 'in_accel_mag_referenced_rising_en'}
+EV_MOTION_VALUE = 'in_accel_roc_either_value'
+
+# <linux/iio/events.h>, <linux/iio/types.h>
+IIO_GET_EVENT_FD_IOCTL = 0x80046990
+IIO_EV_TYPE_ROC = 2
+IIO_EV_TYPE_MAG_REFERENCED = 6
+EVENT = struct.Struct('=Qq')
+
+DEG = 180 / math.pi
+EPS = 1e-6
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+# ---- the geometry: g, in the frame of the mount matrix (iio-sensor-proxy's:
+# upright y < 0, lying face up z > 0, left edge up x > 0) ----
+
+def norm(v):
+    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+
+def pitch(v):
+    """Degrees from lying face up (0) to upright (90); past 90 leaning
+    back, below 0 the top down."""
+    return math.atan2(-v[1], v[2]) * DEG
+
+
+def roll(v):
+    """Degrees of the left (+) or right (-) edge up."""
+    n = norm(v)
+    return math.asin(max(-1.0, min(1.0, v[0] / n))) * DEG if n else 0.0
+
+
+def angle(a, b):
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return 0.0
+    c = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (na * nb)
+    return math.acos(max(-1.0, min(1.0, c))) * DEG
+
+
+def mean(samples):
+    n = len(samples)
+    return tuple(sum(s[i] for s in samples) / n for i in (1, 2, 3))
+
+
+def reading_pose(v):
+    return (v[2] > 0 and PITCH_MIN <= pitch(v) <= PITCH_MAX
+            and abs(roll(v)) <= ROLL_MAX)
+
+
+def pocket_pose(v):
+    """A pose of a pocket or a bag, not of a table or a hand: the top
+    down (face down too: pitch near -180 or 180), leaning back past
+    upright, or an edge up."""
+    p = pitch(v)
+    return p < POCKET_BELOW or p > POCKET_ABOVE or abs(roll(v)) > POCKET_ROLL
+
+
+def steady(window):
+    """The window holds still: each axis near its mean, |a| near 1 g."""
+    m = mean(window)
+    if abs(norm(m) - 1.0) > MAG_TOL:
+        return False
+    return all(abs(s[i + 1] - m[i]) <= STEADY for s in window for i in range(3))
+
+
+def window_at(samples, i):
+    """The start of the shortest window ending at i that spans HOLD s, or
+    None. samples: [(t, x, y, z)] in time order."""
+    j = i
+    while j > 0 and samples[i][0] - samples[j][0] < HOLD - EPS:
+        j -= 1
+    return j if samples[i][0] - samples[j][0] >= HOLD - EPS else None
+
+
+def find_hold(samples):
+    """(start, end) of the first steady window of HOLD s, or None."""
+    for i in range(len(samples)):
+        j = window_at(samples, i)
+        if j is not None and steady(samples[j:i + 1]):
+            return j, i
+    return None
+
+
+def last_steady(samples):
+    """The pose of the last steady window of HOLD s, or None."""
+    for i in range(len(samples) - 1, -1, -1):
+        j = window_at(samples, i)
+        if j is None:
+            return None
+        if steady(samples[j:i + 1]):
+            return mean(samples[j:i + 1])
+    return None
+
+
+class Verdict:
+    def __init__(self, lit, why, pose=None, turn=None, took=None, held=None):
+        self.lit, self.why, self.pose, self.turn = lit, why, pose, turn
+        self.took, self.held = took, held
+
+    def words(self, trigger):
+        bits = []
+        if self.pose is not None:
+            bits.append(f'pitch {pitch(self.pose):.0f}, roll {roll(self.pose):.0f} deg')
+        if self.turn is not None:
+            bits.append(f'turned {self.turn:.0f} deg')
+        if self.held is not None:
+            bits.append(f'steady {self.held:.2f} s')
+        if self.took is not None:
+            bits.append(f'judged at {self.took:.2f} s')
+        head = f'lift: {"lit" if self.lit else "not lit"} ({trigger}): {self.why}'
+        return head + (f'; {", ".join(bits)}' if bits else '')
+
+
+def judge(samples, rest, done):
+    """The verdict on the samples read after an event (t from its start),
+    or None while it is still open. rest: the last steady pose seen with
+    the screen off, or None. done: no later sample will come."""
+    if not samples:
+        return Verdict(False, 'no samples') if done else None
+    span = samples[-1][0] - samples[0][0]
+    hold = find_hold(samples)
+    if hold is None:
+        if done:
+            return Verdict(False, f'no steady pose in {span:.1f} s', took=span)
+        return None
+    a, b = hold
+    pose = mean(samples[a:b + 1])
+    took, held = samples[b][0] - samples[0][0], samples[b][0] - samples[a][0]
+    if not reading_pose(pose):
+        return Verdict(False, 'not a reading pose', pose=pose, took=took, held=held)
+    if rest is not None:
+        turn = angle(rest, pose)
+        if turn < TURN:
+            return Verdict(False, 'not turned into it', pose=pose, turn=turn, took=took, held=held)
+        return Verdict(True, 'a reading pose', pose=pose, turn=turn, took=took, held=held)
+    # no pose known from before: it must have come into it during the read
+    if not any(abs(s[i + 1] - pose[i]) > MOVED for s in samples[:a + 1] for i in range(3)):
+        return Verdict(False, 'held so from the start, nothing known from before',
+                       pose=pose, took=took, held=held)
+    return Verdict(True, 'a reading pose, reached during the read', pose=pose, took=took,
+                   held=held)
+
+
+def collect(sample, rest, clock=time.monotonic, sleep=time.sleep):
+    """Read the accelerometer at RATE until judge() decides or DECIDE s
+    pass: (verdict, samples)."""
+    samples = []
+    start = clock()
+    period = 1.0 / RATE
+    while True:
+        t = clock()
+        v = sample()
+        if v is not None:
+            samples.append((t - start, v[0], v[1], v[2]))
+        verdict = judge(samples, rest, t - start >= DECIDE)
+        if verdict is not None:
+            return verdict, samples
+        sleep(max(0.0, period - (clock() - t)))
+
+
+class Policy:
+    """What should be armed, and the counts behind a pause. Times are
+    CLOCK_BOOTTIME seconds: they run on over a sleep."""
+
+    def __init__(self):
+        self.enabled = False         # the person's switch, from the Shell
+        self.screen = None           # 'on', 'off', None (no Shell)
+        self.off_by = None
+        self.off_at = 0.0
+        self._rest = None            # the pose a lift must turn from (see rest)
+        self.pose = None             # the last steady pose seen with the screen off
+        self.ths = WAKE_THS          # the motion threshold now (raised while resting)
+        self.unused = []             # times of lifts nobody used
+        self.rejected = []           # times of events judged no lift
+        self.restless = []           # ... of those that found it moved (not resting)
+        self.level = 0               # 0 both, 1 tilt only, 2 nothing
+        self.pause_until = 0.0
+        self.pause_fast = False      # the pause is PAUSE_FAST's (a new pose ends it)
+        self.in_pocket = False       # the last word said: motion off for a pocket
+        self.seq = 0                 # the last lift written
+        self.counted = 0             # the last lift whose outcome is counted
+
+    def armed(self, now):
+        """{'motion', 'tilt'}: the event functions that should be on."""
+        if not ENABLED or not self.enabled or self.screen != 'off':
+            return set()
+        if self.guard_left(now):
+            return set()
+        if self.level and now >= self.pause_until:
+            self.end_pause('its time is up')
+        if self.level >= 2:
+            return set()
+        if self.level == 1:
+            return {'tilt'}
+        pocket = TILT and self.pose is not None and pocket_pose(self.pose)
+        if pocket != self.in_pocket:
+            self.in_pocket = pocket
+            if pocket:
+                say(f'lift: a pocket\'s pose (pitch {pitch(self.pose):.0f},'
+                    f' roll {roll(self.pose):.0f} deg): only tilt armed until it turns')
+            else:
+                say('lift: out of the pocket\'s pose: motion and tilt armed again')
+        if pocket:
+            return {'tilt'}
+        return {'motion', 'tilt'} if TILT else {'motion'}
+
+    @property
+    def rest(self):
+        """The last steady pose seen with the screen off, or None after an
+        event that found none (a lift must then be reached during its read).
+        The pocket rule looks at the last one found (pose): a walk with the
+        phone in a pocket finds none, and keeps it in the pocket."""
+        return self._rest
+
+    @rest.setter
+    def rest(self, v):
+        self._rest = v
+        if v is not None:
+            self.pose = v
+
+    def guard_left(self, now):
+        """Seconds left of KEY_GUARD after the power key turned the screen
+        off (nothing armed meanwhile), or 0."""
+        if self.off_by == 'key' and self.screen == 'off':
+            return max(0.0, KEY_GUARD - (now - self.off_at))
+        return 0.0
+
+    def timeout(self, now):
+        """Seconds until the clock changes what is armed (the key guard's
+        end, a pause's), or None."""
+        t = []
+        left = self.guard_left(now)
+        if left > 0:
+            t.append(left)
+        if self.level:
+            # (at least 1 s: with the screen on a pause waits for it to go off)
+            t.append(min(30.0, max(1.0, self.pause_until - now)))
+        return min(t) if t else None
+
+    def end_pause(self, why):
+        if self.level:
+            say(f'lift: the pause is over ({why}): '
+                + ('motion and tilt' if TILT else 'motion') + ' armed again')
+        self.level = 0
+        self.pause_fast = False
+        self.unused.clear()
+        self.rejected.clear()
+        self.restless.clear()
+
+    def screen_state(self, screen, by, now):
+        if screen == self.screen:
+            return
+        self.screen = screen
+        self.ths = WAKE_THS
+        self.in_pocket = False
+        if screen == 'off':
+            self.off_by = by
+            self.off_at = now
+            self._rest = self.pose = None
+        elif screen == 'on' and by == 'key':
+            self.end_pause('the person turned the screen on')
+
+    def _pause(self, now, words, fast=False):
+        self.level = 1 if self.level == 0 and TILT else 2
+        self.pause_fast = fast and self.level == 1
+        self.pause_until = now + PAUSE_MIN * 60
+        say(f'lift: {words}: '
+            + ('only tilt armed' if self.level == 1 else 'nothing armed')
+            + f' for {PAUSE_MIN:.0f} min')
+
+    def _count(self, times, now, minutes, limit, what):
+        times.append(now)
+        while times and now - times[0] > minutes * 60:
+            times.pop(0)
+        if len(times) < limit:
+            return
+        times.clear()
+        self._pause(now, f'{limit} {what} within {minutes:.0f} min')
+
+    def no_lift(self, now, still=False):
+        """An event judged no lift; still: it found the phone resting (a
+        knock: the threshold deals with those, they make no restless spell)."""
+        r, f = self.rejected, self.restless
+        r.append(now)
+        if not still:
+            f.append(now)
+        while r and now - r[0] > PAUSE_REJECT_MIN * 60:
+            r.pop(0)
+        while f and now - f[0] > PAUSE_FAST_MIN * 60:
+            f.pop(0)
+        if self.level == 0 and len(f) >= PAUSE_FAST:
+            r.clear()
+            f.clear()
+            self._pause(now, f'{PAUSE_FAST} events judged no lift, the phone moving,'
+                        f' within {PAUSE_FAST_MIN:.0f} min', fast=True)
+        elif len(r) >= PAUSE_REJECT:
+            r.clear()
+            f.clear()
+            self._pause(now, f'{PAUSE_REJECT} events judged no lift within {PAUSE_REJECT_MIN:.0f} min')
+
+    def resting(self, verdict, before):
+        """The motion threshold after a verdict of no lift, and the end of
+        a fast pause for a phone put down. before: the last steady pose seen
+        before the event. True if it found the phone resting."""
+        if verdict.pose is None:
+            why = 'no steady pose'
+        elif before is None:
+            return False             # nothing to compare with: as it was
+        elif angle(before, verdict.pose) < TURN:
+            top = max(WAKE_THS, min(REST_THS, 63))
+            if self.ths < top:
+                self.ths = top
+                say(f'lift: resting, the same pose: motion above {self.ths}/64 of the full scale')
+            return True
+        else:
+            why = 'a new pose'
+        if self.ths != WAKE_THS:
+            self.ths = WAKE_THS
+            say(f'lift: no longer resting ({why}): motion above {WAKE_THS}/64 again')
+        if verdict.pose is not None and self.pause_fast and not pocket_pose(verdict.pose):
+            self.end_pause('it lies in a new pose')
+        return False
+
+    def outcome(self, seq, used, now):
+        if not seq or seq <= self.counted or seq > self.seq:
+            return
+        self.counted = seq
+        if used:
+            self.end_pause('a lift was used')
+        else:
+            say(f'lift: lift {seq} not used, the screen went off again')
+            self._count(self.unused, now, PAUSE_UNUSED_MIN, PAUSE_UNUSED, 'lifts nobody used')
+
+
+# ---- the device ----
+
+class Device:
+    def __init__(self, path):
+        self.path = path
+        self.dev = '/dev/' + os.path.basename(path)
+        self.fd = None
+        self.state = {}
+        m = read(path + '/in_accel_mount_matrix') or MATRIX
+        self.matrix = [[float(x) for x in row.split(',')] for row in m.split(';')]
+        self.scale = float(read(path + '/in_accel_scale') or 0.000598) / 9.80665
+        self.files = [open(f'{path}/in_accel_{a}_raw', 'rb', buffering=0) for a in 'xyz']
+
+    @staticmethod
+    def find(root=IIO):
+        for p in sorted(glob.glob(root + '/iio:device*')):
+            if read(p + '/name') == NAME and os.path.exists(f'{p}/events/{EV["motion"]}'):
+                return Device(p)
+        return None
+
+    def open_events(self):
+        fd = os.open(self.dev, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            buf = fcntl.ioctl(fd, IIO_GET_EVENT_FD_IOCTL, b'\0' * 4)
+        finally:
+            os.close(fd)
+        self.fd = struct.unpack('i', buf)[0]
+        os.set_blocking(self.fd, False)
+        return self.fd
+
+    def read_events(self):
+        """The kinds of the events waiting: ['motion' | 'tilt', ...]."""
+        out = []
+        while True:
+            try:
+                data = os.read(self.fd, EVENT.size * 16)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                break
+            if not data:
+                break
+            for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                kind = (EVENT.unpack_from(data, off)[0] >> 56) & 0xff
+                if kind == IIO_EV_TYPE_ROC:
+                    out.append('motion')
+                elif kind == IIO_EV_TYPE_MAG_REFERENCED:
+                    out.append('tilt')
+        return out
+
+    def _write(self, name, value):
+        try:
+            with open(f'{self.path}/events/{name}', 'w') as f:
+                f.write(str(value))
+            return True
+        except OSError as e:
+            say(f'lift: {name} = {value}: {e.strerror}')
+            return False
+
+    def armed(self):
+        return {k for k in EV if self.state.get(k)}
+
+    def arm(self, want, ths=WAKE_THS):
+        """The event functions to want ({'motion', 'tilt'}), motion above
+        ths (the chip takes a new one while it runs)."""
+        if 'motion' in want and self.state.get('ths') != ths:
+            if self._write(EV_MOTION_VALUE, ths):
+                self.state['ths'] = ths
+        for kind, name in EV.items():
+            on = kind in want
+            if self.state.get(kind) != on and self._write(name, int(on)):
+                self.state[kind] = on
+
+    def sample(self):
+        """(x, y, z) in g, mounted, or None."""
+        raw = []
+        for f in self.files:
+            try:
+                f.seek(0)
+                raw.append(int(f.read()) * self.scale)
+            except (OSError, ValueError):
+                return None
+        m = self.matrix
+        return tuple(sum(m[i][j] * raw[j] for j in range(3)) for i in range(3))
+
+
+# ---- inotify, for the Shell's file and a13-sleepd's wake stamp ----
+
+class Inotify:
+    IN_CLOSE_WRITE = 0x8
+    IN_MOVED_TO = 0x80
+    IN_CREATE = 0x100
+
+    def __init__(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._add = libc.inotify_add_watch
+        self._add.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), 'inotify_init1')
+        self.watches = {}
+
+    def watch(self, path, mask):
+        # added again each time: a tmpfs mounted over the path since (logind's
+        # /run/user/UID comes as a directory, then its mount) is a new inode;
+        # the same inode gives the same wd back
+        wd = self._add(self.fd, path.encode(), mask)
+        if wd >= 0:
+            self.watches[wd] = path
+
+    def drain(self):
+        """[(directory, name)] of what happened."""
+        out = []
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError:
+                return out
+            off = 0
+            while off + 16 <= len(data):
+                wd, _mask, _cookie, n = struct.unpack_from('iIII', data, off)
+                name = data[off + 16:off + 16 + n].split(b'\0', 1)[0].decode(errors='replace')
+                out.append((self.watches.get(wd), name))
+                off += 16 + n
+
+
+# ---- the Shell ----
+
+def shell_state(users=USERS):
+    """The newest Shell file's contents, or None."""
+    best = (-1.0, None)
+    for p in glob.glob(f'{users}/*/{SHELL_FILE}'):
+        try:
+            mtime = os.stat(p).st_mtime
+            with open(p) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and mtime >= best[0]:
+            best = (mtime, d)
+    return best[1]
+
+
+def screen_lit():
+    """A DRM connector on (as a13-sleepd reads it): True, False, None."""
+    states = [read(p) for p in glob.glob('/sys/class/drm/card*-*/dpms')]
+    states = [s for s in states if s]
+    return any(s == 'On' for s in states) if states else None
+
+
+def write_json(path, d):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(d, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def write_wake(seq, trigger, path=WAKE_FILE):
+    write_json(path, {'seq': seq, 'trigger': trigger, 'at': round(boottime(), 3)})
+
+
+def write_verdict(lit, path):
+    """For a13-sleepd: an event judged (a wake by it may end at once)."""
+    try:
+        write_json(path, {'at': round(boottime(), 3), 'lit': lit})
+    except OSError as e:
+        say(f'lift: {path}: {e.strerror}')
+
+
+class Daemon:
+    def __init__(self, dev, users=USERS, run=RUN):
+        self.dev = dev
+        self.users = users
+        self.wake_file = run + '/wake'
+        self.verdict_file = run + '/' + VERDICT
+        self.policy = Policy()
+        os.makedirs(run, exist_ok=True)
+        os.chmod(run, 0o755)
+        try:
+            with open(self.wake_file) as f:
+                self.policy.seq = self.policy.counted = int(json.load(f).get('seq', 0))
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+        self.ino = None
+
+    def watch(self):
+        self.ino.watch(self.users, Inotify.IN_CREATE)
+        for d in glob.glob(self.users + '/*'):
+            if os.path.isdir(d):
+                self.ino.watch(d, Inotify.IN_CLOSE_WRITE | Inotify.IN_MOVED_TO)
+
+    def sync(self):
+        """The Shell's file and the connectors in; armed to suit."""
+        now = boottime()
+        p = self.policy
+        d = shell_state(self.users)
+        if d is None:
+            p.enabled = False
+            p.screen_state(None, None, now)
+        else:
+            p.enabled = d.get('enabled') is True
+            screen = d.get('screen') if d.get('screen') in ('on', 'off') else None
+            if screen == 'off' and screen_lit():
+                screen = 'on'
+            p.screen_state(screen, d.get('by'), now)
+            lift = d.get('lift')
+            if isinstance(lift, dict):
+                try:
+                    p.outcome(int(lift.get('seq') or 0), lift.get('used') is True, now)
+                except (TypeError, ValueError):
+                    pass
+        want = p.armed(now)
+        was = self.dev.armed()
+        self.dev.arm(want, p.ths)
+        if want and not was:
+            # where a lift must turn from: the pose now, once the chip runs
+            time.sleep(0.1)
+            v = self.dev.sample()
+            p.rest = v if v and abs(norm(v) - 1.0) <= MAG_TOL else None
+            # put away into a pocket already: tilt alone
+            self.dev.arm(p.armed(now), p.ths)
+
+    def event(self, kinds):
+        p = self.policy
+        now = boottime()
+        if not p.armed(now):
+            return                   # left from before the screen came on
+        trigger = '+'.join(sorted(set(kinds)))
+        verdict, samples = collect(self.dev.sample, p.rest)
+        self.dev.read_events()       # the same motion's later events
+        say(verdict.words(trigger))
+        if verdict.lit:
+            p.seq += 1
+            p.rest = verdict.pose
+            write_wake(p.seq, trigger, self.wake_file)
+            write_verdict(True, self.verdict_file)
+        else:
+            before = p.pose          # the last steady pose, kept over a walk
+            p.rest = verdict.pose if verdict.pose is not None else last_steady(samples)
+            p.no_lift(boottime(), still=p.resting(verdict, before))
+            self.dev.arm(p.armed(boottime()), p.ths)
+            write_verdict(False, self.verdict_file)
+
+    def step(self, ready, names):
+        """One turn of the loop: ready fds and inotify names in."""
+        if names is not None:
+            if any(d == self.users for d, _ in names):
+                self.watch()
+            if any(n in (SHELL_FILE, SLEEPD_WAKE) for _, n in names):
+                self.sync()
+        elif not ready:
+            self.sync()
+
+    def run(self):
+        self.ino = Inotify()
+        self.ino.watch('/run', Inotify.IN_CLOSE_WRITE | Inotify.IN_MOVED_TO)
+        self.watch()
+        self.sync()
+        fd = self.dev.open_events()
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        poll.register(self.ino.fd, select.POLLIN)
+        # a mount or unmount (the person's /run/user/UID at the login, after
+        # the directory itself) wakes this: the watches go on the new tmpfs
+        mounts = open('/proc/self/mountinfo', 'rb')
+        mounts.read()
+        poll.register(mounts.fileno(), select.POLLPRI | select.POLLERR)
+        while True:
+            # the key guard and a pause end by the clock: look again then
+            t = self.policy.timeout(boottime())
+            timeout = -1 if t is None else int(t * 1000) + 50
+            try:
+                ready = dict(poll.poll(timeout))
+            except InterruptedError:
+                continue
+            if ready.pop(mounts.fileno(), 0):
+                mounts.seek(0)
+                mounts.read()
+                self.watch()
+                self.sync()
+                if not ready:
+                    continue
+            self.step(ready, self.ino.drain() if self.ino.fd in ready else None)
+            if fd in ready:
+                kinds = self.dev.read_events()
+                if kinds:
+                    self.sync()
+                    self.event(kinds)
+
+
+def main():
+    if not ENABLED:
+        say('off (A13_LIFT=off)')
+        return 0
+    dev = None
+    for _ in range(30):
+        dev = Device.find()
+        if dev:
+            break
+        time.sleep(2)
+    if not dev:
+        say(f'no {NAME} with events (a kernel without them?): nothing to do')
+        return 0
+    say(f'{os.path.basename(dev.path)}: motion above {WAKE_THS}/64 of the full scale,'
+        f' {REST_THS}/64 while resting, tilt {"on" if TILT else "off"}'
+        f' (alone in a pocket\'s pose); a lift: pitch {PITCH_MIN:.0f}-{PITCH_MAX:.0f} deg,'
+        f' steady {HOLD:.1f} s, turned {TURN:.0f} deg; nothing armed {KEY_GUARD:.0f} s'
+        f' after the power key')
+    try:
+        Daemon(dev).run()
+    finally:
+        dev.arm(set())
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

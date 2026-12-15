@@ -1,0 +1,139 @@
+From 3177acbd38c475db7cbb202699ba0dc9e28569e4 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:26:05 +0000
+Subject: [PATCH 93/94] arm64: dts: mediatek: a13ve: the accelerometer on
+ bit-banged SPI
+
+On SPI5 the LIS2DLC12 answered WHO_AM_I with 0x00, and its four pads
+(GPIO13-16) all read low while SPI5 ran without errors, chip select
+included, which SPI5 idles high: either SPI5's function 2 does not
+reach these pads, or something holds them low. The pulls asked for
+through the GPIO character device never took (the pin controller
+supports only debounce there), so the earlier bit-bang test did not
+tell either.
+
+Bit-bang it instead (spi-gpio), the pins plain GPIOs in the same roles
+(MISO 13, CS 14 active low, MOSI 15, clock 16), MISO pulled up through
+the pin controller: 0x43 would have meant SPI5 was the fault; 0xff that
+nothing drives MISO; 0x00 that it is held low. SPI5 stays disabled.
+
+It answered 0x00: MISO read low against its pull-up, and chip select
+and the clock, driven high, read low on their pads. The lines are held
+low, as by a chip without power, so the bus is disabled until its
+supply is found; the node stays as the way to read it then.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 79 ++++++++++++-------
+ 1 file changed, 49 insertions(+), 30 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 6c383a09e..fdfc71201 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -263,6 +263,42 @@ vemc: regulator-vemc {
+ 		regulator-always-on;
+ 	};
+ 
++	/*
++	 * The accelerometer: ST's LIS2DLC12 (Samsung's name; vendor STM in
++	 * Android's sensor list), LIS2DS12's registers: Samsung's sensor hub
++	 * firmware checks WHO_AM_I 0x0f for 0x43 and resets it through CTRL2
++	 * 0x21. That firmware runs it on the SCP's SPI0 (GPIO13-16) in mode 3
++	 * at 8 MHz. On the AP's SPI5, the same pins in their function 2, it
++	 * answered 0x00 and the pins read low, chip select too: here the pins
++	 * are plain GPIOs, bit-banged, MISO pulled up, so that its answer
++	 * tells nothing driving it (0xff) from a line held low (0x00). No
++	 * interrupt: the readings are polled. Neither Samsung's DT nor the
++	 * SCP switches a supply for it. Off for now: bit-banged, it answered
++	 * 0x00 too, MISO low against its pull-up, and chip select and SCK,
++	 * driven high, read low: held low, as by a chip without power.
++	 */
++	accel_spi: spi-0 {
++		compatible = "spi-gpio";
++		status = "disabled";
++		pinctrl-names = "default";
++		pinctrl-0 = <&accel_spi_pins>;
++		sck-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
++		mosi-gpios = <&pio 15 GPIO_ACTIVE_HIGH>;
++		miso-gpios = <&pio 13 GPIO_ACTIVE_HIGH>;
++		cs-gpios = <&pio 14 GPIO_ACTIVE_LOW>;
++		num-chipselects = <1>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		accelerometer@0 {
++			compatible = "st,lis2ds12";
++			reg = <0>;
++			spi-max-frequency = <1000000>;
++			spi-cpol;
++			spi-cpha;
++		};
++	};
++
+ 	/*
+ 	 * The vibrator: a coin DC motor on the PMIC's VIBR LDO, on while it
+ 	 * runs. The effect's magnitude picks the voltage from 2.0 V up to
+@@ -933,16 +969,22 @@ pins-spi {
+ 	/*
+ 	 * The accelerometer's SPI: GPIO13-16 can be the SCP's SPI0 (LK leaves
+ 	 * them so, for the sensor hub's firmware) or the AP's SPI5. The SCP
+-	 * does not run here, so the AP takes them.
++	 * does not run here; the AP bit-bangs them as GPIOs (LK pulls MISO
++	 * down: up here).
+ 	 */
+-	spi5_pins: spi5-pins {
+-		pins-spi {
+-			pinmux = <PINMUX_GPIO13__FUNC_SPI5_MI>,
+-				 <PINMUX_GPIO14__FUNC_SPI5_CSB>,
+-				 <PINMUX_GPIO15__FUNC_SPI5_MO>,
+-				 <PINMUX_GPIO16__FUNC_SPI5_CLK>;
++	accel_spi_pins: accel-spi-pins {
++		pins-out {
++			pinmux = <PINMUX_GPIO14__FUNC_GPIO14>,
++				 <PINMUX_GPIO15__FUNC_GPIO15>,
++				 <PINMUX_GPIO16__FUNC_GPIO16>;
+ 			bias-disable;
+ 		};
++
++		pins-miso {
++			pinmux = <PINMUX_GPIO13__FUNC_GPIO13>;
++			input-enable;
++			bias-pull-up;
++		};
+ 	};
+ 
+ 	/*
+@@ -1024,29 +1066,6 @@ touchscreen@0 {
+ 	};
+ };
+ 
+-/*
+- * The accelerometer: ST's LIS2DLC12 (Samsung's name; vendor STM in
+- * Android's sensor list), LIS2DS12's registers: Samsung's sensor hub
+- * firmware checks WHO_AM_I 0x0f for 0x43 and resets it through CTRL2 0x21.
+- * That firmware runs it on the SCP's SPI0 (GPIO13-16) in mode 3 at 8 MHz;
+- * here the AP reads it on SPI5, the same pins. No interrupt: the readings
+- * are polled. Its supply is always on (neither Samsung's DT nor the SCP
+- * switches one).
+- */
+-&spi5 {
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&spi5_pins>;
+-	status = "okay";
+-
+-	accelerometer@0 {
+-		compatible = "st,lis2ds12";
+-		reg = <0>;
+-		spi-max-frequency = <1000000>;
+-		spi-cpol;
+-		spi-cpha;
+-	};
+-};
+-
+ &u2phy {
+ 	status = "okay";
+ };
+-- 
+2.53.0
+

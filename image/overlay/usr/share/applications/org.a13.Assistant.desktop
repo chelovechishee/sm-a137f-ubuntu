@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Assistant
+Name[ru]=Ассистент
+Comment=Phone commands and questions, offline
+Comment[ru]=Команды и вопросы о телефоне, без интернета
+Exec=a13-assistant
+Icon=org.a13.Assistant
+Terminal=false
+Categories=Utility;
+StartupNotify=true
+DBusActivatable=true
+X-GNOME-UsesNotifications=false

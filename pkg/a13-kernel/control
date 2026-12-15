@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-kernel
+Architecture: arm64
+Depends: python3
+Section: kernel
+Description: Linux kernel and boot image of the Samsung Galaxy A13 (SM-A137F)
+ Linux @KERNEL@ with the SM-A137F patches and the initramfs that starts
+ Ubuntu from userdata. Installing it builds the boot image on the phone,
+ with LK's device tree of the phone's own stock firmware (kept in
+ /var/lib/a13-kernel/stock, never in this package), writes it to BOOT and
+ reads it back; the image BOOT held stays in /var/lib/a13-kernel for
+ "a13-boot-image rollback", and the last image that booted goes to
+ RECOVERY (Volume Up + Power with the USB cable in starts it). BOOT is
+ written only with that way back in place: until the running kernel has
+ come up (two minutes into a boot) the new one waits, and is written then.
+ The new kernel starts with the next restart.

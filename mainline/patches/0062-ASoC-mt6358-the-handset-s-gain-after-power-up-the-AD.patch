@@ -1,0 +1,109 @@
+From 549f9ba1f269bd12c2e6eac5ccfe63850863289b Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 62/84] ASoC: mt6358: the handset's gain after power-up; the
+ ADCs' RC tuning
+
+The handset driver's power-down leaves its gain at -40 dB, and power-up
+did not set it back: after the first power-down the earpiece stayed at
+-40 dB. Power-up writes the "Handset Volume" gain again.
+
+The ADCs tune an RC value of their own when powered up (two 5-bit codes
+in AUDENC_ANA_CON12). A code of 0 or 31 means the tuning did not settle,
+and the ADC then gives no signal: powering it up once more restarts it,
+as MediaTek's driver for the MT6358 does. The inputs also settle for 1 ms
+before the ADCs power up, as there.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), sound/soc/codecs/mt6358.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/codecs/mt6358.c | 45 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+
+diff --git a/sound/soc/codecs/mt6358.c b/sound/soc/codecs/mt6358.c
+index ed8cbc63f..1586e6fa5 100644
+--- a/sound/soc/codecs/mt6358.c
++++ b/sound/soc/codecs/mt6358.c
+@@ -1401,6 +1401,13 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
+ 		/* Enable HS driver core circuits */
+ 		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON6, 0x0093);
+ 
++		/*
++		 * Set HS gain back to the "Handset Volume" one: powering down
++		 * leaves it at -40 dB
++		 */
++		regmap_write(priv->regmap, MT6358_ZCD_CON3,
++			     priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL]);
++
+ 		/* Enable AUD_CLK */
+ 		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON13,
+ 				   0x1, 0x1);
+@@ -1536,6 +1543,38 @@ static int mt_adc_supply_event(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++/*
++ * The ADCs tune an RC value of their own when powered up (two 5-bit codes
++ * in AUDENC_ANA_CON12). A code of 0 or 31 means the tuning did not settle,
++ * and the ADC then gives no signal: powering it up once more starts it
++ * again, as MediaTek's driver for the MT6358 does.
++ */
++static void mt6358_adc_check_rc(struct mt6358_priv *priv)
++{
++	unsigned int val, rc1, rc2;
++
++	usleep_range(500, 520);
++	regmap_read(priv->regmap, MT6358_AUDENC_ANA_CON12, &val);
++	rc1 = (val >> RGS_AUDRCTUNELREAD_SFT) & RGS_AUDRCTUNELREAD_MASK;
++	rc2 = (val >> RGS_AUDRCTUNERREAD_SFT) & RGS_AUDRCTUNERREAD_MASK;
++	dev_dbg(priv->dev, "%s(), AUDENC_ANA_CON12 0x%x\n", __func__, val);
++	if (rc1 != 0 && rc1 != RGS_AUDRCTUNELREAD_MASK &&
++	    rc2 != 0 && rc2 != RGS_AUDRCTUNERREAD_MASK)
++		return;
++
++	dev_dbg(priv->dev, "ADC RC codes %#x and %#x: restarting the ADCs\n",
++		rc1, rc2);
++	regmap_update_bits(priv->regmap, MT6358_AUDENC_ANA_CON0,
++			   RG_AUDADCLPWRUP_MASK_SFT, 0);
++	regmap_update_bits(priv->regmap, MT6358_AUDENC_ANA_CON1,
++			   RG_AUDADCRPWRUP_MASK_SFT, 0);
++	regmap_update_bits(priv->regmap, MT6358_AUDENC_ANA_CON0,
++			   RG_AUDADCLPWRUP_MASK_SFT, 0x1 << RG_AUDADCLPWRUP_SFT);
++	regmap_update_bits(priv->regmap, MT6358_AUDENC_ANA_CON1,
++			   RG_AUDADCRPWRUP_MASK_SFT, 0x1 << RG_AUDADCRPWRUP_SFT);
++	usleep_range(500, 520);
++}
++
+ static int mt6358_amic_enable(struct mt6358_priv *priv)
+ {
+ 	unsigned int mic_type = priv->mux_select[MUX_MIC_TYPE];
+@@ -1624,6 +1663,8 @@ static int mt6358_amic_enable(struct mt6358_priv *priv)
+ 				   RG_AUDADCLINPUTSEL_MASK_SFT,
+ 				   ADC_MUX_PREAMPLIFIER <<
+ 				   RG_AUDADCLINPUTSEL_SFT);
++		/* the input settles before the ADC powers up */
++		usleep_range(1000, 1050);
+ 		regmap_update_bits(priv->regmap, MT6358_AUDENC_ANA_CON0,
+ 				   RG_AUDADCLPWRUP_MASK_SFT,
+ 				   0x1 << RG_AUDADCLPWRUP_SFT);
+@@ -1652,6 +1693,8 @@ static int mt6358_amic_enable(struct mt6358_priv *priv)
+ 				   RG_AUDADCRINPUTSEL_MASK_SFT,
+ 				   ADC_MUX_PREAMPLIFIER <<
+ 				   RG_AUDADCRINPUTSEL_SFT);
++		/* the input settles before the ADC powers up */
++		usleep_range(1000, 1050);
+ 		regmap_update_bits(priv->regmap, MT6358_AUDENC_ANA_CON1,
+ 				   RG_AUDADCRPWRUP_MASK_SFT,
+ 				   0x1 << RG_AUDADCRPWRUP_SFT);
+@@ -1671,6 +1714,8 @@ static int mt6358_amic_enable(struct mt6358_priv *priv)
+ 				   0x1 << 12, 0x0);
+ 	}
+ 
++	mt6358_adc_check_rc(priv);
++
+ 	/* here to set digital part */
+ 	mt6358_mtkaif_tx_enable(priv);
+ 
+-- 
+2.53.0
+

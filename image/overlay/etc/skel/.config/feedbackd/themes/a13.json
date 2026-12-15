@@ -1,0 +1,156 @@
+{
+  "name": "a13",
+  "parent-name": "default",
+  "profiles": [
+    {
+      "name": "quiet",
+      "feedbacks": [
+        {
+          "event-name": "phone-incoming-call",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01,
+            0.0
+          ],
+          "durations": [
+            40,
+            560,
+            1600
+          ]
+        },
+        {
+          "event-name": "message-new-sms",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01
+          ],
+          "durations": [
+            40,
+            360
+          ]
+        },
+        {
+          "event-name": "message-new-instant",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01
+          ],
+          "durations": [
+            40,
+            360
+          ]
+        },
+        {
+          "event-name": "message-new-email",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01
+          ],
+          "durations": [
+            40,
+            360
+          ]
+        },
+        {
+          "event-name": "phone-missed-call",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01
+          ],
+          "durations": [
+            40,
+            360
+          ]
+        },
+        {
+          "event-name": "a13-tick-key",
+          "type": "VibraRumble",
+          "count": 1,
+          "pause": 0,
+          "duration": 30,
+          "magnitude": 1.0
+        },
+        {
+          "event-name": "a13-tick-long-press",
+          "type": "VibraRumble",
+          "count": 1,
+          "pause": 0,
+          "duration": 60,
+          "magnitude": 1.0
+        },
+        {
+          "event-name": "a13-tick-confirm",
+          "type": "VibraRumble",
+          "count": 1,
+          "pause": 0,
+          "duration": 50,
+          "magnitude": 1.0
+        },
+        {
+          "event-name": "battery-low",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01,
+            0.0,
+            1.0,
+            0.01
+          ],
+          "durations": [
+            40,
+            360,
+            250,
+            40,
+            360
+          ]
+        },
+        {
+          "event-name": "battery-caution",
+          "type": "VibraPattern",
+          "magnitudes": [
+            1.0,
+            0.01,
+            0.0,
+            1.0,
+            0.01,
+            0.0,
+            1.0,
+            0.01
+          ],
+          "durations": [
+            40,
+            360,
+            250,
+            40,
+            360,
+            250,
+            40,
+            360
+          ]
+        }
+      ]
+    },
+    {
+      "name": "full",
+      "feedbacks": [
+        {
+          "event-name": "battery-low",
+          "type": "Sound",
+          "effect": "battery-low",
+          "file-name": "/usr/share/sounds/Yaru/stereo/battery-low.oga"
+        },
+        {
+          "event-name": "battery-caution",
+          "type": "Sound",
+          "effect": "battery-low",
+          "file-name": "/usr/share/sounds/Yaru/stereo/battery-low.oga"
+        }
+      ]
+    }
+  ]
+}

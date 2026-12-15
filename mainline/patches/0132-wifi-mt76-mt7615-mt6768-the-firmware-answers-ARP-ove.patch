@@ -1,0 +1,431 @@
+From e1a76f84e1066acfd912e8a7f9ac0f30cc0718e9 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 15:21:35 +0000
+Subject: [PATCH 132/151] wifi: mt76: mt7615: mt6768: the firmware answers ARP
+ over a sleep
+
+mt6768_sleep_arp gave the firmware our IPv4 addresses at each sleep
+(SET_IP_ADDRESS 0x10), but nothing answered the router's requests: with
+ARP waking the system the host answered them, without it the router
+retried three times and gave up until the phone talked again.
+
+MediaTek's driver, at screen off, sends the addresses and then the
+firmware's suspend mode (SET_SUSPEND_MODE 0x58: BSS, on, multi-DTIM), and
+both are cleared in the same order at screen on. This firmware's own log
+strings tie the two: its suspend mode sets the ARP/NS filter from the
+addresses it holds ("Set Suspend mode ... ArpNsCount ... ARP_BMP ...
+NS_BMP"). Our driver sent the suspend mode only for multi-DTIM, which
+was off.
+
+So, with mt6768_sleep_arp: the addresses, then the suspend mode on (every
+DTIM, or mt6768_sleep_dtim's N), at resume the addresses cleared and the
+suspend mode off. The new mt6768_sleep_ns gives the firmware our IPv6
+addresses too (SET_IPV6_ADDRESS 0x4b; 3 addresses in all, IPv4 first, as
+MediaTek's driver shares them). One address list now serves the firmware
+and the asleep RX check: an ARP request or NS for an address the firmware
+holds is counted as "ARP/NS for the firmware" and does not wake the
+system (only "anything" does); one for any other address still wakes it.
+A log line at each sleep says what the firmware got.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0 OR BSD-3-Clause), vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/mt76/mt7615/mcu_legacy.c         | 116 ++++++++++++------
+ .../wireless/mediatek/mt76/mt7615/mt7615.h    |  27 ++--
+ .../mediatek/mt76/mt7615/sleep_legacy.c       |  38 ++++--
+ .../mediatek/mt76/mt7615/soc_mt6768.c         |  14 ++-
+ 4 files changed, 135 insertions(+), 60 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+index bd8ab9714..7993319ec 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+@@ -15,7 +15,6 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+-#include <linux/inetdevice.h>
+ #include <linux/interrupt.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/seq_file.h>
+@@ -83,6 +82,7 @@
+ /* CE commands mt76 has no name for */
+ #define LEGACY_CMD_NIC_POWER_CTRL	(__MCU_CMD_FIELD_CE | 0x04)
+ #define LEGACY_CMD_SET_IP_ADDRESS	(__MCU_CMD_FIELD_CE | 0x10)
++#define LEGACY_CMD_SET_IPV6_ADDRESS	(__MCU_CMD_FIELD_CE | 0x4b)
+ #define LEGACY_CMD_SET_SUSPEND_MODE	(__MCU_CMD_FIELD_CE | 0x58)
+ #define LEGACY_POWER_OFF		1
+ 
+@@ -2850,11 +2850,16 @@ EXPORT_SYMBOL_GPL(mt7615_mcu_legacy_exit);
+  * MediaTek's own driver for this SoC: the firmware keeps it (power save,
+  * if mac80211 has it on), the device's interrupt wakes the system for a
+  * frame or an event to the host, and mac80211 gets it after its resume.
+- * The firmware's host-asleep settings are optional (soc->sleep_cfg):
+- * listening only every Nth DTIM (SET_SUSPEND_MODE 0x58: BSS, on, N), and
+- * answering ARP requests for our IPv4 addresses itself (SET_IP_ADDRESS
+- * 0x10, version 1: up to 3 address and mask pairs); both are cleared
+- * again on resume. Neither is answered: sent without a wait.
++ * The firmware's host-asleep settings are optional (soc->sleep_cfg), and
++ * sent as MediaTek's driver sends them when the screen goes off: first our
++ * addresses (SET_IP_ADDRESS 0x10, version 1: IPv4 address and mask pairs;
++ * SET_IPV6_ADDRESS 0x4b), then its suspend mode (SET_SUSPEND_MODE 0x58:
++ * BSS, on, listening every Nth DTIM). The suspend mode is what turns on its
++ * ARP/NS filter for the addresses it holds (packet filter slots, 3 in all,
++ * IPv4 first): it answers those requests itself, and the ones the host
++ * still gets do not wake it. Given the addresses alone, the firmware was
++ * seen to answer nothing. All of it is cleared, in the same order, on
++ * resume. None is answered: sent without a wait.
+  */
+ #define LEGACY_SLEEP_ARP_MAX		3
+ 
+@@ -2876,6 +2881,13 @@ struct mt7615_legacy_ip_req {
+ 	} ip[LEGACY_SLEEP_ARP_MAX];
+ } __packed;
+ 
++struct mt7615_legacy_ip6_req {
++	u8 bss_idx;
++	u8 count;
++	u8 rsv[2];
++	struct in6_addr ip[LEGACY_SLEEP_ARP_MAX];
++} __packed;
++
+ struct mt7615_legacy_sleep_iter {
+ 	struct ieee80211_vif *vif;
+ 	bool connected;
+@@ -2910,58 +2922,86 @@ void mt7615_legacy_update_keep(struct mt7615_dev *dev)
+ 		  it.connected && device_may_wakeup(dev->mt76.dev));
+ }
+ 
++/*
++ * Our addresses for the firmware to answer ARP (and NS) for: asleep, the
++ * first ones the host found (the sleep's fw_ip4, fw_ip6); awake, none.
++ */
+ static void mt7615_legacy_sleep_ip(struct mt7615_dev *dev,
+-				   struct ieee80211_vif *vif, bool set)
++				   struct ieee80211_vif *vif, u32 cmds,
++				   bool asleep)
+ {
+ 	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+-	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
+ 	struct mt7615_legacy_ip_req req = {
+ 		.bss_idx = mvif->mt76.idx,
+ 		.version = 1,
+ 	};
+-	struct in_device *in_dev;
+-	const struct in_ifaddr *ifa;
++	struct mt7615_legacy_ip6_req req6 = {
++		.bss_idx = mvif->mt76.idx,
++	};
++	int i;
+ 
+-	rcu_read_lock();
+-	in_dev = set && wdev && wdev->netdev ?
+-		 __in_dev_get_rcu(wdev->netdev) : NULL;
+-	if (in_dev) {
+-		in_dev_for_each_ifa_rcu(ifa, in_dev) {
+-			if (req.count == LEGACY_SLEEP_ARP_MAX)
+-				break;
+-			req.ip[req.count].addr = ifa->ifa_local;
+-			req.ip[req.count].mask = ifa->ifa_mask;
+-			req.count++;
++	if (asleep) {
++		req.count = min_t(u8, sl->n_ip4, LEGACY_SLEEP_ARP_MAX);
++		for (i = 0; i < req.count; i++) {
++			req.ip[i].addr = sl->ip4[i];
++			req.ip[i].mask = sl->mask4[i];
+ 		}
++		if (cmds & MT7615_SOC_SLEEP_NS)
++			req6.count = min_t(u8, sl->n_ip6,
++					   LEGACY_SLEEP_ARP_MAX - req.count);
++		for (i = 0; i < req6.count; i++)
++			req6.ip[i] = sl->ip6[i];
++		sl->fw_ip4 = req.count;
++		sl->fw_ip6 = req6.count;
+ 	}
+-	rcu_read_unlock();
+ 
+-	dev_dbg(dev->mt76.dev, "BSS %u: ARP answered by the firmware for %u addresses\n",
+-		req.bss_idx, req.count);
+ 	mt7615_legacy_send(dev, LEGACY_CMD_SET_IP_ADDRESS, &req,
+ 			   offsetof(struct mt7615_legacy_ip_req, ip) +
+ 			   max_t(u8, req.count, 1) * sizeof(req.ip[0]));
++	if (cmds & MT7615_SOC_SLEEP_NS)
++		mt7615_legacy_send(dev, LEGACY_CMD_SET_IPV6_ADDRESS, &req6,
++				   offsetof(struct mt7615_legacy_ip6_req, ip) +
++				   max_t(u8, req6.count, 1) *
++				   sizeof(req6.ip[0]));
+ }
+ 
++/*
++ * Asleep: the addresses, then the suspend mode on; awake: the addresses
++ * cleared, then the suspend mode off. The suspend mode comes with the
++ * addresses (it turns their filter on), or alone for multi-DTIM; its N
++ * is 1 (every DTIM, as awake) unless mt6768_sleep_dtim says otherwise.
++ */
+ static void mt7615_legacy_sleep_cmds(struct mt7615_dev *dev,
+ 				     struct ieee80211_vif *vif, u32 cmds,
+ 				     bool asleep)
+ {
+ 	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+-	u8 dtim = FIELD_GET(MT7615_SOC_SLEEP_DTIM, cmds);
+-
+-	if (dtim) {
+-		struct mt7615_legacy_suspend_req req = {
+-			.bss_idx = mvif->mt76.idx,
+-			.enable = asleep,
+-			.multi_dtim = dtim,
+-		};
++	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
++	struct mt7615_legacy_suspend_req req = {
++		.bss_idx = mvif->mt76.idx,
++		.enable = asleep,
++		.multi_dtim = FIELD_GET(MT7615_SOC_SLEEP_DTIM, cmds) ?: 1,
++	};
+ 
+-		mt7615_legacy_send(dev, LEGACY_CMD_SET_SUSPEND_MODE, &req,
+-				   sizeof(req));
+-	}
+ 	if (cmds & MT7615_SOC_SLEEP_ARP)
+-		mt7615_legacy_sleep_ip(dev, vif, asleep);
++		mt7615_legacy_sleep_ip(dev, vif, cmds, asleep);
++	mt7615_legacy_send(dev, LEGACY_CMD_SET_SUSPEND_MODE, &req, sizeof(req));
++
++	if (!asleep)
++		return;
++	if (cmds & MT7615_SOC_SLEEP_ARP && sl->fw_ip4)
++		dev_info(dev->mt76.dev,
++			 "asleep: the firmware's suspend mode on (BSS %u, every %u DTIM); it answers ARP for %pI4 (IPv4 addresses given %u of %u), NS (IPv6 given %u of %u)\n",
++			 req.bss_idx, req.multi_dtim, &sl->ip4[0], sl->fw_ip4,
++			 sl->n_ip4, sl->fw_ip6, sl->n_ip6);
++	else
++		dev_info(dev->mt76.dev,
++			 "asleep: the firmware's suspend mode on (BSS %u, every %u DTIM), %s\n",
++			 req.bss_idx, req.multi_dtim,
++			 cmds & MT7615_SOC_SLEEP_ARP ?
++			 "no IPv4 address for it to answer ARP for" :
++			 "ARP not given to it");
+ }
+ 
+ /*
+@@ -3058,7 +3098,9 @@ int mt7615_legacy_suspend(struct mt7615_phy *phy,
+ 	      MT7615_SOC_SLEEP_WAKE_ADDR;
+ 	cmds = cfg & MT7615_SOC_SLEEP_CMDS;
+ 	soc->sleep_sent = cmds;
+-	mt7615_legacy_sleep_cmds(dev, it.vif, cmds, true);
++	mt7615_sleep_prepare(dev, it.vif, cfg);
++	if (cmds)
++		mt7615_legacy_sleep_cmds(dev, it.vif, cmds, true);
+ 
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 	set_bit(MT76_STATE_SUSPEND, &phy->mt76->state);
+@@ -3077,7 +3119,7 @@ int mt7615_legacy_suspend(struct mt7615_phy *phy,
+ 	synchronize_irq(soc->irq);
+ 
+ 	mt7615_mutex_acquire(dev);
+-	mt7615_sleep_start(dev, it.vif, cfg);
++	mt7615_sleep_start(dev);
+ 	soc->wake_mask = MT_INT_RX_DONE_ALL |
+ 			 (dev->mt76.mmio.irqmask &
+ 			  (MT_INT_MCU_CMD | MT7663_INT_MCU_CMD));
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+index 7447c0151..4afcb79e7 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+@@ -395,7 +395,8 @@ struct mt7615_rxpath_stats {
+ /*
+  * Asleep: what the interrupt found in the RX rings (sleep_legacy.c). The
+  * ones before MT7615_SLEEP_NULL wake the system, as mt6768_sleep_wake
+- * chooses; the others only for "anything" (testing).
++ * chooses; the others only for "anything" (testing). An ARP request or an
++ * NS for an address the firmware was given is the firmware's to answer.
+  */
+ enum mt7615_sleep_kind {
+ 	MT7615_SLEEP_NONE,
+@@ -407,6 +408,8 @@ enum mt7615_sleep_kind {
+ 	MT7615_SLEEP_MCU_INT,
+ 	MT7615_SLEEP_FULL,
+ 	MT7615_SLEEP_NULL,
++	MT7615_SLEEP_ARP_FW,
++	MT7615_SLEEP_NS_FW,
+ 	MT7615_SLEEP_BCAST,
+ 	MT7615_SLEEP_MCAST,
+ 	MT7615_SLEEP_OTHER_EVENT,
+@@ -417,8 +420,10 @@ enum mt7615_sleep_kind {
+ struct mt7615_sleep_rx {
+ 	u32 cfg;			/* MT7615_SOC_SLEEP_* of this sleep */
+ 	__be32 ip4[3];			/* our addresses, for ARP and NS */
++	__be32 mask4[3];
+ 	struct in6_addr ip6[4];
+ 	u8 n_ip4, n_ip6;
++	u8 fw_ip4, fw_ip6;		/* the first ones, given to the firmware */
+ 	u16 next[2];			/* per RX ring: the next one to look at */
+ 	u32 irqs;
+ 	u32 seen[__MT7615_SLEEP_MAX];
+@@ -519,13 +524,14 @@ struct mt7615_soc {
+ 
+ /* asleep: the firmware's settings, and what wakes the system */
+ #define MT7615_SOC_SLEEP_DTIM		GENMASK(7, 0)
+-#define MT7615_SOC_SLEEP_ARP		BIT(8)
+-#define MT7615_SOC_SLEEP_CMDS		GENMASK(8, 0)
+-#define MT7615_SOC_SLEEP_WAKE_RX	BIT(9)	/* frames to us */
+-#define MT7615_SOC_SLEEP_WAKE_EVENT	BIT(10)	/* the firmware's events that matter */
+-#define MT7615_SOC_SLEEP_WAKE_ADDR	BIT(11)	/* ARP, NS for our addresses */
+-#define MT7615_SOC_SLEEP_WAKE_ANY	BIT(12)	/* anything (testing) */
+-#define MT7615_SOC_SLEEP_DROP_MCAST	BIT(13)	/* the RMAC drops multicast */
++#define MT7615_SOC_SLEEP_ARP		BIT(8)	/* the firmware answers ARP */
++#define MT7615_SOC_SLEEP_NS		BIT(9)	/* and NS (with ARP only) */
++#define MT7615_SOC_SLEEP_CMDS		GENMASK(9, 0)
++#define MT7615_SOC_SLEEP_WAKE_RX	BIT(10)	/* frames to us */
++#define MT7615_SOC_SLEEP_WAKE_EVENT	BIT(11)	/* the firmware's events that matter */
++#define MT7615_SOC_SLEEP_WAKE_ADDR	BIT(12)	/* ARP, NS for our addresses */
++#define MT7615_SOC_SLEEP_WAKE_ANY	BIT(13)	/* anything (testing) */
++#define MT7615_SOC_SLEEP_DROP_MCAST	BIT(14)	/* the RMAC drops multicast */
+ 
+ #define MT7615_SOC_WATCHDOG_LOG		BIT(0)
+ #define MT7615_SOC_WATCHDOG_RESTART	BIT(1)
+@@ -968,8 +974,9 @@ int mt7615_mcu_legacy_set_ps(struct mt7615_phy *phy,
+ 			     struct ieee80211_vif *vif);
+ void mt7615_legacy_update_keep(struct mt7615_dev *dev);
+ void mt7615_legacy_asleep_irq(struct mt7615_dev *dev);
+-void mt7615_sleep_start(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+-			u32 cfg);
++void mt7615_sleep_prepare(struct mt7615_dev *dev, struct ieee80211_vif *vif,
++			  u32 cfg);
++void mt7615_sleep_start(struct mt7615_dev *dev);
+ u8 mt7615_sleep_check(struct mt7615_dev *dev);
+ void mt7615_sleep_wake(struct mt7615_dev *dev, u8 why);
+ void mt7615_sleep_end(struct mt7615_dev *dev);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+index 249b9a58b..c9cdbf5db 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+@@ -12,7 +12,8 @@
+  * - the firmware's events that matter: beacons lost, its assert or core
+  *   dump (bit 1);
+  * - an ARP request or an IPv6 neighbour solicitation for one of our
+- *   addresses, broadcast or unicast (bit 2);
++ *   addresses, broadcast or unicast (bit 2), unless the firmware was
++ *   given that address to answer for itself (mt6768_sleep_arp);
+  * - anything at all (bit 3, testing: the way of round 3);
+  * - always: the MCU's interrupt for an error, and an RX ring half full of
+  *   what woke nothing (it is taken at the resume).
+@@ -49,6 +50,8 @@ static const char * const mt7615_sleep_names[__MT7615_SLEEP_MAX] = {
+ 	[MT7615_SLEEP_MCU_INT] = "MCU interrupt",
+ 	[MT7615_SLEEP_FULL] = "RX ring half full",
+ 	[MT7615_SLEEP_NULL] = "unicast null",
++	[MT7615_SLEEP_ARP_FW] = "ARP for the firmware",
++	[MT7615_SLEEP_NS_FW] = "NS for the firmware",
+ 	[MT7615_SLEEP_BCAST] = "broadcast",
+ 	[MT7615_SLEEP_MCAST] = "multicast",
+ 	[MT7615_SLEEP_OTHER_EVENT] = "other event",
+@@ -98,7 +101,8 @@ static u8 mt7615_sleep_addr(struct mt7615_sleep_rx *sl, u16 proto,
+ 			return 0;
+ 		for (i = 0; i < sl->n_ip4; i++)
+ 			if (!memcmp(p + 24, &sl->ip4[i], 4))
+-				return MT7615_SLEEP_ARP;
++				return i < sl->fw_ip4 ? MT7615_SLEEP_ARP_FW :
++							MT7615_SLEEP_ARP;
+ 		return 0;
+ 	}
+ 
+@@ -109,7 +113,8 @@ static u8 mt7615_sleep_addr(struct mt7615_sleep_rx *sl, u16 proto,
+ 			return 0;
+ 		for (i = 0; i < sl->n_ip6; i++)
+ 			if (!memcmp(p + 48, &sl->ip6[i], sizeof(sl->ip6[i])))
+-				return MT7615_SLEEP_NS;
++				return i < sl->fw_ip6 ? MT7615_SLEEP_NS_FW :
++							MT7615_SLEEP_NS;
+ 	}
+ 
+ 	return 0;
+@@ -335,6 +340,7 @@ static void mt7615_sleep_addresses(struct mt7615_sleep_rx *sl,
+ 		in_dev_for_each_ifa_rcu(ifa, in_dev) {
+ 			if (sl->n_ip4 == ARRAY_SIZE(sl->ip4))
+ 				break;
++			sl->mask4[sl->n_ip4] = ifa->ifa_mask;
+ 			sl->ip4[sl->n_ip4++] = ifa->ifa_local;
+ 		}
+ 	}
+@@ -358,22 +364,34 @@ static void mt7615_sleep_addresses(struct mt7615_sleep_rx *sl,
+ }
+ 
+ /*
+- * At the sleep, mutex held, NAPI stopped and the interrupt masked: what
+- * wakes it (cfg, MT7615_SOC_SLEEP_*), our addresses, the RMAC dropping
+- * multicast frames, the rings looked at from where the host stopped.
++ * Before the sleep's commands to the firmware, mutex held: what wakes it
++ * (cfg, MT7615_SOC_SLEEP_*), our addresses (the commands give the firmware
++ * the first ones of them: fw_ip4, fw_ip6).
+  */
+-void mt7615_sleep_start(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+-			u32 cfg)
++void mt7615_sleep_prepare(struct mt7615_dev *dev, struct ieee80211_vif *vif,
++			  u32 cfg)
+ {
+ 	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
+-	u32 rfcr;
+ 
+ 	memset(sl, 0, sizeof(*sl));
+ 	sl->cfg = cfg;
++	mt7615_sleep_addresses(sl, vif);
++}
++
++/*
++ * At the sleep, mutex held, NAPI stopped and the interrupt masked: the
++ * RMAC dropping multicast frames, the rings looked at from where the host
++ * stopped.
++ */
++void mt7615_sleep_start(struct mt7615_dev *dev)
++{
++	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
++	u32 cfg = sl->cfg;
++	u32 rfcr;
++
+ 	sl->start = ktime_get_boottime();
+ 	sl->next[MT_RXQ_MAIN] = dev->mt76.q_rx[MT_RXQ_MAIN].tail;
+ 	sl->next[MT_RXQ_MCU] = dev->mt76.q_rx[MT_RXQ_MCU].tail;
+-	mt7615_sleep_addresses(sl, vif);
+ 
+ 	if (cfg & MT7615_SOC_SLEEP_DROP_MCAST) {
+ 		rfcr = mt76_rr(dev, MT_WF_RFCR(0));
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c b/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
+index 29218d44f..4a6788ff8 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
+@@ -200,12 +200,17 @@ MODULE_PARM_DESC(mt6768_wake,
+ static uint mt6768_sleep_dtim;
+ module_param(mt6768_sleep_dtim, uint, 0644);
+ MODULE_PARM_DESC(mt6768_sleep_dtim,
+-		 "MT6768, testing: asleep, the firmware listens every Nth DTIM only (1-10; 0 as awake, default)");
++		 "MT6768, testing: asleep, the firmware's suspend mode on, listening every Nth DTIM only (1-10; 0 as awake, default)");
+ 
+ static bool mt6768_sleep_arp;
+ module_param(mt6768_sleep_arp, bool, 0644);
+ MODULE_PARM_DESC(mt6768_sleep_arp,
+-		 "MT6768, testing: asleep, ARP requests for our IPv4 addresses answered by the firmware (default off)");
++		 "MT6768, testing: asleep, the firmware's suspend mode on and ARP requests for our IPv4 addresses answered by the firmware; they no longer wake the system (default off)");
++
++static bool mt6768_sleep_ns;
++module_param(mt6768_sleep_ns, bool, 0644);
++MODULE_PARM_DESC(mt6768_sleep_ns,
++		 "MT6768, testing: with mt6768_sleep_arp, IPv6 neighbour solicitations for our addresses answered by the firmware too (3 addresses in all, IPv4 first; default off)");
+ 
+ static uint mt6768_sleep_wake = 7;
+ module_param(mt6768_sleep_wake, uint, 0644);
+@@ -235,8 +240,11 @@ static u32 mt6768_wmac_sleep_cfg(void)
+ 	u32 cfg = FIELD_PREP(MT7615_SOC_SLEEP_DTIM,
+ 			     min_t(uint, READ_ONCE(mt6768_sleep_dtim), 10));
+ 
+-	if (READ_ONCE(mt6768_sleep_arp))
++	if (READ_ONCE(mt6768_sleep_arp)) {
+ 		cfg |= MT7615_SOC_SLEEP_ARP;
++		if (READ_ONCE(mt6768_sleep_ns))
++			cfg |= MT7615_SOC_SLEEP_NS;
++	}
+ 	if (wake & BIT(0))
+ 		cfg |= MT7615_SOC_SLEEP_WAKE_RX;
+ 	if (wake & BIT(1))
+-- 
+2.53.0
+

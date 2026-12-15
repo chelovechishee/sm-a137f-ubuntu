@@ -1,0 +1,41 @@
+# Face unlock for the lock screen (a13-faced, /usr/lib/a13-face/a13faced.py):
+# the front camera only during an unlock attempt or an enrolment, the
+# person's face detection and recognition models through a13-face-engine
+# (OpenCV), the faces' descriptions (never images) and the models added in
+# Settings in /var/lib/a13-face. Started by D-Bus (the lock screen asks it
+# first when the screen locks) and kept running: the models load once.
+[Unit]
+Description=Face unlock for the lock screen (a13-faced)
+
+[Service]
+Type=dbus
+BusName=org.a13.Face
+ExecStart=/usr/bin/python3 -I /usr/lib/a13-face/a13faced.py
+Restart=on-failure
+RestartSec=2
+UMask=0077
+StateDirectory=a13-face
+StateDirectoryMode=0700
+# the camera: libcamera, its software ISP and IPA modules need the media,
+# video and sub-device nodes, dma-buf heaps and the GPU: no PrivateDevices
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/a13-face
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+Alias=dbus-org.a13.Face.service

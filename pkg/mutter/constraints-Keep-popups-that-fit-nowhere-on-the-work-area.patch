@@ -1,0 +1,97 @@
+From: A13 port <root@localhost>
+Date: Fri, 27 Nov 2026 14:00:00 +0000
+Subject: constraints: Keep popups that fit nowhere on the work area
+
+A popup whose permitted adjustments leave it entirely outside the work
+area on one axis was placed off screen, and with resize_x/resize_y it got
+garbage: the intersection with the work area is empty, so
+mtk_rectangle_intersect() leaves its x/y untouched (uninitialized on the
+stack the first time) and sets the size to 0, and the resize step copies
+that x/y into the popup's position (configure: "size=0x0,
+rel-position=-1356551808,32644"). The client then commits its buffer
+there and meta_wayland_xdg_popup_post_apply_state() dismisses the popup
+("Buggy client caused popup to be placed outside of parent window").
+
+Seen with Chrome 158 (native Wayland) on a 540 px wide portrait monitor:
+its main menu is as wide as the monitor, so the submenu "Cast, save and
+share" (anchor rect = the whole parent item, anchor top_right, gravity
+bottom_right, constraint_adjustment slide_y|flip_x|resize_x|resize_y,
+views::MenuController::SetAnchorParametersForItem) has no room on either
+side; flipping does not gain anything, there is no slide_x, and the
+submenu closes as soon as it opens.
+
+After the slide step, slide a popup that is still entirely outside the
+work area on an axis back in on that axis, as slide_x/slide_y would have
+(it then overlaps its parent, which is allowed). Only popups whose rule
+asks for some adjustment on that axis get here; a fully unconstrained
+rule stays as the client asked. The resize step now always sees a
+non-empty intersection.
+
+Forwarded: no
+Last-Update: 2026-11-27
+---
+ src/core/constraints.c | 45 +++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/core/constraints.c b/src/core/constraints.c
+--- a/src/core/constraints.c
++++ b/src/core/constraints.c
+@@ -862,6 +862,41 @@
+                            flipped_intersection);
+ }
+ 
++/*
++ * Last resort for a popup that the adjustments the client allowed leave
++ * entirely outside the work area on one axis, for example a submenu
++ * anchored to the right edge of a parent menu as wide as the monitor,
++ * with flip_x but no slide_x: neither side has any room. Such a popup
++ * would never be visible, so slide it back in on that axis, as slide_x
++ * or slide_y would have. It then overlaps its parent, which is allowed.
++ */
++static void
++slide_in_if_outside_work_area (ConstraintInfo *info)
++{
++  MtkRectangle *work_area = &info->work_area_monitor;
++  MtkRectangle *rect = &info->current;
++  int work_area_x2 = work_area->x + work_area->width;
++  int work_area_y2 = work_area->y + work_area->height;
++
++  if (rect->x >= work_area_x2 || rect->x + rect->width <= work_area->x)
++    {
++      int new_x = CLAMP (rect->x, work_area->x,
++                         MAX (work_area->x, work_area_x2 - rect->width));
++
++      info->rel_x += new_x - rect->x;
++      rect->x = new_x;
++    }
++
++  if (rect->y >= work_area_y2 || rect->y + rect->height <= work_area->y)
++    {
++      int new_y = CLAMP (rect->y, work_area->y,
++                         MAX (work_area->y, work_area_y2 - rect->height));
++
++      info->rel_y += new_y - rect->y;
++      rect->y = new_y;
++    }
++}
++
+ static gboolean
+ is_custom_rule_satisfied (MtkRectangle      *rect,
+                           MetaPlacementRule *placement_rule,
+@@ -1205,8 +1240,14 @@
+       info->current.y = new_y;
+     }
+ 
+-  mtk_rectangle_intersect (&info->current, &info->work_area_monitor,
+-                           &intersection);
++  slide_in_if_outside_work_area (info);
++
++  if (!mtk_rectangle_intersect (&info->current, &info->work_area_monitor,
++                                &intersection))
++    {
++      /* Only for a work area without size: keep the position and size */
++      goto done;
++    }
+   constraint_satisfied = is_custom_rule_satisfied (&info->current,
+                                                    placement_rule,
+                                                    &intersection);

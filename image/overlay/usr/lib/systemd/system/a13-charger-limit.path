@@ -1,0 +1,11 @@
+# UPower writes its charge limit toggle here (atomically, by a rename)
+# whenever "Preserve battery health" changes: keep it for the charging screen
+[Unit]
+Description=Follow the charge limit for the charging screen
+
+[Path]
+PathChanged=/var/lib/upower/charging-threshold-status
+Unit=a13-charger-limit.service
+
+[Install]
+WantedBy=multi-user.target

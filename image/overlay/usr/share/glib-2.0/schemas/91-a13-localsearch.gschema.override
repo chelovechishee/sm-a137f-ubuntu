@@ -1,0 +1,4 @@
+# The file indexer (localsearch, Tracker 3) works on the charger only
+[org.freedesktop.Tracker3.Miner.Files]
+index-on-battery=false
+index-on-battery-first-time=false

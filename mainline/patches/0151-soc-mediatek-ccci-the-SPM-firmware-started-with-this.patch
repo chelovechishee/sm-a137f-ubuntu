@@ -1,0 +1,94 @@
+From 68e34e6cff9e3664c07072e86326a257413cdb4a Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 14:39:36 +0000
+Subject: [PATCH 151/151] soc: mediatek: ccci: the SPM firmware started with
+ this DRAM's image
+
+spm_vcorefs (debugfs, off by default) started the SPM's firmware with
+the VCOREFS init and go alone, so ATF loaded image 0, LPDDR4 at 3200,
+not this phone's LPDDR4X 3600 image. VCORE's DVFS was off and the system
+never suspended then, so its DRAM part never ran, but a later deep sleep
+would have used it.
+
+The start is now left to the SPM sleep driver (mt6768_spm_fw_start),
+which names this DRAM's image to ATF first. Without that driver, or
+with no image known for the DRAM, the firmware is not started at all.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/ccci/core.c | 37 ++++++++++++--------------------
+ 1 file changed, 14 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/soc/mediatek/ccci/core.c b/drivers/soc/mediatek/ccci/core.c
+index 67b421cff..ea3cdf9fc 100644
+--- a/drivers/soc/mediatek/ccci/core.c
++++ b/drivers/soc/mediatek/ccci/core.c
+@@ -56,6 +56,7 @@
+ #include <linux/rfkill.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/soc/mediatek/mt6768-spm.h>
+ #include <linux/suspend.h>
+ #include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+@@ -360,18 +361,14 @@ static void tx_timeline(struct ccci_md *md, const char *when)
+  * The SPM's DVFS side: its firmware (PCM) runs while PCM_REG15 is not 0;
+  * the MD asks it for DVFS through MD2SPM_DVFS_CON and its command slots
+  * in SLEEP_REG_MD (0x1000f000). Samsung's kernel had the secure world
+- * start that firmware at its boot (the DVFSRC driver); LK does not.
++ * start that firmware at its boot (the DVFSRC driver); LK does not. The
++ * SPM sleep driver starts it with this DRAM's image (mt6768_spm_fw_start):
++ * started without the index, ATF would load image 0, for LPDDR4 at 3200.
+  */
+ #define SPM_PCM_REG15_DATA		0x13c
+ #define SPM_SPM2MD_DVFS_CON		0x438
+ #define SPM_MD2SPM_DVFS_CON		0x43c
+-#define SPM_SW_FLAG			0x600
+ #define SPM_DVS_LEVEL			0x6b4
+-#define MTK_SIP_SPM_VCOREFS_ARGS	0xc2000226
+-#define  VCOREFS_SMC_INIT		0
+-#define  VCOREFS_SMC_GO			1
+-/* run the common scenario, VCORE's DVS and DFS off: only the MD's DVFS */
+-#define SPM_VCOREFS_FLAGS		(BIT(10) | BIT(3) | BIT(4))
+ /* VMODEM at a start when LK left it at 0 (0.5 V): 0.8 V */
+ #define VMODEM_DEFAULT_VOSEL		0x30
+ 
+@@ -1200,25 +1197,19 @@ static void vmodem_guard_slow(struct work_struct *work)
+ 	queue_delayed_work(system_freezable_wq, &md->guard_slow, GUARD_SLOW_S * HZ);
+ }
+ 
+-/* the SPM's DVFS firmware, through the secure world, as Samsung's kernel */
++/*
++ * The SPM's DVFS firmware, through the secure world, as Samsung's kernel:
++ * left to the SPM sleep driver, which tells ATF this DRAM's image first.
++ * Without that driver, or with no image known, it is not started.
++ */
+ static void spm_vcorefs_start(struct ccci_md *md)
+ {
+-	struct arm_smccc_res res;
+-	u32 pcm, flag;
++	int err = mt6768_spm_fw_start();
+ 
+-	regmap_read(md->spm, SPM_PCM_REG15_DATA, &pcm);
+-	if (pcm) {
+-		dev_info(md->dev, "SPM firmware runs already (%#x)\n", pcm);
+-		return;
+-	}
+-	arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, VCOREFS_SMC_INIT, 0, 0, 0, 0, 0, 0, &res);
+-	dev_info(md->dev, "SPM DVFS firmware init: %ld\n", (long)res.a0);
+-	arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, VCOREFS_SMC_GO, SPM_VCOREFS_FLAGS, 0, 0, 0, 0, 0,
+-		      &res);
+-	regmap_read(md->spm, SPM_PCM_REG15_DATA, &pcm);
+-	regmap_read(md->spm, SPM_SW_FLAG, &flag);
+-	dev_info(md->dev, "SPM DVFS firmware go (flags %#lx): %ld; PCM_REG15 %#x, SW_FLAG %#x\n",
+-		 SPM_VCOREFS_FLAGS, (long)res.a0, pcm, flag);
++	if (err)
++		dev_err(md->dev, "SPM DVFS firmware not started with this DRAM's image: %d\n", err);
++	else
++		dev_info(md->dev, "SPM DVFS firmware runs this DRAM's image\n");
+ }
+ 
+ static void boot_watch(struct work_struct *work)
+-- 
+2.53.0
+

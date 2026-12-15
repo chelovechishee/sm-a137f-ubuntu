@@ -1,0 +1,5 @@
+This file is a work of the United States Government (NOAA National Centers
+for Environmental Information), prepared as part of official duties. Under
+17 U.S.C. 105 it is not subject to copyright protection in the United States
+and is in the public domain. The World Magnetic Model is a joint product of
+NOAA NCEI and the British Geological Survey.

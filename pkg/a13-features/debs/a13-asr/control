@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-asr
+Architecture: arm64
+Depends: python3, python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base
+# a13-assistant-settings moved here from a13-feature-assistant (12-12: the
+# speech model is added from Extras with voice input alone)
+Replaces: a13-feature-assistant (<< @VERSION@)
+Breaks: a13-feature-assistant (<< @VERSION@)
+Description: speech recognition on the phone, for dictation and the assistant
+ a13-asr (speech models as ggml files, .bin) and the Python
+ package that both the keyboard's dictation (a13-feature-voice) and the
+ assistant (a13-feature-assistant) run on. No speech model comes with it:
+ the person adds one in Settings > Extras > Speech recognition.

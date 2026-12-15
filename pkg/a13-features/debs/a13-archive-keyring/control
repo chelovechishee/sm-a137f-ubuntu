@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-archive-keyring
+Architecture: all
+Description: apt source and signing key of this phone's packages
+ The repository of the SM-A137F port's own packages and the key they are
+ signed with.

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=The Wi-Fi regulatory country from the time zone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-wifi-country-tz

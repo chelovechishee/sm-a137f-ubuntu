@@ -1,0 +1,735 @@
+Description: Touch: a finger drag scrolls, a flick decelerates, a long press selects
+ VteTerminal (GTK 4) took a touch as the left mouse button: the press
+ claimed the sequence at once (a selection about to start), so the
+ GtkScrolledWindow around it (Ptyxis, Console) never saw a drag, and a
+ finger could not scroll the terminal; the application under mouse
+ tracking got a button press instead of the wheel.
+ .
+ Now the click gesture leaves touch sequences alone, and a touch-only
+ GtkGestureDrag (grouped with the long press) takes them:
+  - a drag inside a GtkScrolledWindow is left to the scrolled window's own
+    kinetic drag (the scrollback, 1:1 with the finger, the fling and the
+    edge of GTK's);
+  - when the application takes the wheel (mouse tracking: wheel buttons,
+    one per 3 rows of the finger; the alternate screen with alternate
+    scroll mode: one cursor key per row), or without a GtkScrolledWindow
+    (fallback scrolling), the drag is VTE's from the touch's start, row for
+    row with the finger, then a fling with GtkScrolledWindow's deceleration
+    (exponential, friction 4/s) on a tick callback; a key, a new touch or a
+    change of screen stop it;
+  - a tap is a left click where the finger went down (focus, the on-screen
+    keyboard, a click for the application), as before; a touch that stops
+    a fling (VTE's, or the scrolled window's: it moved the scrollback in
+    the last 50 ms) is not a tap;
+  - a long press selects the word under the finger, the finger extends the
+    selection, lifting it copies to PRIMARY and shows the context menu at
+    the finger (before: the menu at once, no selection);
+  - the long-press context menu points at the finger, not at the cursor.
+Author: A13 port <root@localhost>
+Forwarded: no
+Last-Update: 2026-12-10
+---
+diff --git a/src/vte.cc b/src/vte.cc
+index ab30333..110a69c 100644
+--- a/src/vte.cc
++++ b/src/vte.cc
+@@ -10250,6 +10250,65 @@ Terminal::widget_mouse_scroll(vte::platform::ScrollEvent const& event)
+         return false;
+ }
+ 
++#if VTE_GTK == 4
++
++/* Touch (see Widget::gesture_touch_drag_*): whether a finger drag scrolls
++ * the application rather than the scrollback, as the mouse wheel does:
++ * mouse tracking (wheel buttons), or the alternate screen with alternate
++ * scroll mode (cursor keys). */
++bool
++Terminal::widget_touch_scrolls_app() const noexcept
++{
++        return m_mouse_tracking_mode != MouseTrackingMode::eNONE ||
++                (m_screen == &m_alternate_screen &&
++                 m_modes_private.XTERM_ALTBUF_SCROLL());
++}
++
++/* Touch: the finger moved by @dy pixels (down is positive) at @event's
++ * position; returns the units of widget_mouse_scroll() that scroll as much.
++ * One row of the finger is one row of the application: a cursor key on the
++ * alternate screen, a third of a wheel step for mouse tracking (the 3 lines
++ * of a wheel step of most applications), and one row of the scrollback
++ * otherwise (fallback scrolling, outside a GtkScrolledWindow). */
++double
++Terminal::widget_touch_scroll_units(vte::platform::MouseEvent const& event,
++                                    double dy)
++{
++        if (m_cell_height <= 0)
++                return 0.;
++
++        m_mouse_last_position = view_coords_from_event(event);
++
++        auto const rows = -dy / m_cell_height;
++        if (m_mouse_tracking_mode != MouseTrackingMode::eNONE)
++                return rows / 3.;
++
++        /* widget_mouse_scroll() moves this many rows per unit */
++        auto const v = MAX(1., ceil(m_row_count / 10.));
++        return rows / v;
++}
++
++/* Touch: a long press selects the word under the finger; the finger then
++ * extends the selection as a dragging mouse with the left button would
++ * (widget_mouse_motion), and lifting it ends the selection
++ * (widget_mouse_release). In mouse tracking mode too, as shift+drag. */
++void
++Terminal::widget_touch_select_word(vte::platform::MouseEvent const& event)
++{
++        ringview_update();
++
++        auto const pos = view_coords_from_event(event);
++        m_modifiers = event.modifiers();
++        deselect_all();
++        m_mouse_handled_buttons |= 1;
++        m_mouse_pressed_buttons |= 1;
++        m_selection_block_mode = false;
++        start_selection(pos, SelectionType::eWORD);
++        m_mouse_last_position = pos;
++}
++
++#endif /* VTE_GTK == 4 */
++
+ bool
+ Terminal::set_audible_bell(bool setting)
+ {
+diff --git a/src/vteinternal.hh b/src/vteinternal.hh
+index 1abf96c..9a0d170 100644
+--- a/src/vteinternal.hh
++++ b/src/vteinternal.hh
+@@ -1098,6 +1098,15 @@ public:
+         bool widget_mouse_scroll(vte::platform::ScrollEvent const& event);
+ #if VTE_GTK == 4
+         bool widget_key_modifiers(unsigned modifiers);
++        bool widget_touch_scrolls_app() const noexcept;
++        void widget_touch_begin() noexcept
++        {
++                /* each touch scrolls from where the finger went down */
++                m_mouse_smooth_scroll_x_delta = m_mouse_smooth_scroll_y_delta = 0.;
++        }
++        double widget_touch_scroll_units(vte::platform::MouseEvent const& event,
++                                         double dy);
++        void widget_touch_select_word(vte::platform::MouseEvent const& event);
+ #endif /* VTE_GTK == 4 */
+ #if VTE_GTK == 3
+         void widget_draw(cairo_t *cr) noexcept;
+diff --git a/src/widget.cc b/src/widget.cc
+index ebfb81f..8b178b7 100644
+--- a/src/widget.cc
++++ b/src/widget.cc
+@@ -428,6 +428,90 @@ catch (...)
+         vte::log_exception();
+ }
+ 
++static void
++touch_drag_begin_cb(GtkGestureDrag* gesture,
++                    double x,
++                    double y,
++                    Widget* that) noexcept
++try
++{
++        that->gesture_touch_drag_begin(gesture, x, y);
++}
++catch (...)
++{
++        vte::log_exception();
++}
++
++static void
++touch_drag_update_cb(GtkGestureDrag* gesture,
++                     double x,
++                     double y,
++                     Widget* that) noexcept
++try
++{
++        that->gesture_touch_drag_update(gesture, x, y);
++}
++catch (...)
++{
++        vte::log_exception();
++}
++
++static void
++touch_drag_end_cb(GtkGestureDrag* gesture,
++                  double x,
++                  double y,
++                  Widget* that) noexcept
++try
++{
++        that->gesture_touch_drag_end(gesture, x, y);
++}
++catch (...)
++{
++        vte::log_exception();
++}
++
++static void
++touch_cancel_cb(GtkGesture* gesture,
++                GdkEventSequence* sequence,
++                Widget* that) noexcept
++try
++{
++        that->gesture_touch_lost(gesture);
++}
++catch (...)
++{
++        vte::log_exception();
++}
++
++static void
++touch_sequence_state_changed_cb(GtkGesture* gesture,
++                                GdkEventSequence* sequence,
++                                GtkEventSequenceState state,
++                                Widget* that) noexcept
++try
++{
++        if (state == GTK_EVENT_SEQUENCE_DENIED)
++                that->gesture_touch_lost(gesture);
++}
++catch (...)
++{
++        vte::log_exception();
++}
++
++static gboolean
++touch_kinetic_tick_cb(GtkWidget* widget,
++                      GdkFrameClock* clock,
++                      gpointer data) noexcept
++try
++{
++        return reinterpret_cast<Widget*>(data)->touch_kinetic_tick(clock);
++}
++catch (...)
++{
++        vte::log_exception();
++        return G_SOURCE_REMOVE;
++}
++
+ static void
+ focus_enter_cb(GtkEventControllerFocus* controller,
+                Widget* that) noexcept
+@@ -975,8 +1059,29 @@ Widget::constructed() noexcept
+         g_signal_connect(gesture.get(), "cancelled",
+                          G_CALLBACK(long_press_cancelled_cb), this);
+         gtk_event_controller_set_name(GTK_EVENT_CONTROLLER(gesture.get()), "vte-long-press-gesture");
++        auto const long_press = gesture.get();
+         gtk_widget_add_controller(m_widget, GTK_EVENT_CONTROLLER(gesture.release()));
+ 
++        // Touch: a finger drag scrolls, a flick goes on decelerating, a tap
++        // clicks, a long press selects (see gesture_touch_drag_begin()).
++        // In the group of the long press: its claim is the drag's too.
++        gesture = vte::glib::take_ref(gtk_gesture_drag_new());
++        gtk_gesture_single_set_touch_only(GTK_GESTURE_SINGLE(gesture.get()), true);
++        g_signal_connect(gesture.get(), "drag-begin",
++                         G_CALLBACK(touch_drag_begin_cb), this);
++        g_signal_connect(gesture.get(), "drag-update",
++                         G_CALLBACK(touch_drag_update_cb), this);
++        g_signal_connect(gesture.get(), "drag-end",
++                         G_CALLBACK(touch_drag_end_cb), this);
++        g_signal_connect(gesture.get(), "cancel",
++                         G_CALLBACK(touch_cancel_cb), this);
++        g_signal_connect(gesture.get(), "sequence-state-changed",
++                         G_CALLBACK(touch_sequence_state_changed_cb), this);
++        gtk_event_controller_set_name(GTK_EVENT_CONTROLLER(gesture.get()), "vte-touch-drag-gesture");
++        auto const touch_drag = gesture.get();
++        gtk_widget_add_controller(m_widget, GTK_EVENT_CONTROLLER(gesture.release()));
++        gtk_gesture_group(long_press, touch_drag);
++
+ #endif /* VTE_GTK == 4 */
+ 
+ #if VTE_GTK == 3
+@@ -1029,6 +1134,10 @@ Widget::dispose() noexcept
+                 unset_context_menu(m_menu_showing.get(), true, false);
+         }
+ 
++#if VTE_GTK == 4
++        touch_kinetic_stop();
++#endif
++
+         if (m_terminal->terminate_child()) {
+                 int status = W_EXITCODE(0, SIGKILL);
+                 emit_child_exited(status);
+@@ -1199,6 +1308,8 @@ Widget::event_key_pressed(GtkEventControllerKey* controller,
+         if (!event)
+                 return false;
+ 
++        touch_kinetic_stop();
++
+         return terminal()->widget_key_press(key_event_from_gdk(event));
+ }
+ 
+@@ -1234,6 +1345,19 @@ Widget::gesture_long_press_pressed(GtkGestureLongPress* gesture,
+ {
+ 	_vte_debug_print(vte::debug::category::EVENTS, "Long Press gesture pressed x={:.3f} y={:.3f}", x, y);
+ 
++        // A finger held still: select the word under it; the touch drag
++        // (same group) extends the selection, lifting the finger ends it
++        // and shows the context menu (gesture_touch_drag_end())
++        if (m_touch_state == TouchState::ePENDING) {
++                m_touch_state = TouchState::eSELECT;
++                terminal()->widget_touch_select_word(touch_mouse_event(GTK_GESTURE(gesture),
++                                                                       EventBase::Type::eMOUSE_PRESS,
++                                                                       MouseEvent::Button::eLEFT,
++                                                                       m_touch_x, m_touch_y));
++                gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
++                return;
++        }
++
+         // FIXMEgtk4: could let Terminal have the event first
+ 
+         if (show_context_menu(EventContext{x, y, true})) {
+@@ -1247,6 +1371,297 @@ Widget::gesture_long_press_cancelled(GtkGestureLongPress* gesture)
+ 	_vte_debug_print(vte::debug::category::EVENTS, "Long Press gesture cancelled");
+ }
+ 
++/* Touch. A touch sequence is not a mouse button here (the click gesture
++ * leaves it alone), but this drag gesture's:
++ *  - a drag scrolls. Inside a GtkScrolledWindow the scrollback is its:
++ *    its own touch drag (capture phase, kinetic) claims the sequence once
++ *    the finger moves, and we let it. When the application takes the
++ *    scroll (mouse tracking, the alternate screen: widget_touch_scrolls_app())
++ *    or there is no GtkScrolledWindow, it is ours from the start: row for
++ *    row of the finger to the application (Terminal::widget_touch_scroll()),
++ *    and after a flick on with the deceleration of GtkScrolledWindow's
++ *    (an exponential, friction 4/s);
++ *  - a tap is a click of the left button where the finger went down
++ *    (focus, the on-screen keyboard, a click for the application);
++ *  - a long press (gesture_long_press_pressed()) selects the word, the
++ *    finger then extends the selection, and lifting it shows the context
++ *    menu (Copy, Paste).
++ */
++
++MouseEvent
++Widget::touch_mouse_event(GtkGesture* gesture,
++                          EventBase::Type type,
++                          MouseEvent::Button button,
++                          double x,
++                          double y) const noexcept
++{
++        auto const sequence = gtk_gesture_get_last_updated_sequence(gesture);
++        auto const event = gtk_gesture_get_last_event(gesture, sequence);
++        auto modifiers = event ? unsigned(gdk_event_get_modifier_state(event)) : 0u;
++        if (type == EventBase::Type::eMOUSE_MOTION && m_touch_state == TouchState::eSELECT)
++                modifiers |= GDK_BUTTON1_MASK;
++
++        return {nullptr, type, 1, modifiers, button, x, y};
++}
++
++void
++Widget::touch_sample(GtkGesture* gesture,
++                     double offset_y) noexcept
++{
++        auto const sequence = gtk_gesture_get_last_updated_sequence(gesture);
++        auto const event = gtk_gesture_get_last_event(gesture, sequence);
++        auto const time = event ? gdk_event_get_time(event) : uint32_t(g_get_monotonic_time() / 1000);
++
++        m_touch_samples[m_touch_n_samples++ % m_touch_samples.size()] = {time, offset_y};
++}
++
++/* The finger's speed (pixels per second, down positive) over its last
++ * 100 ms, as GtkGestureSwipe's: nothing if it rested before lifting. */
++double
++Widget::touch_velocity() const noexcept
++{
++        if (m_touch_n_samples < 2)
++                return 0.;
++
++        auto const n = m_touch_samples.size();
++        auto const& last = m_touch_samples[(m_touch_n_samples - 1) % n];
++        auto first = last;
++        for (auto i = size_t{2}; i <= std::min(n, m_touch_n_samples); ++i) {
++                auto const& s = m_touch_samples[(m_touch_n_samples - i) % n];
++                if (last.time - s.time > 100)
++                        break;
++                first = s;
++        }
++        if (last.time == first.time)
++                return 0.;
++
++        return (last.y - first.y) * 1000. / double(last.time - first.time);
++}
++
++/* As the mouse wheel would: to the application (wheel buttons, cursor
++ * keys), or the scrollback by fallback scrolling */
++void
++Widget::touch_scroll(MouseEvent const& event,
++                     double dy)
++{
++        auto const units = terminal()->widget_touch_scroll_units(event, dy);
++        if (std::abs(units) > 0.)
++                terminal()->widget_mouse_scroll({event.modifiers(), 0., units});
++}
++
++bool
++Widget::touch_scrolls_self() const noexcept
++{
++        return terminal()->widget_touch_scrolls_app() || !m_inside_scrolled_window;
++}
++
++void
++Widget::gesture_touch_drag_begin(GtkGestureDrag* gesture,
++                                 double x,
++                                 double y)
++{
++        _vte_debug_print(vte::debug::category::EVENTS, "Touch drag begin x={:.3f} y={:.3f}", x, y);
++
++        // A finger on a fling (ours, or the GtkScrolledWindow's: it moved
++        // the scrollback in the last frames) only stops it: no tap
++        m_touch_stopped_fling = m_touch_kinetic_tick != 0 ||
++                g_get_monotonic_time() - m_outside_scroll_time < k_touch_fling_window_us;
++        touch_kinetic_stop();
++        terminal()->widget_touch_begin();
++        m_touch_state = TouchState::ePENDING;
++        m_touch_x = x;
++        m_touch_y = y;
++        m_touch_last_y = 0.;
++        m_touch_offset_x = m_touch_offset_y = 0.;
++        m_touch_n_samples = 0;
++        touch_sample(GTK_GESTURE(gesture), 0.);
++
++        // Ours from the start, before a GtkScrolledWindow around us scrolls
++        // the scrollback instead of the application
++        if (touch_scrolls_self())
++                gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
++}
++
++void
++Widget::gesture_touch_drag_update(GtkGestureDrag* gesture,
++                                  double offset_x,
++                                  double offset_y)
++{
++        m_touch_offset_x = offset_x;
++        m_touch_offset_y = offset_y;
++
++        switch (m_touch_state) {
++        case TouchState::ePENDING: {
++                if (!gtk_drag_check_threshold(gtk(), 0, 0, int(offset_x), int(offset_y)))
++                        return;
++
++                auto const sequence = gtk_gesture_get_last_updated_sequence(GTK_GESTURE(gesture));
++                if (gtk_gesture_get_sequence_state(GTK_GESTURE(gesture), sequence) != GTK_EVENT_SEQUENCE_CLAIMED) {
++                        // Nobody's to scroll (no scrollback yet): no tap either
++                        m_touch_state = TouchState::eNONE;
++                        return;
++                }
++
++                m_touch_state = TouchState::eSCROLL;
++                [[fallthrough]];
++        }
++        case TouchState::eSCROLL: {
++                touch_sample(GTK_GESTURE(gesture), offset_y);
++                auto const dy = offset_y - m_touch_last_y;
++                m_touch_last_y = offset_y;
++                touch_scroll(touch_mouse_event(GTK_GESTURE(gesture),
++                                               EventBase::Type::eMOUSE_MOTION,
++                                               MouseEvent::Button::eNONE,
++                                               m_touch_x + offset_x,
++                                               m_touch_y + offset_y),
++                             dy);
++                break;
++        }
++        case TouchState::eSELECT:
++                terminal()->widget_mouse_motion(touch_mouse_event(GTK_GESTURE(gesture),
++                                                                  EventBase::Type::eMOUSE_MOTION,
++                                                                  MouseEvent::Button::eNONE,
++                                                                  m_touch_x + offset_x,
++                                                                  m_touch_y + offset_y));
++                break;
++        case TouchState::eNONE:
++        default:
++                break;
++        }
++}
++
++void
++Widget::gesture_touch_drag_end(GtkGestureDrag* gesture,
++                               double offset_x,
++                               double offset_y)
++{
++        _vte_debug_print(vte::debug::category::EVENTS, "Touch drag end x={:.3f} y={:.3f}", offset_x, offset_y);
++
++        // Where the finger was last seen moving (a touch's end has no
++        // position of its own on Wayland, wl_touch.up)
++        auto const state = m_touch_state;
++        m_touch_state = TouchState::eNONE;
++        auto const x = m_touch_x + m_touch_offset_x;
++        auto const y = m_touch_y + m_touch_offset_y;
++
++        switch (state) {
++        case TouchState::ePENDING: {
++                if (m_touch_stopped_fling)
++                        break;
++
++                // A tap: a click where the finger went down
++                gtk_widget_grab_focus(gtk());
++                auto const press = touch_mouse_event(GTK_GESTURE(gesture),
++                                                     EventBase::Type::eMOUSE_PRESS,
++                                                     MouseEvent::Button::eLEFT,
++                                                     m_touch_x, m_touch_y);
++                terminal()->widget_mouse_press(press);
++                auto const release = touch_mouse_event(GTK_GESTURE(gesture),
++                                                       EventBase::Type::eMOUSE_RELEASE,
++                                                       MouseEvent::Button::eLEFT,
++                                                       m_touch_x, m_touch_y);
++                terminal()->widget_mouse_release(release);
++                break;
++        }
++        case TouchState::eSCROLL: {
++                touch_sample(GTK_GESTURE(gesture), m_touch_offset_y);
++                auto const v = touch_velocity();
++                _vte_debug_print(vte::debug::category::EVENTS, "Touch flick v={:.1f}", v);
++                if (std::abs(v) >= k_touch_flick_min_velocity)
++                        touch_kinetic_start(v, x, y);
++                break;
++        }
++        case TouchState::eSELECT: {
++                auto const release = touch_mouse_event(GTK_GESTURE(gesture),
++                                                       EventBase::Type::eMOUSE_RELEASE,
++                                                       MouseEvent::Button::eLEFT,
++                                                       x, y);
++                terminal()->widget_mouse_release(release);
++                show_context_menu(EventContext{x, y, true});
++                break;
++        }
++        case TouchState::eNONE:
++        default:
++                break;
++        }
++}
++
++/* The sequence went to another gesture (a GtkScrolledWindow's drag) or
++ * was cancelled: no tap; a selection ends where it is. */
++void
++Widget::gesture_touch_lost(GtkGesture* gesture)
++{
++        auto const state = m_touch_state;
++        m_touch_state = TouchState::eNONE;
++
++        if (state == TouchState::eSELECT) {
++                auto const release = touch_mouse_event(gesture,
++                                                       EventBase::Type::eMOUSE_RELEASE,
++                                                       MouseEvent::Button::eLEFT,
++                                                       m_touch_x, m_touch_y);
++                terminal()->widget_mouse_release(release);
++        }
++}
++
++void
++Widget::touch_kinetic_start(double velocity,
++                            double x,
++                            double y)
++{
++        touch_kinetic_stop();
++
++        m_touch_kinetic_velocity = velocity;
++        m_touch_kinetic_start_time = g_get_monotonic_time();
++        m_touch_kinetic_position = 0.;
++        m_touch_kinetic_x = x;
++        m_touch_kinetic_y = y;
++        m_touch_kinetic_tick = gtk_widget_add_tick_callback(gtk(),
++                                                            touch_kinetic_tick_cb,
++                                                            this,
++                                                            nullptr);
++}
++
++void
++Widget::touch_kinetic_stop() noexcept
++{
++        if (m_touch_kinetic_tick != 0) {
++                gtk_widget_remove_tick_callback(gtk(), m_touch_kinetic_tick);
++                m_touch_kinetic_tick = 0;
++        }
++}
++
++bool
++Widget::touch_kinetic_tick(GdkFrameClock* clock)
++{
++        // The application left the alternate screen, say: stop there
++        if (!touch_scrolls_self()) {
++                m_touch_kinetic_tick = 0;
++                return G_SOURCE_REMOVE;
++        }
++
++        auto const t = std::max(0., (gdk_frame_clock_get_frame_time(clock) -
++                                     m_touch_kinetic_start_time) / double(G_USEC_PER_SEC));
++        auto const decay = std::exp(-k_touch_friction * t);
++        auto const position = m_touch_kinetic_velocity / k_touch_friction * (1. - decay);
++        auto const dy = position - m_touch_kinetic_position;
++        m_touch_kinetic_position = position;
++
++        touch_scroll(MouseEvent{nullptr,
++                                EventBase::Type::eMOUSE_MOTION,
++                                1, 0,
++                                MouseEvent::Button::eNONE,
++                                m_touch_kinetic_x,
++                                m_touch_kinetic_y},
++                     dy);
++
++        if (std::abs(m_touch_kinetic_velocity * decay) < k_touch_stop_velocity) {
++                m_touch_kinetic_tick = 0;
++                return G_SOURCE_REMOVE;
++        }
++
++        return G_SOURCE_CONTINUE;
++}
++
+ void
+ Widget::event_focus_enter(GtkEventControllerFocus* controller)
+ {
+@@ -1391,6 +1806,10 @@ Widget::gesture_click_pressed(GtkGestureClick* gesture,
+                               double x,
+                               double y)
+ {
++        // Touch is the touch gestures' (a drag scrolls, a tap clicks)
++        if (gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture)))
++                return;
++
+         _vte_debug_print(vte::debug::category::EVENTS, "Click gesture pressed press_count={} x={:.3f} y={:.3f}",
+                          press_count, x, y);
+ 
+@@ -1417,6 +1836,10 @@ Widget::gesture_click_released(GtkGestureClick* gesture,
+                                double x,
+                                double y)
+ {
++        // Touch is the touch gestures' (a drag scrolls, a tap clicks)
++        if (gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture)))
++                return;
++
+         _vte_debug_print(vte::debug::category::EVENTS, "Click gesture released press_count={} x={:.3f} y={:.3f}",
+                          press_count, x, y);
+ 
+@@ -1456,6 +1879,10 @@ Widget::gesture_click_unpaired_release(GtkGestureClick* gesture,
+ 
+         // FIXMEgtk4 what's the right thing to do here???
+ 
++        // Touch is the touch gestures' (a drag scrolls, a tap clicks)
++        if (sequence)
++                return;
++
+         // FIXMEgtk4 why does gtk4 not do that automatically?
+         gtk_widget_grab_focus(gtk());
+ 
+@@ -2461,6 +2888,10 @@ Widget::unmap() noexcept
+ void
+ Widget::unrealize() noexcept
+ {
++#if VTE_GTK == 4
++        touch_kinetic_stop();
++#endif
++
+         m_terminal->widget_unrealize();
+ 
+         // FIXMEgtk4 only withdraw content from clipboard, not unselect?
+@@ -2564,6 +2995,12 @@ Widget::vadjustment_value_changed()
+         if (m_changing_scroll_position)
+                 return;
+ 
++#if VTE_GTK == 4
++        // Scrolled by someone else: the GtkScrolledWindow around us (a
++        // finger's fling, the wheel); see gesture_touch_drag_begin()
++        m_outside_scroll_time = g_get_monotonic_time();
++#endif
++
+         auto adj = gtk_adjustment_get_value(m_vadjustment.get());
+         if (scroll_unit_is_pixels()) [[unlikely]] {
+                 auto const factor = m_terminal->get_cell_height();
+@@ -2688,7 +3125,7 @@ Widget::show_context_menu(EventContext const& context)
+         gtk_popover_set_mnemonics_visible(popover, false);
+         gtk_popover_set_position(popover, is_touch ? GTK_POS_TOP : GTK_POS_BOTTOM);
+ 
+-        if (button == -1) {
++        if (button == -1 && !is_touch) {
+                 // Keyboard, point to the cursor rectangle
+                 auto const rect = terminal()->cursor_rect().cairo();
+                 gtk_popover_set_pointing_to(popover, &rect);
+diff --git a/src/widget.hh b/src/widget.hh
+index 1755205..dd6b1bd 100644
+--- a/src/widget.hh
++++ b/src/widget.hh
+@@ -17,6 +17,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -478,6 +479,17 @@ public:
+                                         double x,
+                                         double y);
+         void gesture_long_press_cancelled(GtkGestureLongPress* gesture);
++        void gesture_touch_drag_begin(GtkGestureDrag* gesture,
++                                      double x,
++                                      double y);
++        void gesture_touch_drag_update(GtkGestureDrag* gesture,
++                                       double offset_x,
++                                       double offset_y);
++        void gesture_touch_drag_end(GtkGestureDrag* gesture,
++                                    double offset_x,
++                                    double offset_y);
++        void gesture_touch_lost(GtkGesture* gesture);
++        bool touch_kinetic_tick(GdkFrameClock* clock);
+ #endif /* VTE_GTK == 4 */
+ 
+         void grab_focus() noexcept { gtk_widget_grab_focus(gtk()); }
+@@ -844,6 +856,54 @@ private:
+         long m_root_unrealize_id{0};
+         long m_root_surface_state_notify_id{0};
+         bool m_inside_scrolled_window{false};
++
++        // Touch (gesture_touch_drag_*)
++        enum class TouchState {
++                eNONE,    // no finger, or another gesture has it
++                ePENDING, // down, not moved yet: a tap or a long press
++                eSCROLL,  // scrolling the application (or ourselves)
++                eSELECT,  // a long press: selecting
++        };
++        struct TouchSample {
++                uint32_t time; // ms, the event's
++                double y;      // offset from the start
++        };
++        static constexpr double const k_touch_friction{4.};            // 1/s, GtkScrolledWindow's
++        static constexpr double const k_touch_flick_min_velocity{100.}; // px/s
++        static constexpr double const k_touch_stop_velocity{5.};        // px/s
++        static constexpr int64_t const k_touch_fling_window_us{50000};  // 3 frames
++        TouchState m_touch_state{TouchState::eNONE};
++        bool m_touch_stopped_fling{false};
++        int64_t m_outside_scroll_time{0};
++        double m_touch_x{0.};
++        double m_touch_y{0.};
++        double m_touch_last_y{0.};
++        double m_touch_offset_x{0.};
++        double m_touch_offset_y{0.};
++        std::array<TouchSample, 16> m_touch_samples{};
++        size_t m_touch_n_samples{0};
++        unsigned m_touch_kinetic_tick{0};
++        double m_touch_kinetic_velocity{0.};
++        double m_touch_kinetic_position{0.};
++        int64_t m_touch_kinetic_start_time{0};
++        double m_touch_kinetic_x{0.};
++        double m_touch_kinetic_y{0.};
++
++        MouseEvent touch_mouse_event(GtkGesture* gesture,
++                                     EventBase::Type type,
++                                     MouseEvent::Button button,
++                                     double x,
++                                     double y) const noexcept;
++        void touch_sample(GtkGesture* gesture,
++                          double offset_y) noexcept;
++        double touch_velocity() const noexcept;
++        void touch_scroll(MouseEvent const& event,
++                          double dy);
++        bool touch_scrolls_self() const noexcept;
++        void touch_kinetic_start(double velocity,
++                                 double x,
++                                 double y);
++        void touch_kinetic_stop() noexcept;
+ #endif /* VTE_GTK == 4 */
+ 
+         vte::glib::RefPtr<GMenuModel> m_context_menu_model;

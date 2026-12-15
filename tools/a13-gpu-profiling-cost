@@ -1,0 +1,307 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""What Panfrost's job profiling costs on the phone: the same scroll with
+profiling off and on, a few times each (off, on, on, off, ...), and for
+each run the frames (the a13-phone frame meter's minute line), the CPU
+(all of it, and the Shell's), and the battery's power.
+
+The top bar's panel turns profiling on while it is open (a13-gpu-top);
+this says whether that could stay on all the time instead.
+
+Run on the phone as root, the screen on and unlocked, an app with a long
+list in front (Settings' Apps page, Files in a big folder): the script
+swipes up and down in the middle of the screen with a touch screen of its
+own (uinput), SECONDS per run. The top bar's panel closed. For the power,
+unplugged and reached over Wi-Fi, detached:
+    sudo nohup a13-gpu-profiling-cost > /root/gpu-cost.txt 2>&1 &
+Plugged in, the power figures are the charger's and are marked so.
+
+    a13-gpu-profiling-cost [--rounds N] [--seconds S] [--profiling PATH]
+"""
+import argparse
+import fcntl
+import glob
+import os
+import pwd
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+PROFILING = '/sys/bus/platform/devices/13040000.gpu/profiling'
+FRAMES_LINE = 'frames: all 60 s'
+
+# ---- a touch screen of our own (linux/uinput.h, linux/input-event-codes.h)
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_ABSBIT = 0x40045567
+UI_SET_PROPBIT = 0x4004556e
+UI_DEV_SETUP = 0x405c5503
+UI_ABS_SETUP = 0x401c5504
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+SYN_REPORT = 0
+BTN_TOUCH = 0x14a
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2f, 0x35, 0x36, 0x39
+INPUT_PROP_DIRECT = 0x01
+BUS_VIRTUAL = 0x06
+
+
+class Touch:
+    def __init__(self, width, height):
+        self.w, self.h = width, height
+        self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_TOUCH)
+        fcntl.ioctl(self.fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT)
+        # (value, min, max, fuzz, flat, resolution: units per mm, ~0.07 mm a pixel)
+        for code, top in ((ABS_X, width - 1), (ABS_Y, height - 1), (ABS_MT_POSITION_X, width - 1),
+                          (ABS_MT_POSITION_Y, height - 1), (ABS_MT_SLOT, 0), (ABS_MT_TRACKING_ID, 65535)):
+            fcntl.ioctl(self.fd, UI_SET_ABSBIT, code)
+            res = 15 if code in (ABS_X, ABS_Y, ABS_MT_POSITION_X, ABS_MT_POSITION_Y) else 0
+            fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack('<H2x6i', code, 0, 0, top, 0, 0, res))
+        setup = struct.pack('<HHHH80sI', BUS_VIRTUAL, 0x1d6b, 0xa13, 1, b'a13 profiling cost touch', 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.track = 0
+        time.sleep(1.0)     # (the compositor finds the device)
+
+    def _emit(self, events):
+        t = time.time()
+        sec, usec = int(t), int((t % 1) * 1e6)
+        data = b''.join(struct.pack('<qqHHi', sec, usec, ty, code, val) for ty, code, val in events)
+        data += struct.pack('<qqHHi', sec, usec, EV_SYN, SYN_REPORT, 0)
+        os.write(self.fd, data)
+
+    def swipe(self, x, y0, y1, ms=220, step_ms=8):
+        self.track = (self.track + 1) % 65535
+        self._emit([(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, self.track),
+                    (EV_ABS, ABS_MT_POSITION_X, x), (EV_ABS, ABS_MT_POSITION_Y, y0),
+                    (EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y0)])
+        steps = max(1, ms // step_ms)
+        for i in range(1, steps + 1):
+            time.sleep(step_ms / 1000)
+            y = round(y0 + (y1 - y0) * i / steps)
+            self._emit([(EV_ABS, ABS_MT_POSITION_Y, y), (EV_ABS, ABS_Y, y)])
+        self._emit([(EV_ABS, ABS_MT_TRACKING_ID, -1), (EV_KEY, BTN_TOUCH, 0)])
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        finally:
+            os.close(self.fd)
+
+
+# ---- what is measured
+
+def cpu_totals():
+    with open('/proc/stat') as f:
+        v = [int(x) for x in f.readline().split()[1:9]]
+    return v[0] + v[1] + v[2] + v[5] + v[6] + v[7], sum(v)
+
+
+def proc_ticks(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            rest = f.read().rsplit(')', 1)[1].split()
+        return int(rest[11]) + int(rest[12])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def shell_pid(uid):
+    for d in glob.glob('/proc/[0-9]*'):
+        try:
+            if os.stat(d).st_uid != uid:
+                continue
+            with open(d + '/comm') as f:
+                if f.read().strip() == 'gnome-shell':
+                    return int(os.path.basename(d))
+        except OSError:
+            pass
+    return None
+
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def battery():
+    for d in sorted(glob.glob('/sys/class/power_supply/*')):
+        try:
+            with open(d + '/type') as f:
+                if f.read().strip() == 'Battery' and os.path.exists(d + '/current_now'):
+                    return d
+        except OSError:
+            pass
+    return None
+
+
+def plugged():
+    for d in glob.glob('/sys/class/power_supply/*'):
+        try:
+            with open(d + '/type') as f:
+                kind = f.read().strip()
+        except OSError:
+            continue
+        if kind != 'Battery' and read_int(d + '/online') == 1:
+            return True
+    return False
+
+
+class Power(threading.Thread):
+    """the battery's power (µA × µV), once a second"""
+    def __init__(self, bat):
+        super().__init__(daemon=True)
+        self.bat, self.samples, self.stop = bat, [], threading.Event()
+
+    def run(self):
+        while not self.stop.wait(1.0):
+            i = read_int(self.bat + '/current_now')
+            v = read_int(self.bat + '/voltage_now')
+            if i is not None and v is not None:
+                self.samples.append(abs(i) * v / 1e9)     # mW
+
+    def mean(self):
+        return sum(self.samples) / len(self.samples) if self.samples else None
+
+
+def journal_cursor():
+    out = subprocess.run(['journalctl', '-n', '0', '--show-cursor', '-q'], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith('-- cursor: '):
+            return line[len('-- cursor: '):]
+    return None
+
+
+def frames_line(cursor):
+    cmd = ['journalctl', '-o', 'cat', '_COMM=gnome-shell']
+    if cursor:
+        cmd += ['--after-cursor', cursor]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    lines = [ln for ln in out.splitlines() if FRAMES_LINE in ln]
+    return lines[0] if lines else None
+
+
+def field(line, name):
+    """'mean X ms' -> X from the frame meter's line"""
+    if not line:
+        return None
+    words = line.replace(',', ' ').split()
+    for i, w in enumerate(words[:-1]):
+        if w == name:
+            try:
+                return float(words[i + 1])
+            except ValueError:
+                return None
+    return None
+
+
+def run_once(mode, args, touch, user, rt, flag):
+    with open(args.profiling, 'w') as f:
+        f.write(str(mode))
+    time.sleep(3)
+    pid = shell_pid(user.pw_uid)
+    cursor = journal_cursor()
+    # (the meter starts with the flag: its minute line comes 60 s on)
+    open(flag, 'a').close()
+    os.chown(flag, user.pw_uid, user.pw_gid)
+    bat = battery()
+    power = Power(bat) if bat else None
+    if power:
+        power.start()
+    c0, s0, t0 = cpu_totals(), proc_ticks(pid), time.monotonic()
+    x, top, bottom = args.width // 2, args.height * 3 // 10, args.height * 7 // 10
+    up = True
+    while time.monotonic() - t0 < args.seconds:
+        touch.swipe(x, bottom if up else top, top if up else bottom)
+        up = not up
+        time.sleep(0.6)
+    c1, s1, t1 = cpu_totals(), proc_ticks(pid), time.monotonic()
+    if power:
+        power.stop.set()
+        power.join()
+    time.sleep(1.5)
+    os.unlink(flag)
+    line = frames_line(cursor)
+    hz = os.sysconf('SC_CLK_TCK')
+    return {
+        'mode': mode,
+        'mean': field(line, 'mean'), 'p95': field(line, 'p95'), 'missed': field(line, 'missed'),
+        'cpu': 100 * (c1[0] - c0[0]) / max(1, c1[1] - c0[1]),
+        'shell': (1000 * (s1 - s0) / hz / (t1 - t0)) if s0 is not None and s1 is not None else None,
+        'mw': power.mean() if power else None,
+        'line': line,
+    }
+
+
+def fmt(v, spec):
+    return '-' if v is None else format(v, spec)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Panfrost profiling's cost: a scroll, off and on")
+    ap.add_argument('--rounds', type=int, default=3, help='off+on pairs (default 3)')
+    ap.add_argument('--seconds', type=int, default=65, help='swiping per run (default 65: the meter needs 60)')
+    ap.add_argument('--profiling', default=PROFILING)
+    ap.add_argument('--width', type=int, default=1080)
+    ap.add_argument('--height', type=int, default=2408)
+    ap.add_argument('--user', default=None, help='the session\'s user (default: uid 1000)')
+    args = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit('run as root (sudo)')
+    user = pwd.getpwnam(args.user) if args.user else pwd.getpwuid(1000)
+    rt = f'/run/user/{user.pw_uid}'
+    flag = os.path.join(rt, 'a13-phone-frames')
+    if os.path.exists(flag):
+        sys.exit(f'{flag} is there: the frame meter is on already; remove it first')
+    with open(args.profiling) as f:
+        before = f.read().strip()
+    # (the top bar's helper switches profiling while its panel is open)
+    subprocess.run(['systemctl', 'stop', 'a13-gpu-top.service'], capture_output=True)
+    on_charger = plugged()
+    touch = Touch(args.width, args.height)
+    results = []
+    try:
+        for r in range(args.rounds):
+            for mode in ((0, 1) if r % 2 == 0 else (1, 0)):
+                res = run_once(mode, args, touch, user, rt, flag)
+                results.append(res)
+                print(f'round {r + 1} profiling {mode}: frames mean {fmt(res["mean"], ".2f")} ms '
+                      f'p95 {fmt(res["p95"], ".2f")} ms missed {fmt(res["missed"], ".0f")}, '
+                      f'CPU {res["cpu"]:.1f}%, Shell {fmt(res["shell"], ".0f")} ms/s, '
+                      f'power {fmt(res["mw"], ".0f")} mW', flush=True)
+                if res['line'] is None:
+                    print('  (no frame meter line: the run was shorter than 60 s of meter?)', flush=True)
+    finally:
+        touch.close()
+        with open(args.profiling, 'w') as f:
+            f.write(before or '0')
+        if os.path.exists(flag):
+            os.unlink(flag)
+    print()
+    print('profiling  frames mean/p95 ms  missed  CPU %   Shell ms/s  power mW')
+    for mode in (0, 1):
+        rs = [r for r in results if r['mode'] == mode]
+
+        def avg(k):
+            vals = [r[k] for r in rs if r[k] is not None]
+            return sum(vals) / len(vals) if vals else None
+        print(f'{"on " if mode else "off"}        {fmt(avg("mean"), "5.2f")} / {fmt(avg("p95"), "5.2f")}'
+              f'       {fmt(avg("missed"), "5.1f")}  {fmt(avg("cpu"), "5.1f")}   {fmt(avg("shell"), "6.0f")}'
+              f'      {fmt(avg("mw"), "5.0f")}')
+    if on_charger:
+        print('(plugged in: the power is the charger\'s, not the cost)')
+    print(f'(profiling put back to {before or "0"})')
+
+
+if __name__ == '__main__':
+    main()

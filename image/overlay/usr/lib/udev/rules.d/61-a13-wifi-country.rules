@@ -1,0 +1,3 @@
+# Wi-Fi follows the rules of the phone's country (all its channels and
+# their power): a13-wifi-country, at every start of the Wi-Fi device
+ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="/usr/sbin/a13-wifi-country"

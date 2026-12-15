@@ -1,0 +1,187 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# /cgi-bin/part?list | ?NAME | ?sha=NAME | ?state | ?reboot | ?wipe=...
+# (see /init). A closed rescue (/tmp/closed: Ubuntu was installed on this
+# phone) answers list, state and reboot, and wipe: "wipe=ask" shows a new
+# 6-digit code on the phone's screen, "wipe=CODE" with that code erases
+# userdata in the background (state: wipe=running, then done or failed);
+# 3 wrong codes and no wipe until the next start. Once erased, writes of
+# userdata and boot are allowed again; reading a partition never is.
+q=$QUERY_STRING
+err() { printf 'Status: %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$1" "$2"; exit 0; }
+text() { printf 'Content-Type: text/plain\r\n\r\n'; }
+TRIES=3
+closed() { [ -e /tmp/closed ]; }
+wiped() { [ "$(cat /tmp/wipe-state 2>/dev/null)" = done ]; }
+screen() { printf '%s\n' "$@" > /dev/tty0 2>/dev/null; }
+dev_of() {
+  case $1 in
+    *[!A-Za-z0-9_]*|'') return 1 ;;
+    mmcblk0boot0|mmcblk0boot1) echo "/dev/$1" ;;
+    *) [ -e "/dev/block/by-name/$1" ] && readlink -f "/dev/block/by-name/$1" ;;
+  esac
+}
+size_of() { echo $(( $(cat "/sys/class/block/${1##*/}/size") * 512 )); }
+# the GPT of the eMMC: before the first partition, and the backup in the
+# last 33 sectors
+disk_sectors() { cat /sys/class/block/mmcblk0/size; }
+first_start() { cat /sys/class/block/mmcblk0p1/start; }
+gpt() {  # NAME -> "skip count" in sectors
+  case $1 in
+    gpt_primary) echo "0 $(first_start)" ;;
+    gpt_backup) echo "$(( $(disk_sectors) - 33 )) 33" ;;
+    *) return 1 ;;
+  esac
+}
+send_gpt() { set -- $(gpt "$1"); dd if=/dev/mmcblk0 bs=512 skip="$1" count="$2" 2>/dev/null; }
+
+case $q in
+  state)
+    text
+    if [ -e /tmp/rescue ]; then echo "mode=rescue"; else echo "mode=dump"; fi
+    if closed; then echo "closed=yes"; else echo "closed=no"; fi
+    echo "reason=$(cat /tmp/rescue-reason 2>/dev/null)"
+    echo "wipe=$(cat /tmp/wipe-state 2>/dev/null || echo none)"
+    echo "tries=$(( TRIES - $(cat /tmp/wipe-bad 2>/dev/null || echo 0) ))"
+    echo "build=$(sed -n 's/.*a13\.build=\([0-9a-f]*\).*/\1/p' /proc/cmdline)"
+    exit 0
+    ;;
+  reboot)
+    text
+    echo "restarting"
+    ( sleep 1; sync; /bin/a13-reboot 2>/dev/null || reboot -f ) >/dev/null 2>&1 </dev/null &
+    exit 0
+    ;;
+  wipe=*)
+    [ -e /tmp/rescue ] || err 403 "only in rescue"
+    closed || err 409 "this rescue is open: write the partition instead"
+    st=$(cat /tmp/wipe-state 2>/dev/null)
+    case $st in running|done) err 409 "wipe: $st" ;; esac
+    bad=$(cat /tmp/wipe-bad 2>/dev/null || echo 0)
+    [ "$bad" -lt $TRIES ] || err 403 "$TRIES wrong codes: restart the phone to try again"
+    c=${q#wipe=}
+    if [ "$c" = ask ]; then
+      n=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+      printf '%06d\n' $(( n % 1000000 )) > /tmp/wipe-code
+      screen '' '  ERASE REQUEST over the USB cable.' \
+        "  Erase code: $(cat /tmp/wipe-code)" \
+        '  Give it only if YOU want this phone' \
+        '  erased (everything on it: photos, files,' \
+        '  accounts), to install Ubuntu again.'
+      text; echo "code shown on the phone's screen ($(( TRIES - bad )) tries)"
+      exit 0
+    fi
+    case $c in [0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) err 400 "wipe=ask, or wipe=the 6-digit code" ;; esac
+    [ -s /tmp/wipe-code ] || err 409 "no code asked for yet: wipe=ask"
+    if [ "$c" != "$(cat /tmp/wipe-code)" ]; then
+      bad=$((bad + 1)); echo $bad > /tmp/wipe-bad
+      [ $bad -lt $TRIES ] || { rm -f /tmp/wipe-code; screen '' '  Wrong erase code 3 times: nothing erased.'; }
+      err 403 "wrong code ($(( TRIES - bad )) tries left)"
+    fi
+    rm -f /tmp/wipe-code
+    d=$(dev_of userdata) || err 404 "no userdata"
+    grep -q "^$d " /proc/mounts && err 409 "userdata is mounted"
+    echo running > /tmp/wipe-state
+    screen '' '  Erasing userdata: a few minutes...'
+    # an eMMC secure erase where the card has one; else every block
+    # written with zeros, so that no old block can be read later
+    setsid sh -c '
+      d=$1
+      if blkdiscard -s "$d" 2>/dev/null; then how="secure erase"
+      elif dd if=/dev/zero of="$d" bs=4194304 conv=fsync 2>/dev/null; [ "$(head -c 1048576 "$d" | tr -d "\000" | head -c 1 | wc -c)" = 0 ]; then how="zeros"
+      else how=; fi
+      sync
+      if [ -n "$how" ]; then
+        echo done > /tmp/wipe-state
+        echo "a13: rescue: userdata erased ($how)" > /dev/kmsg
+        printf "\n  userdata erased (%s): a new install can\n  be written now.\n" "$how" > /dev/tty0
+      else
+        echo failed > /tmp/wipe-state
+        echo "a13: rescue: the erase of userdata failed" > /dev/kmsg
+        printf "\n  The erase FAILED.\n" > /dev/tty0
+      fi' wipe "$d" </dev/null >/dev/null 2>&1 &
+    text; echo "erasing"
+    exit 0
+    ;;
+esac
+# closed: nothing else, but the list, and writes once erased
+if closed; then
+  case $q in
+    list) ;;
+    write=*) wiped || err 403 "closed rescue: erase userdata first (wipe=ask)" ;;
+    *) err 403 "closed rescue: list, state, reboot and wipe only" ;;
+  esac
+fi
+
+case $q in
+  # POST write=NAME@OFFSET (MiB): the body goes to the partition there; the
+  # answer is the SHA-256 of what was read back from the eMMC. Only in
+  # rescue, only userdata and boot.
+  write=*@*)
+    [ -e /tmp/rescue ] || err 403 "writes only in rescue"
+    r=${q#write=}; name=${r%@*}; off=${r#*@}
+    case $name in userdata|boot) ;; *) err 403 "not writable: $name" ;; esac
+    case $off$CONTENT_LENGTH in *[!0-9]*|'') err 400 "bad offset or length" ;; esac
+    [ "$REQUEST_METHOD" = POST ] || err 405 "POST"
+    d=$(dev_of "$name") || err 404 "no such partition"
+    grep -q "^$d " /proc/mounts && err 409 "$name is mounted"
+    end=$(( off * 1048576 + CONTENT_LENGTH ))
+    [ $end -le $(size_of "$d") ] || err 400 "past the end of $name"
+    head -c "$CONTENT_LENGTH" | dd of="$d" bs=1048576 seek="$off" conv=notrunc,fsync 2>/dev/null
+    sync
+    echo 3 > /proc/sys/vm/drop_caches
+    printf 'Content-Type: text/plain\r\n\r\n'
+    dd if="$d" bs=1048576 skip="$off" count=$(( (CONTENT_LENGTH + 1048575) / 1048576 )) 2>/dev/null |
+      head -c "$CONTENT_LENGTH" | sha256sum | cut -d' ' -f1
+    ;;
+  # NAME@OFFSET+COUNT, sha=NAME@OFFSET+COUNT: a piece, in MiB. MediaTek's
+  # musb loses its receive queue now and then under a long transfer, the
+  # connection stalls; pieces are fetched again, not the whole partition.
+  sha=*@*+*|*@*+*)
+    r=${q#sha=}; name=${r%@*}; off=${r#*@}; off=${off%+*}; cnt=${r#*+}
+    case $off$cnt in *[!0-9]*|'') err 400 "bad range" ;; esac
+    d=$(dev_of "$name") || err 404 "no such partition"
+    if [ "${q#sha=}" != "$q" ]; then
+      printf 'Content-Type: text/plain\r\n\r\n'
+      dd if="$d" bs=1048576 skip="$off" count="$cnt" 2>/dev/null | sha256sum | cut -d' ' -f1
+    else
+      left=$(( $(size_of "$d") - off * 1048576 ))
+      [ $left -gt $(( cnt * 1048576 )) ] && left=$(( cnt * 1048576 ))
+      [ $left -lt 0 ] && left=0
+      printf 'Content-Type: application/octet-stream\r\nContent-Length: %s\r\n\r\n' "$left"
+      dd if="$d" bs=1048576 skip="$off" count="$cnt" 2>/dev/null
+    fi
+    ;;
+  list)
+    printf 'Content-Type: text/plain\r\n\r\n'
+    for l in /dev/block/by-name/* /dev/mmcblk0boot0 /dev/mmcblk0boot1; do
+      [ -e "$l" ] || continue
+      d=$(readlink -f "$l")
+      echo "${l##*/} ${d##*/} $(size_of "$d")"
+    done
+    for g in gpt_primary gpt_backup; do
+      set -- $(gpt $g)
+      echo "$g mmcblk0 $(( $2 * 512 ))"
+    done
+    ;;
+  sha=gpt_*)
+    gpt "${q#sha=}" >/dev/null || err 404 "no such partition"
+    printf 'Content-Type: text/plain\r\n\r\n'
+    send_gpt "${q#sha=}" | sha256sum | cut -d' ' -f1
+    ;;
+  gpt_*)
+    set -- $(gpt "$q") || err 404 "no such partition"
+    printf 'Content-Type: application/octet-stream\r\nContent-Length: %s\r\n\r\n' "$(( $2 * 512 ))"
+    send_gpt "$q"
+    ;;
+  sha=*)
+    d=$(dev_of "${q#sha=}") || err 404 "no such partition"
+    printf 'Content-Type: text/plain\r\n\r\n'
+    sha256sum "$d" | cut -d' ' -f1
+    ;;
+  *)
+    d=$(dev_of "$q") || err 404 "no such partition"
+    printf 'Content-Type: application/octet-stream\r\nContent-Length: %s\r\n\r\n' "$(size_of "$d")"
+    exec cat "$d"
+    ;;
+esac

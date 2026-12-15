@@ -1,0 +1,75 @@
+From e733fb54059425bd62ffc18d0ae9a5c0ff292a97 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 21:43:30 +0000
+Subject: [PATCH 155/174] arm64: dts: mediatek: a13ve: the accelerometer's INT1
+ on GPIO2, a wakeup
+
+Measured on the A13 (int-probe, 12-09): with the chip's interrupt
+polarity flipped and with data-ready routed to INT1, GPIO2 followed every
+step; routed to INT2, no pad the AP reads moved. So INT1 reaches GPIO2,
+EINT 2, the line Samsung's SCP firmware arms as its own EINT 2, rising
+edge, for significant motion.
+
+Give it to the accelerometer as a rising-edge interrupt (push-pull,
+active high, the chip's defaults) with wakeup-source, so that its
+wake-up and tilt events wake the system. The pin stays as LK leaves it:
+a GPIO input, pulled down.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 25 +++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 3976ac4cb..e455f391c 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -387,8 +387,12 @@ vemc: regulator-vemc {
+ 	 * at 8 MHz. On the AP's SPI5, the same pins in their function 2, it
+ 	 * answered 0x00 and the pins read low, chip select too: here the pins
+ 	 * are plain GPIOs, bit-banged, MISO pulled up, so that its answer
+-	 * tells nothing driving it (0xff) from a line held low (0x00). No
+-	 * interrupt: the readings are polled. Its supply is the sensor rail
++	 * tells nothing driving it (0xff) from a line held low (0x00). The
++	 * readings are polled. Its INT1 reaches GPIO2 (measured: the pad
++	 * followed INT1's polarity and data-ready, INT2 reaches no pad read
++	 * by the AP; the SCP firmware arms the same line as its EINT 2,
++	 * rising edge): the wake-up and tilt events, push-pull, active high,
++	 * and a wakeup of the system. Its supply is the sensor rail
+ 	 * (GPIO178). Unpowered, it answered 0x00 on both buses, MISO low
+ 	 * against its pull-up, and chip select and SCK, driven high, read
+ 	 * low: held down by the chip's input clamps.
+@@ -413,6 +417,10 @@ accelerometer@0 {
+ 			spi-cpha;
+ 			vdd-supply = <&sensor_vdd>;
+ 			vddio-supply = <&sensor_vdd>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&accel_int_pins>;
++			interrupts-extended = <&pio 2 IRQ_TYPE_EDGE_RISING>;
++			wakeup-source;
+ 			/*
+ 			 * Measured, still: upright reads -x, left edge up +y,
+ 			 * screen up +z. Mapped to the signs iio-sensor-proxy
+@@ -1427,6 +1435,19 @@ pins-miso {
+ 		};
+ 	};
+ 
++	/*
++	 * The accelerometer's INT1: an input, pulled down as LK leaves it
++	 * (the chip drives it push-pull once powered; the pull holds it low
++	 * while the sensor rail is off).
++	 */
++	accel_int_pins: accel-int-pins {
++		pins-int {
++			pinmux = <PINMUX_GPIO2__FUNC_GPIO2>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
+ 	/* the motion sensors' supply switch: a plain output, as LK sets it */
+ 	sensor_vdd_pins: sensor-vdd-pins {
+ 		pins-en {
+-- 
+2.53.0
+

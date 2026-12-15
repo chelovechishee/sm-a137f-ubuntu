@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- The top bar's panel (a13-gpu-top): the GPU's load and which apps use
+     it, for the person at the phone (the active session of the seat) only;
+     nothing to ask: no password, no PIN -->
+<policyconfig>
+  <vendor>A13</vendor>
+  <action id="org.a13.gputop.read">
+    <description>Read the GPU's load and the apps that use it</description>
+    <description xml:lang="ru">Просмотр загрузки видеоядра и приложений, которые его используют</description>
+    <message>Reading the GPU's load needs the person at the phone</message>
+    <message xml:lang="ru">Для просмотра загрузки видеоядра нужен человек у телефона</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

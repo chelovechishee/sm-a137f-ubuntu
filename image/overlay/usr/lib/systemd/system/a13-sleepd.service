@@ -1,0 +1,18 @@
+# System sleep as on a phone: a13-sleepd puts the phone into suspend to
+# idle once the screen has been off for a while on the battery and nothing
+# holds it awake, and back to sleep after a wake nobody claims (a modem
+# packet that was nothing). Calls and SMS wake it: the modem's driver wakes
+# the AP for them, a13-ril holds sleep off during a call and after an SMS.
+# Settings: /etc/default/a13-sleepd.
+[Unit]
+Description=System sleep as on a phone (a13-sleepd)
+After=systemd-logind.service a13-ril.service
+
+[Service]
+EnvironmentFile=-/etc/default/a13-sleepd
+ExecStart=/usr/sbin/a13-sleepd
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,159 @@
+From 6b1b88b67fad01727a1eed1d0e9f7c41f6a12856 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:39 +0000
+Subject: [PATCH 79/84] arm64: dts: mediatek: mt6768: the system timer and CPU
+ idle
+
+The cores' power-down state, a plain PSCI CPU_SUSPEND with Samsung's
+parameter and residency. Samsung's 600 + 600 us latencies are
+placeholders; a timer wakes a core from this state about 110-140 us later
+than from WFI here, so the latencies are that with a margin. The arch
+timer stops in it: the system timer (SYST), which keeps running, is the
+broadcast timer then, on a 13 MHz fixed-factor clock of its own (topckgen's
+clk13m is registered only after the timers start).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/mt6768.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi | 57 ++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 58199259f..630fbc1b6 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -35,11 +35,37 @@ cluster0 {
+ 			};
+ 		};
+ 
++		/*
++		 * The cores' power-down state, a plain PSCI CPU_SUSPEND (the
++		 * CPC powers the core off and on in hardware; the SSPM is asked
++		 * only for the cluster and deeper states, not described here).
++		 * The parameter and the residency are Samsung's. Samsung's
++		 * 600 + 600 us latencies are placeholders (its WFI, core and
++		 * cluster states all have them); a timer wakes a core from
++		 * this state about 110-140 us later than from WFI here (the
++		 * broadcast timer's IPI included), so the latencies below are
++		 * that with a margin. The core's arch timer stops in
++		 * it: the system timer is the broadcast timer then.
++		 */
++		idle-states {
++			entry-method = "psci";
++
++			cpu_off: cpu-off {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010001>;
++				local-timer-stop;
++				entry-latency-us = <100>;
++				exit-latency-us = <150>;
++				min-residency-us = <1200>;
++			};
++		};
++
+ 		cpu0: cpu@0 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a55";
+ 			reg = <0x000>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <495>;
+ 			clocks = <&mcusys CLK_MCU_MP0_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -54,6 +80,7 @@ cpu1: cpu@100 {
+ 			compatible = "arm,cortex-a55";
+ 			reg = <0x100>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <495>;
+ 			clocks = <&mcusys CLK_MCU_MP0_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -68,6 +95,7 @@ cpu2: cpu@200 {
+ 			compatible = "arm,cortex-a55";
+ 			reg = <0x200>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <495>;
+ 			clocks = <&mcusys CLK_MCU_MP0_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -82,6 +110,7 @@ cpu3: cpu@300 {
+ 			compatible = "arm,cortex-a55";
+ 			reg = <0x300>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <495>;
+ 			clocks = <&mcusys CLK_MCU_MP0_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -96,6 +125,7 @@ cpu4: cpu@400 {
+ 			compatible = "arm,cortex-a55";
+ 			reg = <0x400>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <495>;
+ 			clocks = <&mcusys CLK_MCU_MP0_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -110,6 +140,7 @@ cpu5: cpu@500 {
+ 			compatible = "arm,cortex-a55";
+ 			reg = <0x500>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <495>;
+ 			clocks = <&mcusys CLK_MCU_MP0_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -124,6 +155,7 @@ cpu6: cpu@600 {
+ 			compatible = "arm,cortex-a75";
+ 			reg = <0x600>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <1024>;
+ 			clocks = <&mcusys CLK_MCU_MP1_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -138,6 +170,7 @@ cpu7: cpu@700 {
+ 			compatible = "arm,cortex-a75";
+ 			reg = <0x700>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cpu_off>;
+ 			capacity-dmips-mhz = <1024>;
+ 			clocks = <&mcusys CLK_MCU_MP1_SEL>,
+ 				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
+@@ -155,6 +188,19 @@ clk26m: oscillator-26m {
+ 		clock-output-names = "clk26m";
+ 	};
+ 
++	/*
++	 * The system timer's 13 MHz. topckgen has a clk13m too, but it is a
++	 * platform driver, registered after the timers start.
++	 */
++	systimer_clk: clock-13m {
++		compatible = "fixed-factor-clock";
++		#clock-cells = <0>;
++		clocks = <&clk26m>;
++		clock-div = <2>;
++		clock-mult = <1>;
++		clock-output-names = "systimer_13m";
++	};
++
+ 	clk32k: oscillator-32k {
+ 		compatible = "fixed-clock";
+ 		#clock-cells = <0>;
+@@ -583,6 +629,17 @@ keypad: keypad@10010000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * The system timer (SYST): it keeps running when a core is
++		 * powered down, so it wakes the cores from cpu-off.
++		 */
++		systimer: timer@10017000 {
++			compatible = "mediatek,mt6768-timer", "mediatek,mt6765-timer";
++			reg = <0 0x10017000 0 0x1000>;
++			interrupts = <GIC_SPI 207 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&systimer_clk>;
++		};
++
+ 		apmixedsys: syscon@1000c000 {
+ 			compatible = "mediatek,mt6768-apmixedsys", "syscon";
+ 			reg = <0 0x1000c000 0 0x1000>;
+-- 
+2.53.0
+

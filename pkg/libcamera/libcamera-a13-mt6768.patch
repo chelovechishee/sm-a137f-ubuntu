@@ -1,0 +1,1823 @@
+Description: MT6768 front camera on the simple pipeline and the soft ISP
+ The SM-A137F (MediaTek MT6768) port's kernel drives its front camera as
+ S5K4HAYX -> mtk-seninf -> mtk-camsv in one media device of the driver
+ "mtk-cam-mt6768". The CAMSV DMA writes 10-bit raw as MediaTek's packing:
+ a little-endian bit stream, 4 pixels in 5 bytes, pixel n at bits 10n ..
+ 10n+9 of the line (V4L2 'MBgA', V4L2_PIX_FMT_MTISP_SGRBG10), not the
+ MIPI CSI-2 byte order.
+ .
+ - V4L2 fourccs MTISP_S{BGGR,GBRG,GRBG,RGGB}10 ('MBBA' 'MBGA' 'MBgA'
+   'MBRA'), a libcamera-internal modifier MTISP_FORMAT_MOD_PACKED, the
+   pixel formats S*10_MTISP with their PixelFormatInfo, V4L2 mapping and
+   BayerFormat::Packing::MTISP.
+ - Simple pipeline: "mtk-cam-mt6768" with the software ISP.
+ - Soft ISP, CPU debayer: MTISP lines are unpacked to 8 bits (each
+   sample's 8 most significant bits) into the line buffers, then the
+   8-bit debayer runs; the statistics read the same unpacked lines. The
+   window keeps a 4-pixel border, so the 5 packed bytes either side are
+   inside the line.
+ - Soft ISP: the CPU debayer is the default (the GPU one has no MTISP
+   unpacking); LIBCAMERA_SOFTISP_MODE=gpu still selects the GPU.
+ - Soft IPA AGC: the gain below which a bright scene cuts the exposure
+   (again10) is unity (or the minimum gain), not gain(code 1), which is
+   1/32 for a code/32 sensor and kept the exposure from ever going down.
+ - S5K4HAYX: camera sensor helper (black level 64 at 10 bits, analogue
+   gain code/32 linear), sensor properties (1.12 um cells, test pattern
+   menu, delays 2/2) and a soft ISP tuning file s5k4hayx.yaml.
+ .
+ +a13.2: the driver's video node is video-centric (no V4L2_CAP_IO_MC):
+ - V4L2VideoDevice::formats(code) on such a node: the pixel formats with
+   the bus code's Bayer order and bit depth (any packing), instead of an
+   error and none (which left "No valid configuration found").
+ - V4L2VideoDevice::enumInputs(), getInput(), setInput().
+ - Simple pipeline: a video-centric node with several inputs streams the
+   selected one (the driver's 0 test pattern, 1 "CSI1: <sensor>", 2
+   "CSI2: <sensor>"; CAM10's: 0 "Test pattern", 1 "Camera"); the camera's
+   input is the one named after its sensor, else the only one not named
+   as a test pattern, selected at configure() and again at start().
+ - Simple pipeline: a sensor flip whose Bayer order the capture device
+   can't store (the CAMSV takes GRBG only) is dropped: the orientation is
+   adjusted to the sensor's mounting.
+ - Simple pipeline: a stream straight from the capture device (raw) gets
+   the node's stride and frame size at configure(); validate() estimates
+   them when the node answers TRY_FMT with its input's current size.
+ .
+ +a13.3: speed, colour, the rear camera:
+ - Soft ISP lookup tables: the white balance gains (and the colour
+   matrix) apply to the signal above the black level. They applied to the
+   raw value while the gamma table's zero is at the black level, so the
+   black of red and blue (gains near 2) rose well above green's: dark
+   scenes came out purple (the front camera's R 71, G 22, B 81).
+ - Soft ISP, MediaTek packed input: each packed line is copied out of the
+   buffer in one memcpy before it is unpacked (copy_input_buffer, on by
+   default), not read a byte at a time from write-combined memory.
+ - Simple pipeline: the soft ISP's internal capture buffers are asked for
+   cached (V4L2_MEMORY_FLAG_NON_COHERENT on VIDIOC_REQBUFS, MMAP on the
+   capture node's own queue only; vb2 syncs the caches at QBUF/DQBUF);
+   V4L2VideoDevice::allocateBuffers() takes the request.
+ - Soft ISP, MediaTek packed input: an output that fits in half the input
+   both ways is binned 2x2 (a pixel per Bayer quad, the greens averaged)
+   over a window twice its size, instead of cropped out of the full
+   resolution: the whole field of view at a quarter of the work a pixel.
+   The binning reads the packed bytes directly, its line pairs split over
+   three threads (the statistics stay on the ISP thread, unpacking only
+   the lines they sample: SwStatsCpu::wantsLine0()).
+   SoftwareIsp::binnedSize() tells the largest such output.
+ - Simple pipeline with the soft ISP: the processed sizes offered are the
+   common sizes that span at least 3/4 of a sensor mode's output width or
+   height, at full resolution or binned, and each mode's largest outputs,
+   so that clients picking from the list (PipeWire; GNOME Snapshot takes
+   the largest 16:9 up to 1080 lines) get the whole scene: 1600x900 binned
+   from the front camera's 3264x2448, 1920x1080 binned from the rear's
+   4080x3072. Other sizes still validate (cropped). The default size is
+   the largest for stills, else the largest up to 1920x1080.
+ - S5KJN1 (rear camera): camera sensor helper (black level 64 at 10 bits,
+   the driver's gain control 1-64 linear), sensor properties (0.64 um,
+   test pattern menu, delays 2) and a soft ISP tuning file s5kjn1.yaml.
+Author: A13 port <root@localhost>
+Forwarded: not-needed
+Last-Update: 2026-12-03
+---
+ include/libcamera/internal/bayer_format.h     |   1 +
+ .../internal/software_isp/software_isp.h      |   1 +
+ .../internal/software_isp/swstats_cpu.h       |   8 +
+ include/libcamera/internal/v4l2_videodevice.h |  13 +-
+ include/linux/drm_fourcc.h                    |   8 +
+ include/linux/videodev2.h                     |   9 +
+ src/ipa/libipa/camera_sensor_helper.cpp       |  29 ++
+ src/ipa/simple/data/meson.build               |   2 +
+ src/ipa/simple/data/s5k4hayx.yaml             |  14 +
+ src/ipa/simple/data/s5kjn1.yaml               |  15 +
+ src/ipa/simple/soft_simple.cpp                |  11 +-
+ src/libcamera/bayer_format.cpp                |  12 +
+ src/libcamera/formats.cpp                     |  40 ++
+ src/libcamera/formats.yaml                    |  13 +
+ src/libcamera/pipeline/simple/simple.cpp      | 285 ++++++++++++-
+ .../sensor/camera_sensor_properties.cpp       |  42 ++
+ src/libcamera/software_isp/debayer.h          |   3 +
+ src/libcamera/software_isp/debayer_cpu.cpp    | 384 ++++++++++++++++--
+ src/libcamera/software_isp/debayer_cpu.h      |  33 ++
+ src/libcamera/software_isp/software_isp.cpp   |  26 +-
+ src/libcamera/software_isp/swstats_cpu.cpp    |  16 +-
+ src/libcamera/v4l2_pixelformat.cpp            |   8 +
+ src/libcamera/v4l2_videodevice.cpp            | 133 +++++-
+ subprojects/.wraplock                         |   0
+ 24 files changed, 1061 insertions(+), 45 deletions(-)
+
+diff --git a/include/libcamera/internal/bayer_format.h b/include/libcamera/internal/bayer_format.h
+index 5c14bb5..3374f51 100644
+--- a/include/libcamera/internal/bayer_format.h
++++ b/include/libcamera/internal/bayer_format.h
+@@ -36,6 +36,7 @@ public:
+ 		IPU3 = 2,
+ 		PISP1 = 3,
+ 		PISP2 = 4,
++		MTISP = 5,
+ 	};
+ 
+ 	constexpr BayerFormat()
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index ad89c9b..5b2706a 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -59,6 +59,7 @@ public:
+ 	std::vector<PixelFormat> formats(PixelFormat input);
+ 
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize);
++	Size binnedSize(PixelFormat inputFormat, const Size &inputSize);
+ 
+ 	std::tuple<unsigned int, unsigned int>
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size);
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 64b3e23..bca30d7 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -57,6 +57,14 @@ public:
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input);
+ 
++	/* whether processLine0() would take this line (A13 port) */
++	bool wantsLine0(uint32_t frame, unsigned int y) const
++	{
++		return !(frame % kStatPerNumFrames) && !(y & ySkipMask_) &&
++		       y >= static_cast<unsigned int>(window_.y) &&
++		       y < window_.y + window_.height;
++	}
++
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[])
+ 	{
+ 		if (frame % kStatPerNumFrames)
+diff --git a/include/libcamera/internal/v4l2_videodevice.h b/include/libcamera/internal/v4l2_videodevice.h
+index 35f892d..af938a9 100644
+--- a/include/libcamera/internal/v4l2_videodevice.h
++++ b/include/libcamera/internal/v4l2_videodevice.h
+@@ -209,11 +209,16 @@ public:
+ 	int setFormat(V4L2DeviceFormat *format);
+ 	Formats formats(uint32_t code = 0);
+ 
++	std::vector<std::string> enumInputs();
++	int getInput(unsigned int *index);
++	int setInput(unsigned int index);
++
+ 	int getSelection(unsigned int target, Rectangle *rect);
+ 	int setSelection(unsigned int target, Rectangle *rect);
+ 
+ 	int allocateBuffers(unsigned int count,
+-			    std::vector<std::unique_ptr<FrameBuffer>> *buffers);
++			    std::vector<std::unique_ptr<FrameBuffer>> *buffers,
++			    bool cpuCached = false);
+ 	int exportBuffers(unsigned int count,
+ 			  std::vector<std::unique_ptr<FrameBuffer>> *buffers);
+ 	int importBuffers(unsigned int count);
+@@ -259,9 +264,11 @@ private:
+ 	std::vector<V4L2PixelFormat> enumPixelformats(uint32_t code);
+ 	std::vector<SizeRange> enumSizes(V4L2PixelFormat pixelFormat);
+ 
+-	int requestBuffers(unsigned int count, enum v4l2_memory memoryType);
++	int requestBuffers(unsigned int count, enum v4l2_memory memoryType,
++			   uint32_t flags = 0);
+ 	int createBuffers(unsigned int count,
+-			  std::vector<std::unique_ptr<FrameBuffer>> *buffers);
++			  std::vector<std::unique_ptr<FrameBuffer>> *buffers,
++			  uint32_t flags = 0);
+ 	std::unique_ptr<FrameBuffer> createBuffer(unsigned int index);
+ 	UniqueFD exportDmabufFd(unsigned int index, unsigned int plane);
+ 
+diff --git a/include/linux/drm_fourcc.h b/include/linux/drm_fourcc.h
+index 8d7d895..40ac949 100644
+--- a/include/linux/drm_fourcc.h
++++ b/include/linux/drm_fourcc.h
+@@ -1861,6 +1861,14 @@ drm_fourcc_canonicalize_nvidia_format_mod(__u64 modifier)
+ #define PISP_FORMAT_MOD_COMPRESS_MODE1 fourcc_mod_code(RPI, 1)
+ #define PISP_FORMAT_MOD_COMPRESS_MODE2 fourcc_mod_code(RPI, 2)
+ 
++/*
++ * MediaTek camera DMA packing of 10-bit samples: a little-endian bit stream,
++ * 4 samples in 5 bytes, sample n at bits 10n .. 10n+9. libcamera-internal
++ * (A13 port); bit 24 stays clear of the MTK modifier fields above and of
++ * MIPI_FORMAT_MOD_CSI2_PACKED (the same vendor code 0x0b here, value 1).
++ */
++#define MTISP_FORMAT_MOD_PACKED fourcc_mod_code(MTK, 0x01000000)
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/include/linux/videodev2.h b/include/linux/videodev2.h
+index b40b43d..5e09c09 100644
+--- a/include/linux/videodev2.h
++++ b/include/linux/videodev2.h
+@@ -800,6 +800,15 @@ struct v4l2_pix_format {
+ #define V4L2_PIX_FMT_IPU3_SGBRG10	v4l2_fourcc('i', 'p', '3', 'g') /* IPU3 packed 10-bit GBRG bayer */
+ #define V4L2_PIX_FMT_IPU3_SGRBG10	v4l2_fourcc('i', 'p', '3', 'G') /* IPU3 packed 10-bit GRBG bayer */
+ #define V4L2_PIX_FMT_IPU3_SRGGB10	v4l2_fourcc('i', 'p', '3', 'r') /* IPU3 packed 10-bit RGGB bayer */
++/*
++ * MediaTek camera DMA packing (MT6768 CAMSV, MT8183 ISP): a little-endian bit
++ * stream, pixel n at bits 10n .. 10n+9 of the line, 4 pixels in 5 bytes.
++ * Not in the mainline uAPI header (the A13 port's kernel defines MBgA).
++ */
++#define V4L2_PIX_FMT_MTISP_SBGGR10	v4l2_fourcc('M', 'B', 'B', 'A')
++#define V4L2_PIX_FMT_MTISP_SGBRG10	v4l2_fourcc('M', 'B', 'G', 'A')
++#define V4L2_PIX_FMT_MTISP_SGRBG10	v4l2_fourcc('M', 'B', 'g', 'A')
++#define V4L2_PIX_FMT_MTISP_SRGGB10	v4l2_fourcc('M', 'B', 'R', 'A')
+ 
+ /* Raspberry Pi PiSP compressed formats. */
+ #define V4L2_PIX_FMT_PISP_COMP1_RGGB	v4l2_fourcc('P', 'C', '1', 'R') /* PiSP 8-bit mode 1 compressed RGGB bayer */
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index e3e3e53..7583d90 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -789,6 +789,35 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
+ 
++class CameraSensorHelperS5k4hayx : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k4hayx()
++	{
++		/* Pedestal 64 at 10 bits (measured: dark frames read 62-67). */
++		blackLevel_ = 4096;
++		/* analogue_gain_code_global (0x0204): 32 = 1x, linear. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k4hayx", CameraSensorHelperS5k4hayx)
++
++class CameraSensorHelperS5kjn1 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5kjn1()
++	{
++		/* Pedestal 64 at 10 bits (dark pixels read 65-66 in raw frames). */
++		blackLevel_ = 4096;
++		/*
++		 * The kernel driver's control is the gain itself, 1-64 (it
++		 * writes analogue_gain_code_global 0x0204 = value x 32).
++		 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 1 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5kjn1", CameraSensorHelperS5kjn1)
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/simple/data/meson.build b/src/ipa/simple/data/meson.build
+index 92795ee..de6f157 100644
+--- a/src/ipa/simple/data/meson.build
++++ b/src/ipa/simple/data/meson.build
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    's5k4hayx.yaml',
++    's5kjn1.yaml',
+     'uncalibrated.yaml',
+ ])
+ 
+diff --git a/src/ipa/simple/data/s5k4hayx.yaml b/src/ipa/simple/data/s5k4hayx.yaml
+new file mode 100644
+index 0000000..504b00b
+--- /dev/null
++++ b/src/ipa/simple/data/s5k4hayx.yaml
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Samsung S5K4HAYX (the SM-A137F's front camera) on the soft ISP. Not
++# calibrated: the black level is the sensor's pedestal (64 at 10 bits,
++# 4096 in 16 bits); white balance is grey world; no colour matrix yet.
++version: 1
++algorithms:
++  - BlackLevel:
++      blackLevel: 4096
++  - Awb:
++  - Adjust:
++  - Agc:
++...
+diff --git a/src/ipa/simple/data/s5kjn1.yaml b/src/ipa/simple/data/s5kjn1.yaml
+new file mode 100644
+index 0000000..d0c9a63
+--- /dev/null
++++ b/src/ipa/simple/data/s5kjn1.yaml
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Samsung S5KJN1 (the SM-A137F's rear camera) on the soft ISP. Not
++# calibrated: the black level is the sensor's pedestal (64 at 10 bits,
++# 4096 in 16 bits; the darkest pixels of raw frames read 65-66); white
++# balance is grey world; no colour matrix yet.
++version: 1
++algorithms:
++  - BlackLevel:
++      blackLevel: 4096
++  - Awb:
++  - Adjust:
++  - Agc:
++...
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 6bef597..c7af8fb 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -5,6 +5,7 @@
+  * Simple Software Image Processing Algorithm module
+  */
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <stdint.h>
+ #include <sys/mman.h>
+@@ -227,7 +228,15 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	if (camHelper_) {
+ 		context_.configuration.agc.againMin = camHelper_->gain(againMin);
+ 		context_.configuration.agc.againMax = camHelper_->gain(againMax);
+-		context_.configuration.agc.again10 = camHelper_->gain(1.0);
++		/*
++		 * A13 port: the gain below which exposure is cut first is
++		 * unity (or the sensor's minimum). gain(1.0) is the gain at
++		 * code 1, unity only where code 0 means 1x; with a code/32
++		 * sensor it was 1/32, so a bright scene only ever cut the
++		 * (minimal) gain and never the exposure.
++		 */
++		context_.configuration.agc.again10 =
++			std::max(context_.configuration.agc.againMin, 1.0);
+ 		context_.configuration.agc.againMinStep =
+ 			(context_.configuration.agc.againMax -
+ 			 context_.configuration.agc.againMin) /
+diff --git a/src/libcamera/bayer_format.cpp b/src/libcamera/bayer_format.cpp
+index 3dab91f..bccbdd7 100644
+--- a/src/libcamera/bayer_format.cpp
++++ b/src/libcamera/bayer_format.cpp
+@@ -65,6 +65,8 @@ namespace libcamera {
+  * \brief Format uses PISP mode 1 compression
+  * \var BayerFormat::Packing::PISP2
+  * \brief Format uses PISP mode 2 compression
++ * \var BayerFormat::Packing::MTISP
++ * \brief Format uses MediaTek camera DMA packing (a little-endian bit stream)
+  */
+ 
+ namespace {
+@@ -128,6 +130,14 @@ const std::map<BayerFormat, Formats, BayerFormatComparator> bayerToFormat{
+ 		{ formats::SGRBG10_IPU3, V4L2PixelFormat(V4L2_PIX_FMT_IPU3_SGRBG10) } },
+ 	{ { BayerFormat::RGGB, 10, BayerFormat::Packing::IPU3 },
+ 		{ formats::SRGGB10_IPU3, V4L2PixelFormat(V4L2_PIX_FMT_IPU3_SRGGB10) } },
++	{ { BayerFormat::BGGR, 10, BayerFormat::Packing::MTISP },
++		{ formats::SBGGR10_MTISP, V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SBGGR10) } },
++	{ { BayerFormat::GBRG, 10, BayerFormat::Packing::MTISP },
++		{ formats::SGBRG10_MTISP, V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SGBRG10) } },
++	{ { BayerFormat::GRBG, 10, BayerFormat::Packing::MTISP },
++		{ formats::SGRBG10_MTISP, V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SGRBG10) } },
++	{ { BayerFormat::RGGB, 10, BayerFormat::Packing::MTISP },
++		{ formats::SRGGB10_MTISP, V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SRGGB10) } },
+ 	{ { BayerFormat::BGGR, 12, BayerFormat::Packing::None },
+ 		{ formats::SBGGR12, V4L2PixelFormat(V4L2_PIX_FMT_SBGGR12) } },
+ 	{ { BayerFormat::GBRG, 12, BayerFormat::Packing::None },
+@@ -325,6 +335,8 @@ std::ostream &operator<<(std::ostream &out, const BayerFormat &f)
+ 		out << "-IPU3P";
+ 	else if (f.packing == BayerFormat::Packing::PISP1)
+ 		out << "-PISP1";
++	else if (f.packing == BayerFormat::Packing::MTISP)
++		out << "-MTISPP";
+ 	else if (f.packing == BayerFormat::Packing::PISP2)
+ 		out << "-PISP2";
+ 
+diff --git a/src/libcamera/formats.cpp b/src/libcamera/formats.cpp
+index bfcdfc0..844de4a 100644
+--- a/src/libcamera/formats.cpp
++++ b/src/libcamera/formats.cpp
+@@ -929,6 +929,46 @@ const std::map<PixelFormat, PixelFormatInfo> pixelFormatInfo{
+ 		.pixelsPerGroup = 25,
+ 		.planes = {{ { 32, 1 }, { 0, 0 }, { 0, 0 } }},
+ 	} },
++	{ formats::SBGGR10_MTISP, {
++		.name = "SBGGR10_MTISP",
++		.format = formats::SBGGR10_MTISP,
++		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SBGGR10), },
++		.bitsPerPixel = 10,
++		.colourEncoding = PixelFormatInfo::ColourEncodingRAW,
++		.packed = true,
++		.pixelsPerGroup = 4,
++		.planes = {{ { 5, 1 }, { 0, 0 }, { 0, 0 } }},
++	} },
++	{ formats::SGBRG10_MTISP, {
++		.name = "SGBRG10_MTISP",
++		.format = formats::SGBRG10_MTISP,
++		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SGBRG10), },
++		.bitsPerPixel = 10,
++		.colourEncoding = PixelFormatInfo::ColourEncodingRAW,
++		.packed = true,
++		.pixelsPerGroup = 4,
++		.planes = {{ { 5, 1 }, { 0, 0 }, { 0, 0 } }},
++	} },
++	{ formats::SGRBG10_MTISP, {
++		.name = "SGRBG10_MTISP",
++		.format = formats::SGRBG10_MTISP,
++		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SGRBG10), },
++		.bitsPerPixel = 10,
++		.colourEncoding = PixelFormatInfo::ColourEncodingRAW,
++		.packed = true,
++		.pixelsPerGroup = 4,
++		.planes = {{ { 5, 1 }, { 0, 0 }, { 0, 0 } }},
++	} },
++	{ formats::SRGGB10_MTISP, {
++		.name = "SRGGB10_MTISP",
++		.format = formats::SRGGB10_MTISP,
++		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SRGGB10), },
++		.bitsPerPixel = 10,
++		.colourEncoding = PixelFormatInfo::ColourEncodingRAW,
++		.packed = true,
++		.pixelsPerGroup = 4,
++		.planes = {{ { 5, 1 }, { 0, 0 }, { 0, 0 } }},
++	} },
+ 	{ formats::BGGR_PISP_COMP1, {
+ 		.name = "BGGR_PISP_COMP1",
+ 		.format = formats::BGGR_PISP_COMP1,
+diff --git a/src/libcamera/formats.yaml b/src/libcamera/formats.yaml
+index 2d54d39..10d5d5a 100644
+--- a/src/libcamera/formats.yaml
++++ b/src/libcamera/formats.yaml
+@@ -194,6 +194,19 @@ formats:
+       fourcc: DRM_FORMAT_SBGGR10
+       mod: IPU3_FORMAT_MOD_PACKED
+ 
++  - SRGGB10_MTISP:
++      fourcc: DRM_FORMAT_SRGGB10
++      mod: MTISP_FORMAT_MOD_PACKED
++  - SGRBG10_MTISP:
++      fourcc: DRM_FORMAT_SGRBG10
++      mod: MTISP_FORMAT_MOD_PACKED
++  - SGBRG10_MTISP:
++      fourcc: DRM_FORMAT_SGBRG10
++      mod: MTISP_FORMAT_MOD_PACKED
++  - SBGGR10_MTISP:
++      fourcc: DRM_FORMAT_SBGGR10
++      mod: MTISP_FORMAT_MOD_PACKED
++
+   - RGGB_PISP_COMP1:
+       fourcc: DRM_FORMAT_SRGGB16
+       mod: PISP_FORMAT_MOD_COMPRESS_MODE1
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4a0b9f5..cbf41d0 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
++#include <ctype.h>
+ #include <iterator>
+ #include <list>
+ #include <map>
+@@ -29,7 +31,9 @@
+ #include <libcamera/color_space.h>
+ #include <libcamera/control_ids.h>
+ #include <libcamera/geometry.h>
++#include <libcamera/orientation.h>
+ #include <libcamera/pixel_format.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
+@@ -262,6 +266,8 @@ static const SimplePipelineInfo supportedDevices[] = {
+ 	{ "intel-ipu7", {}, true },
+ 	{ "j721e-csi2rx", {}, true },
+ 	{ "mtk-seninf", { { "mtk-mdp", 3 } }, false },
++	/* MT6768: sensor -> mtk-seninf -> mtk-camsv, raw only */
++	{ "mtk-cam-mt6768", {}, true },
+ 	{ "mxc-isi", {}, false },
+ 	{ "qcom-camss", {}, true },
+ 	{ "sun6i-csi", {}, false },
+@@ -273,6 +279,135 @@ bool isRaw(const StreamConfiguration &cfg)
+ 	       libcamera::PixelFormatInfo::ColourEncodingRAW;
+ }
+ 
++/*
++ * A video-centric capture node (no V4L2_CAP_IO_MC) may switch between
++ * several sources with VIDIOC_S_INPUT, whatever the media links say. Find
++ * the input named after the camera sensor: its name, after any "<port>: "
++ * prefix, is the sensor entity's name, or the start of it when the name
++ * filled the 31 characters of v4l2_input.name. More than one match is no
++ * match. Without a match, the one input not named as a test pattern (as
++ * "Test pattern" and "Camera").
++ */
++std::optional<unsigned int> findSensorInput(const std::vector<std::string> &inputs,
++					    const std::string &sensor)
++{
++	constexpr size_t kNameMax = sizeof(v4l2_input::name) - 1;
++	std::optional<unsigned int> found;
++	std::optional<unsigned int> other;
++	unsigned int others = 0;
++	bool ambiguous = false;
++
++	for (unsigned int i = 0; i < inputs.size(); i++) {
++		const std::string &name = inputs[i];
++		size_t pos = name.find(": ");
++		std::string label = pos == std::string::npos ? name : name.substr(pos + 2);
++
++		std::string lower = name;
++		std::transform(lower.begin(), lower.end(), lower.begin(),
++			       [](unsigned char c) { return tolower(c); });
++		if (lower.find("test pattern") == std::string::npos) {
++			other = i;
++			others++;
++		}
++
++		if (label.empty())
++			continue;
++
++		bool match = label == sensor ||
++			     (name.size() >= kNameMax &&
++			      sensor.compare(0, label.size(), label) == 0);
++		if (!match)
++			continue;
++
++		if (found)
++			ambiguous = true;
++		found = i;
++	}
++
++	if (ambiguous)
++		return std::nullopt;
++	if (found)
++		return found;
++	if (others == 1)
++		return other;
++	return std::nullopt;
++}
++
++/*
++ * A13 port: the processed sizes a camera on the software ISP offers. The soft
++ * ISP crops the output out of the sensor mode's frame, or bins it 2x2 when it
++ * fits in half (A13: MediaTek packed input), so a small size taken from a big
++ * mode is a narrow crop. Clients that pick from the list (PipeWire offers it,
++ * GNOME Snapshot takes the largest 16:9 size up to 1080 lines) should get
++ * sizes that show the whole scene: each mode offers the common sizes that
++ * span at least 3/4 of its output's width or height, at full resolution or
++ * binned, and its largest output either way. Any other size still validates
++ * (cropped).
++ */
++constexpr std::array<Size, 30> kCommonSizes = { {
++	{ 320, 240 }, { 640, 360 }, { 640, 480 }, { 720, 480 }, { 720, 576 },
++	{ 800, 600 }, { 960, 540 }, { 1024, 576 }, { 1024, 768 }, { 1280, 720 },
++	{ 1280, 960 }, { 1280, 1024 }, { 1440, 1080 }, { 1600, 900 },
++	{ 1600, 1200 }, { 1920, 1080 }, { 1920, 1440 }, { 2048, 1152 },
++	{ 2048, 1536 }, { 2560, 1440 }, { 2560, 1920 }, { 2592, 1944 },
++	{ 3200, 1800 }, { 3200, 2400 }, { 3840, 2160 }, { 3840, 2880 },
++	{ 4000, 3000 }, { 4096, 2160 }, { 5120, 2880 }, { 7680, 4320 },
++} };
++
++std::vector<Size> wideSizes(const SizeRange &outputs, const Size &binned)
++{
++	std::vector<Size> sizes;
++
++	auto add = [&](const Size &limit) {
++		if (limit.isNull())
++			return;
++
++		for (const Size &size : kCommonSizes) {
++			if (!outputs.contains(size) ||
++			    size.width > limit.width || size.height > limit.height)
++				continue;
++			if (4 * size.width < 3 * limit.width &&
++			    4 * size.height < 3 * limit.height)
++				continue;
++			sizes.push_back(size);
++		}
++
++		if (outputs.contains(limit))
++			sizes.push_back(limit);
++	};
++
++	add(outputs.max);
++	add(binned);
++
++	return sizes;
++}
++
++/*
++ * The default processed size: the largest for stills, else the largest up to
++ * 1920x1080 (the frame rates the soft ISP keeps), else the smallest.
++ */
++Size defaultSize(const std::vector<SizeRange> &sizes, StreamRole role)
++{
++	Size best;
++
++	if (role == StreamRole::StillCapture) {
++		for (const SizeRange &range : sizes)
++			if (range.max.width * range.max.height >= best.width * best.height)
++				best = range.max;
++		return best;
++	}
++
++	for (const SizeRange &range : sizes) {
++		const Size &size = range.max;
++		if (size.width > 1920 || size.height > 1080)
++			continue;
++		if (size.width * size.height >= best.width * best.height)
++			best = size;
++	}
++
++	return best.isNull() ? sizes.front().max : best;
++}
++
+ } /* namespace */
+ 
+ class SimpleCameraData : public Camera::Private
+@@ -290,6 +425,7 @@ public:
+ 	int setupFormats(V4L2SubdeviceFormat *format,
+ 			 V4L2Subdevice::Whence whence,
+ 			 Transform transform = Transform::Identity);
++	int selectVideoInput();
+ 	void imageBufferReady(FrameBuffer *buffer);
+ 	void clearIncompleteRequests();
+ 
+@@ -330,6 +466,8 @@ public:
+ 		Size captureSize;
+ 		std::vector<PixelFormat> outputFormats;
+ 		SizeRange outputSizes;
++		/* the largest output the soft ISP bins 2x2 (A13 port), or none */
++		Size binnedSize;
+ 	};
+ 
+ 	std::vector<Stream> streams_;
+@@ -342,6 +480,8 @@ public:
+ 	std::list<Entity> entities_;
+ 	std::unique_ptr<CameraSensor> sensor_;
+ 	V4L2VideoDevice *video_;
++	/* The video node's input carrying this sensor (video-centric nodes) */
++	std::optional<unsigned int> videoInput_;
+ 	V4L2Subdevice *frameStartEmitter_;
+ 
+ 	std::vector<Configuration> configs_;
+@@ -632,6 +772,31 @@ int SimpleCameraData::init()
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
++	/*
++	 * A video-centric node with several inputs streams the selected one,
++	 * which need not be this sensor: select ours at configure and start.
++	 */
++	if (!video_->caps().hasMediaController()) {
++		std::vector<std::string> inputs = video_->enumInputs();
++		const std::string &name = sensor_->entity()->name();
++
++		if (inputs.size() > 1) {
++			videoInput_ = findSensorInput(inputs, name);
++			if (videoInput_)
++				LOG(SimplePipeline, Debug)
++					<< "Sensor '" << name << "' is input "
++					<< *videoInput_ << " ('"
++					<< inputs[*videoInput_] << "') of "
++					<< video_->deviceNode();
++			else
++				LOG(SimplePipeline, Warning)
++					<< video_->deviceNode() << " has "
++					<< inputs.size()
++					<< " inputs, none named after sensor '"
++					<< name << "': its current input is used";
++		}
++	}
++
+ 	/*
+ 	 * Setup links first as some subdev drivers take active links into
+ 	 * account to propagate TRY formats. Such is life :-(
+@@ -744,6 +909,7 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 		} else if (swIsp_) {
+ 			config.outputFormats = swIsp_->formats(pixelFormat);
+ 			config.outputSizes = swIsp_->sizes(pixelFormat, format.size);
++			config.binnedSize = swIsp_->binnedSize(pixelFormat, format.size);
+ 			if (config.outputFormats.empty()) {
+ 				/* Do not use swIsp for unsupported pixelFormat's. */
+ 				config.outputFormats = { pixelFormat };
+@@ -875,6 +1041,25 @@ int SimpleCameraData::setupFormats(V4L2SubdeviceFormat *format,
+ 	return 0;
+ }
+ 
++int SimpleCameraData::selectVideoInput()
++{
++	if (!videoInput_)
++		return 0;
++
++	unsigned int current;
++	int ret = video_->getInput(&current);
++	if (ret < 0)
++		return ret;
++	if (current == *videoInput_)
++		return 0;
++
++	LOG(SimplePipeline, Debug)
++		<< "Selecting input " << *videoInput_ << " of "
++		<< video_->deviceNode() << " (was " << current << ")";
++
++	return video_->setInput(*videoInput_);
++}
++
+ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ {
+ 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+@@ -1240,6 +1425,38 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 	if (!pipeConfig_)
+ 		pipeConfig_ = maxPipeConfig;
+ 
++	/*
++	 * Sensor flips change the Bayer order. If the capture device can't
++	 * store the flipped order (no configuration has it), don't flip: keep
++	 * the sensor's mounting orientation, which needs no transform.
++	 */
++	if (!!combinedTransform_) {
++		BayerFormat bayer = BayerFormat::fromPixelFormat(pipeConfig_->captureFormat);
++		if (bayer.isValid()) {
++			bayer.order = sensor->bayerOrder(combinedTransform_);
++			PixelFormat flipped = bayer.toPixelFormat();
++
++			if (data_->formats_.find(flipped) == data_->formats_.end()) {
++				int32_t rotation = sensor->properties()
++							   .get(properties::Rotation)
++							   .value_or(0);
++				bool ok;
++				Orientation mounting = orientationFromRotation(rotation, &ok);
++				if (!ok)
++					mounting = Orientation::Rotate0;
++
++				LOG(SimplePipeline, Debug)
++					<< "Capture device can't take " << flipped
++					<< ": orientation " << orientation
++					<< " adjusted to the sensor's " << mounting;
++
++				orientation = mounting;
++				combinedTransform_ = sensor->computeTransform(&orientation);
++				status = Adjusted;
++			}
++		}
++	}
++
+ 	LOG(SimplePipeline, Debug)
+ 		<< "Picked "
+ 		<< V4L2SubdeviceFormat{ pipeConfig_->code, pipeConfig_->sensorSize, {} }
+@@ -1377,6 +1594,22 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 
+ 			cfg.stride = format.planes[0].bpl;
+ 			cfg.frameSize = format.planes[0].size;
++
++			/*
++			 * A video-centric node may answer with its input's
++			 * current size instead: estimate from the pixel
++			 * format here, configure() sets the node's values.
++			 */
++			if (format.size != cfg.size) {
++				const PixelFormatInfo &info =
++					PixelFormatInfo::info(cfg.pixelFormat);
++				cfg.stride = info.stride(cfg.size.width, 0, 1);
++				cfg.frameSize = info.frameSize(cfg.size, 1);
++				LOG(SimplePipeline, Debug)
++					<< "Capture device tried " << format
++					<< " for " << cfg.size
++					<< ": stride estimated as " << cfg.stride;
++			}
+ 		}
+ 
+ 		const unsigned int bufferCount = cfg.bufferCount;
+@@ -1477,6 +1710,31 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRo
+ 	setUpFormatSizes(processedFormats);
+ 	setUpFormatSizes(rawFormats);
+ 
++	/* A13 port: the soft ISP's sizes that show the whole scene, discrete. */
++	if (data->swIsp_) {
++		std::map<PixelFormat, std::vector<SizeRange>> wideFormats;
++
++		for (const SimpleCameraData::Configuration &cfg : data->configs_) {
++			std::vector<Size> sizes = wideSizes(cfg.outputSizes,
++							    cfg.binnedSize);
++			for (PixelFormat format : cfg.outputFormats)
++				for (const Size &size : sizes)
++					wideFormats[format].emplace_back(size);
++		}
++
++		for (auto &[format, sizes] : wideFormats) {
++			std::sort(sizes.begin(), sizes.end(),
++				  [](const SizeRange &a, const SizeRange &b) {
++					  return a.max < b.max;
++				  });
++			sizes.erase(std::unique(sizes.begin(), sizes.end()),
++				    sizes.end());
++		}
++
++		if (!wideFormats.empty())
++			processedFormats = std::move(wideFormats);
++	}
++
+ 	/*
+ 	 * Create the stream configurations. Take the first entry in the formats
+ 	 * map as the default, for lack of a better option.
+@@ -1488,6 +1746,8 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRo
+ 		StreamConfiguration cfg{ StreamFormats{ formats } };
+ 		cfg.pixelFormat = formats.begin()->first;
+ 		cfg.size = formats.begin()->second[0].max;
++		if (role != StreamRole::Raw && data->swIsp_)
++			cfg.size = defaultSize(formats.begin()->second, role);
+ 
+ 		config->addConfiguration(cfg);
+ 	}
+@@ -1523,6 +1783,11 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* A video-centric node takes its format from the selected input. */
++	ret = data->selectVideoInput();
++	if (ret < 0)
++		return ret;
++
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+ 	if (format.code == pipeConfig->code) {
+@@ -1572,6 +1837,12 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 
+ 		cfg.setStream(&data->streams_[i]);
+ 
++		/* A stream straight from the capture device: its real layout. */
++		if (rawStream || !data->useConversion_) {
++			cfg.stride = captureFormat.planes[0].bpl;
++			cfg.frameSize = captureFormat.planes[0].size;
++		}
++
+ 		if (data->useConversion_ && !rawStream)
+ 			outputCfgs.push_back(cfg);
+ 
+@@ -1630,13 +1901,25 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 		return -EBUSY;
+ 	}
+ 
++	/*
++	 * Another camera on the same video node may have selected its input
++	 * since this one was configured. The node has no buffers yet.
++	 */
++	ret = data->selectVideoInput();
++	if (ret < 0) {
++		releasePipeline(data);
++		return ret;
++	}
++
+ 	if (data->useConversion_ && !data->rawStream_) {
+ 		/*
+ 		 * When using the converter allocate a fixed number of internal
+ 		 * buffers.
+ 		 */
++		/* A13 port: the soft ISP reads them with the CPU: cached */
+ 		ret = video->allocateBuffers(kNumInternalBuffers,
+-					     &data->conversionBuffers_);
++					     &data->conversionBuffers_,
++					     data->swIsp_ != nullptr);
+ 	} else {
+ 		/*
+ 		 * Otherwise, prepare for using buffers from either the raw stream, if
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 235a875..a081b23 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -503,6 +503,48 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "s5k4hayx", {
++			/* Samsung ISOCELL 4HA, 8 Mpixel, 1.12 um */
++			.unitCellSize = { 1120, 1120 },
++			/* the menu of the A13 port's driver (SMIA test patterns) */
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			/*
++			 * SMIA registers without group hold: exposure (0x0202)
++			 * and gain (0x0204) both take effect at the frame after
++			 * next.
++			 */
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "s5kjn1", {
++			/* Samsung ISOCELL JN1, 50 Mpixel, 0.64 um, 4-cell */
++			.unitCellSize = { 640, 640 },
++			/* the kernel driver's menu (SMIA test patterns) */
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			/* SMIA exposure (0x0202) and gain (0x0204), no group hold */
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "vd55g1", {
+ 			.unitCellSize = { 2160, 2160 },
+ 			.testPatternModes = {
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index 652cff4..c085d0f 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -52,6 +52,9 @@ public:
+ 	virtual void stop() {}
+ 
+ 	virtual SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) = 0;
++	/* the largest output a 2x2 binning reaches, none without binning */
++	virtual Size binnedSize([[maybe_unused]] PixelFormat inputFormat,
++				[[maybe_unused]] const Size &inputSize) { return {}; }
+ 
+ 	virtual const SharedFD &getStatsFD() = 0;
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index af7af0a..687e6f3 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,6 +12,10 @@
+ #include "debayer_cpu.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <map>
++#include <thread>
++#include <tuple>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <time.h>
+@@ -41,7 +45,8 @@ namespace libcamera {
+  * \param[in] configuration The global configuration
+  */
+ DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats, const GlobalConfiguration &configuration)
+-	: Debayer(configuration), stats_(std::move(stats))
++	: Debayer(configuration), stats_(std::move(stats)), unpackMtisp_(false),
++	  binning_(false), binSlices_(1)
+ {
+ 	/*
+ 	 * Reading from uncached buffers may be very slow.
+@@ -293,6 +298,49 @@ void DebayerCpu::debayer10P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[])
+  * Return 0 on success, a negative errno value on failure
+  * (unsupported parameters).
+  */
++/* the 8 most significant bits of 4 MediaTek packed pixels (5 bytes) */
++static inline void unpackMtisp4(uint8_t *dst, const uint8_t *src)
++{
++	dst[0] = (src[0] >> 2) | (src[1] << 6);
++	dst[1] = (src[1] >> 4) | (src[2] << 4);
++	dst[2] = (src[2] >> 6) | (src[3] << 2);
++	dst[3] = src[4];
++}
++
++/*
++ * 2x2 binning: an output pixel from each Bayer quad of two MediaTek packed
++ * lines (src[1] the quads' top line, src[2] their bottom line, from the
++ * window's start), the two greens averaged. For a smaller output with the
++ * whole field of view, at a quarter of the interpolating debayer's work a
++ * pixel. 5 bytes of each line make two output pixels.
++ */
++template<bool addAlphaByte, bool ccmEnabled>
++void DebayerCpu::binMtisp_BGR888(uint8_t *dst, const uint8_t *src[])
++{
++	const uint8_t *top = src[1];
++	const uint8_t *bottom = src[2];
++	const unsigned int width = window_.width / 2;
++	/*
++	 * The samples' places in px[] (top line's 4 pixels, then the bottom
++	 * line's), as locals: the stores through dst may alias the members.
++	 */
++	const unsigned int ib = (binB_[0] - 1) * 4 + binB_[1];
++	const unsigned int ig0 = (binG0_[0] - 1) * 4 + binG0_[1];
++	const unsigned int ig1 = (binG1_[0] - 1) * 4 + binG1_[1];
++	const unsigned int ir = (binR_[0] - 1) * 4 + binR_[1];
++	uint8_t px[8];
++
++	for (unsigned int x = 0; x < width;) {
++		unpackMtisp4(px, top);
++		unpackMtisp4(px + 4, bottom);
++		top += 5;
++		bottom += 5;
++
++		STORE_PIXEL(px[ib], (px[ig0] + px[ig1] + 1) / 2, px[ir])
++		STORE_PIXEL(px[ib + 2], (px[ig0 + 2] + px[ig1 + 2] + 1) / 2, px[ir + 2])
++	}
++}
++
+ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config)
+ {
+ 	BayerFormat bayerFormat =
+@@ -328,6 +376,25 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 		return 0;
+ 	}
+ 
++	/*
++	 * MediaTek packed 10-bit: a little-endian bit stream, 4 pixels in 5
++	 * bytes. The pattern width 4 keeps the window on whole byte groups.
++	 */
++	if (bayerFormat.bitDepth == 10 &&
++	    bayerFormat.packing == BayerFormat::Packing::MTISP &&
++	    isStandardBayerOrder(bayerFormat.order)) {
++		config.bpp = 10;
++		config.patternSize.width = 4;
++		config.patternSize.height = 2;
++		config.outputFormats = std::vector<PixelFormat>({ formats::RGB888,
++								  formats::XRGB8888,
++								  formats::ARGB8888,
++								  formats::BGR888,
++								  formats::XBGR8888,
++								  formats::ABGR8888 });
++		return 0;
++	}
++
+ 	LOG(Debayer, Info)
+ 		<< "Unsupported input format " << inputFormat.toString();
+ 	return -EINVAL;
+@@ -455,6 +522,38 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+ 		return 0;
+ 	}
+ 
++	/* The lines are unpacked to 8 bits first (copyInputLine()). */
++	if (bayerFormat.bitDepth == 10 &&
++	    bayerFormat.packing == BayerFormat::Packing::MTISP &&
++	    isStandardBayerOrder(bayerFormat.order)) {
++		SET_DEBAYER_METHODS(debayer8_BGBG_BGR888, debayer8_GRGR_BGR888)
++		setupStandardBayerOrder(bayerFormat.order);
++
++		binLine_ = addAlphaByte
++				   ? (ccmEnabled ? &DebayerCpu::binMtisp_BGR888<true, true>
++						 : &DebayerCpu::binMtisp_BGR888<true, false>)
++				   : (ccmEnabled ? &DebayerCpu::binMtisp_BGR888<false, true>
++						 : &DebayerCpu::binMtisp_BGR888<false, false>);
++
++		/*
++		 * The quad's samples: { line pointer (1 top, 2 bottom),
++		 * column }, after the red/blue swap above.
++		 */
++		static const std::map<BayerFormat::Order, std::array<std::array<unsigned int, 2>, 4>> quads = {
++			/*                       B         G0        G1        R */
++			{ BayerFormat::BGGR, { { { 1, 0 }, { 1, 1 }, { 2, 0 }, { 2, 1 } } } },
++			{ BayerFormat::GBRG, { { { 1, 1 }, { 1, 0 }, { 2, 1 }, { 2, 0 } } } },
++			{ BayerFormat::GRBG, { { { 2, 0 }, { 1, 0 }, { 2, 1 }, { 1, 1 } } } },
++			{ BayerFormat::RGGB, { { { 2, 1 }, { 1, 1 }, { 2, 0 }, { 1, 0 } } } },
++		};
++		const auto &quad = quads.at(bayerFormat.order);
++		std::copy(quad[0].begin(), quad[0].end(), binB_);
++		std::copy(quad[1].begin(), quad[1].end(), binG0_);
++		std::copy(quad[2].begin(), quad[2].end(), binG1_);
++		std::copy(quad[3].begin(), quad[3].end(), binR_);
++		return 0;
++	}
++
+ 	if (bayerFormat.bitDepth == 10 &&
+ 	    bayerFormat.packing == BayerFormat::Packing::CSI2) {
+ 		switch (bayerFormat.order) {
+@@ -535,12 +634,29 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	 */
+ 	params_.gamma = 1.0;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
++	/*
++	 * MediaTek packed input whose output fits in half the input both ways:
++	 * bin 2x2 (an output pixel a Bayer quad) over a window twice the
++	 * output size, rather than crop the output out of the full resolution.
++	 * The field of view is then the same at every output size the binning
++	 * reaches, and the work a pixel a quarter.
++	 */
++	binning_ = BayerFormat::fromPixelFormat(inputCfg.pixelFormat).packing ==
++			   BayerFormat::Packing::MTISP &&
++		   2 * outputCfg.size.width <= inputCfg.size.width &&
++		   2 * outputCfg.size.height <= inputCfg.size.height;
++
++	const unsigned int scale = binning_ ? 2 : 1;
++	window_.width = scale * outputCfg.size.width;
++	window_.height = scale * outputCfg.size.height;
++	window_.x = ((inputCfg.size.width - window_.width) / 2) &
+ 		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
++	window_.y = ((inputCfg.size.height - window_.height) / 2) &
+ 		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
++	if (binning_)
++		LOG(Debayer, Debug)
++			<< "Binning 2x2: " << window_ << " of " << inputCfg.size
++			<< " -> " << outputCfg.size;
+ 
+ 	/*
+ 	 * Set the stats window to the whole processed window. Its coordinates are
+@@ -553,12 +669,51 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	lineBufferPadding_ = inputConfig_.patternSize.width * inputConfig_.bpp / 8;
+ 	lineBufferLength_ = window_.width * inputConfig_.bpp / 8 +
+ 			    2 * lineBufferPadding_;
++	lineBufferOffset_ = lineBufferPadding_;
++
++	/*
++	 * MediaTek packed input: the line buffers hold the window and 4 pixels
++	 * either side at 8 bits a pixel. The window starts at least 4 pixels
++	 * from either edge of the input (sizes() keeps that border), so the
++	 * 5 packed bytes either side are inside the line.
++	 */
++	unpackMtisp_ = BayerFormat::fromPixelFormat(inputCfg.pixelFormat).packing ==
++		       BayerFormat::Packing::MTISP;
++	if (unpackMtisp_ && binning_) {
++		/* the quads need no neighbours: the window's pixels only */
++		lineBufferPadding_ = 0;
++		lineBufferOffset_ = 0;
++		lineBufferLength_ = window_.width;
++	} else if (unpackMtisp_) {
++		const unsigned int border = inputConfig_.patternSize.width;
++		const unsigned int x = static_cast<unsigned int>(window_.x);
++
++		if (x < border || x + window_.width + border > inputCfg.size.width) {
++			LOG(Debayer, Error)
++				<< "No border around the window " << window_
++				<< " in " << inputCfg.size;
++			return -EINVAL;
++		}
++		lineBufferOffset_ = inputConfig_.patternSize.width;
++		lineBufferLength_ = window_.width + 2 * lineBufferOffset_;
++	}
+ 
+-	if (enableInputMemcpy_) {
++	if (enableInputMemcpy_ || unpackMtisp_) {
+ 		for (unsigned int i = 0; i <= inputConfig_.patternSize.height; i++)
+ 			lineBuffers_[i].resize(lineBufferLength_);
+ 	}
+ 
++	/*
++	 * The packed bytes of a line (binning: of a line pair), copied out of
++	 * the buffer before unpacking.
++	 */
++	binSlices_ = binning_ && window_.height >= 512 ? kBinSlices : 1;
++	if (unpackMtisp_ && enableInputMemcpy_)
++		stagingBuffer_.resize(lineBufferLength_ * 5 / 4 *
++				      (binning_ ? 2 * binSlices_ : 1));
++	else
++		stagingBuffer_.clear();
++
+ 	return 0;
+ }
+ 
+@@ -600,18 +755,55 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ 	return std::make_tuple(stride, stride * size.height);
+ }
+ 
++/*
++ * Copy one input line (from lineBufferPadding_ bytes before the window) into a
++ * line buffer. MediaTek packed 10-bit lines are unpacked on the way: each
++ * pixel's 8 most significant bits, sample n being bits 10n .. 10n+9 of a
++ * little-endian bit stream.
++ */
++void DebayerCpu::copyInputLine(uint8_t *dst, const uint8_t *src)
++{
++	src -= lineBufferPadding_;
++
++	if (!unpackMtisp_) {
++		memcpy(dst, src, lineBufferLength_);
++		return;
++	}
++
++	/*
++	 * Reading the packed bytes one by one from an uncached buffer costs
++	 * a memory access each: copy the line to normal memory in one go
++	 * first (copy_input_buffer, on by default), then unpack from there.
++	 */
++	if (!stagingBuffer_.empty()) {
++		memcpy(stagingBuffer_.data(), src, lineBufferLength_ * 5 / 4);
++		src = stagingBuffer_.data();
++	}
++
++	unpackMtispLine(dst, src, lineBufferLength_);
++}
++
++/* MediaTek packed pixels to their 8 most significant bits, 4 at a time */
++void DebayerCpu::unpackMtispLine(uint8_t *dst, const uint8_t *src,
++				 unsigned int pixels)
++{
++	for (unsigned int x = 0; x < pixels; x += 4) {
++		unpackMtisp4(dst, src);
++		dst += 4;
++		src += 5;
++	}
++}
++
+ void DebayerCpu::setupInputMemcpy(const uint8_t *linePointers[])
+ {
+ 	const unsigned int patternHeight = inputConfig_.patternSize.height;
+ 
+-	if (!enableInputMemcpy_)
++	if (!enableInputMemcpy_ && !unpackMtisp_)
+ 		return;
+ 
+ 	for (unsigned int i = 0; i < patternHeight; i++) {
+-		memcpy(lineBuffers_[i].data(),
+-		       linePointers[i + 1] - lineBufferPadding_,
+-		       lineBufferLength_);
+-		linePointers[i + 1] = lineBuffers_[i].data() + lineBufferPadding_;
++		copyInputLine(lineBuffers_[i].data(), linePointers[i + 1]);
++		linePointers[i + 1] = lineBuffers_[i].data() + lineBufferOffset_;
+ 	}
+ 
+ 	/* Point lineBufferIndex_ to first unused lineBuffer */
+@@ -633,13 +825,12 @@ void DebayerCpu::memcpyNextLine(const uint8_t *linePointers[])
+ {
+ 	const unsigned int patternHeight = inputConfig_.patternSize.height;
+ 
+-	if (!enableInputMemcpy_)
++	if (!enableInputMemcpy_ && !unpackMtisp_)
+ 		return;
+ 
+-	memcpy(lineBuffers_[lineBufferIndex_].data(),
+-	       linePointers[patternHeight] - lineBufferPadding_,
+-	       lineBufferLength_);
+-	linePointers[patternHeight] = lineBuffers_[lineBufferIndex_].data() + lineBufferPadding_;
++	copyInputLine(lineBuffers_[lineBufferIndex_].data(),
++		      linePointers[patternHeight]);
++	linePointers[patternHeight] = lineBuffers_[lineBufferIndex_].data() + lineBufferOffset_;
+ 
+ 	lineBufferIndex_ = (lineBufferIndex_ + 1) % (patternHeight + 1);
+ }
+@@ -750,6 +941,90 @@ void DebayerCpu::process4(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ 	}
+ }
+ 
++/*
++ * Binning: the window lines yBegin to yEnd (even), a pair (copied out
++ * first: copy_input_buffer) to an output line, straight from the packed
++ * bytes. src is the window's top left corner, dst the output's first line.
++ */
++void DebayerCpu::binLines(unsigned int yBegin, unsigned int yEnd,
++			  const uint8_t *src, uint8_t *dst, uint8_t *staging)
++{
++	const unsigned int packed = window_.width * 5 / 4;
++	const uint8_t *rows[3];
++
++	src += yBegin * inputConfig_.stride;
++	dst += yBegin / 2 * outputConfig_.stride;
++
++	for (unsigned int y = yBegin; y < yEnd; y += 2) {
++		rows[1] = src;
++		rows[2] = src + inputConfig_.stride;
++		if (staging) {
++			memcpy(staging, rows[1], packed);
++			memcpy(staging + packed, rows[2], packed);
++			rows[1] = staging;
++			rows[2] = staging + packed;
++		}
++		rows[0] = rows[1];
++
++		(this->*binLine_)(dst, rows);
++
++		src += 2 * inputConfig_.stride;
++		dst += outputConfig_.stride;
++	}
++}
++
++/*
++ * Binning: the window's line pairs in binSlices_ slices, all but the first
++ * on threads of their own (the lines are independent; the CPU debayer
++ * otherwise runs on one core of eight). The statistics see the pairs as
++ * they see the lines of process2() (line 0 of a pair, the pair's two
++ * lines), on this thread, unpacked only for the pairs they take (every
++ * other pair of every 4th frame).
++ */
++void DebayerCpu::processBin(uint32_t frame, const uint8_t *src, uint8_t *dst)
++{
++	const unsigned int pairs = window_.height / 2;
++	const unsigned int stagingSize = stagingBuffer_.size() / binSlices_;
++	const uint8_t *linePointers[3];
++	std::vector<std::thread> helpers;
++
++	/* Adjust src to top left corner of the window */
++	src += window_.y * inputConfig_.stride + window_.x * inputConfig_.bpp / 8;
++
++	auto slice = [&](unsigned int s) {
++		return std::make_tuple(2 * (pairs * s / binSlices_),
++				       2 * (pairs * (s + 1) / binSlices_),
++				       stagingSize ? stagingBuffer_.data() + s * stagingSize
++						   : nullptr);
++	};
++
++	for (unsigned int s = 1; s < binSlices_; s++) {
++		auto [yBegin, yEnd, staging] = slice(s);
++		helpers.emplace_back(&DebayerCpu::binLines, this, yBegin, yEnd,
++				     src, dst, staging);
++	}
++
++	auto [yBegin, yEnd, staging] = slice(0);
++	binLines(yBegin, yEnd, src, dst, staging);
++
++	for (unsigned int y = 0; y < window_.height; y += 2) {
++		if (!stats_->wantsLine0(frame, y))
++			continue;
++
++		const uint8_t *row = src + y * inputConfig_.stride;
++		unpackMtispLine(lineBuffers_[0].data(), row, window_.width);
++		unpackMtispLine(lineBuffers_[1].data(), row + inputConfig_.stride,
++				window_.width);
++		linePointers[0] = lineBuffers_[0].data();
++		linePointers[1] = lineBuffers_[0].data();
++		linePointers[2] = lineBuffers_[1].data();
++		stats_->processLine0(frame, y, linePointers);
++	}
++
++	for (std::thread &helper : helpers)
++		helper.join();
++}
++
+ void DebayerCpu::updateGammaTable(DebayerParams &params)
+ {
+ 	const RGB<float> blackLevel = params.blackLevel;
+@@ -803,16 +1078,31 @@ void DebayerCpu::updateLookupTables(DebayerParams &params)
+ 			const unsigned int redIndex = swapRedBlueGains_ ? 2 : 0;
+ 			const unsigned int greenIndex = 1;
+ 			const unsigned int blueIndex = swapRedBlueGains_ ? 0 : 2;
++			/*
++			 * A13 port: the matrix (white balance gains included)
++			 * works on the signal above the black level, which is
++			 * added back once (in the red column) for the gamma
++			 * table, whose zero is at the black level. Applied to
++			 * the raw value, the gains lifted the black of red and
++			 * blue above green's: dark scenes turned purple.
++			 */
++			const float black = params.blackLevel[1] * kRGBLookupSize;
++			const float blackR = params.blackLevel[0] * kRGBLookupSize;
++			const float blackB = params.blackLevel[2] * kRGBLookupSize;
+ 			for (unsigned int i = 0; i < kRGBLookupSize; i++) {
+-				red[i].r = std::round(i * params.combinedMatrix[redIndex][0]);
+-				red[i].g = std::round(i * params.combinedMatrix[greenIndex][0]);
+-				red[i].b = std::round(i * params.combinedMatrix[blueIndex][0]);
+-				green[i].r = std::round(i * params.combinedMatrix[redIndex][1]);
+-				green[i].g = std::round(i * params.combinedMatrix[greenIndex][1]);
+-				green[i].b = std::round(i * params.combinedMatrix[blueIndex][1]);
+-				blue[i].r = std::round(i * params.combinedMatrix[redIndex][2]);
+-				blue[i].g = std::round(i * params.combinedMatrix[greenIndex][2]);
+-				blue[i].b = std::round(i * params.combinedMatrix[blueIndex][2]);
++				const float r = std::max(i - blackR, 0.0f);
++				const float g = std::max(i - black, 0.0f);
++				const float b = std::max(i - blackB, 0.0f);
++
++				red[i].r = std::round(r * params.combinedMatrix[redIndex][0] + black);
++				red[i].g = std::round(r * params.combinedMatrix[greenIndex][0] + black);
++				red[i].b = std::round(r * params.combinedMatrix[blueIndex][0] + black);
++				green[i].r = std::round(g * params.combinedMatrix[redIndex][1]);
++				green[i].g = std::round(g * params.combinedMatrix[greenIndex][1]);
++				green[i].b = std::round(g * params.combinedMatrix[blueIndex][1]);
++				blue[i].r = std::round(b * params.combinedMatrix[redIndex][2]);
++				blue[i].g = std::round(b * params.combinedMatrix[greenIndex][2]);
++				blue[i].b = std::round(b * params.combinedMatrix[blueIndex][2]);
+ 				gammaLut_[i] = gammaTable_[i / div];
+ 			}
+ 		}
+@@ -822,12 +1112,26 @@ void DebayerCpu::updateLookupTables(DebayerParams &params)
+ 			auto &red = swapRedBlueGains_ ? blue_ : red_;
+ 			auto &green = green_;
+ 			auto &blue = swapRedBlueGains_ ? red_ : blue_;
++			/*
++			 * A13 port: the gains apply to the signal above the
++			 * black level, not to the raw value: the gamma table's
++			 * zero is at the black level, so a gain on the raw
++			 * value lifted the black of red and blue (gains near 2)
++			 * well above green's, and dark scenes turned purple.
++			 */
++			const RGB<float> black = params.blackLevel * static_cast<float>(gammaTableSize);
++			const float top = gammaTableSize - 1;
+ 			for (unsigned int i = 0; i < kRGBLookupSize; i++) {
++				const float value = i / div;
++				auto lut = [&](unsigned int c) {
++					float v = black[c] + gains[c] * std::max(value - black[c], 0.0f);
++					return gammaTable_[static_cast<unsigned int>(std::min(v, top))];
++				};
++
+ 				/* Apply gamma after gain! */
+-				const RGB<float> lutGains = (gains * i / div).min(gammaTableSize - 1);
+-				red[i] = gammaTable_[static_cast<unsigned int>(lutGains.r())];
+-				green[i] = gammaTable_[static_cast<unsigned int>(lutGains.g())];
+-				blue[i] = gammaTable_[static_cast<unsigned int>(lutGains.b())];
++				red[i] = lut(0);
++				green[i] = lut(1);
++				blue[i] = lut(2);
+ 			}
+ 		}
+ 	}
+@@ -868,7 +1172,9 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	stats_->startFrame(frame);
+ 
+-	if (inputConfig_.patternSize.height == 2)
++	if (binning_)
++		processBin(frame, in.planes()[0].data(), out.planes()[0].data());
++	else if (inputConfig_.patternSize.height == 2)
+ 		process2(frame, in.planes()[0].data(), out.planes()[0].data());
+ 	else
+ 		process4(frame, in.planes()[0].data(), out.planes()[0].data());
+@@ -890,6 +1196,24 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	inputBufferReady.emit(input);
+ }
+ 
++/*
++ * MediaTek packed input bins 2x2 when the output fits in half the input
++ * (configure()): the largest such output, on the pattern's steps.
++ */
++Size DebayerCpu::binnedSize(PixelFormat inputFormat, const Size &inputSize)
++{
++	if (BayerFormat::fromPixelFormat(inputFormat).packing !=
++	    BayerFormat::Packing::MTISP)
++		return {};
++
++	Size patternSize = this->patternSize(inputFormat);
++	if (patternSize.isNull())
++		return {};
++
++	return Size((inputSize.width / 2) & ~(patternSize.width - 1),
++		    (inputSize.height / 2) & ~(patternSize.height - 1));
++}
++
+ SizeRange DebayerCpu::sizes(PixelFormat inputFormat, const Size &inputSize)
+ {
+ 	Size patternSize = this->patternSize(inputFormat);
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index b5cbb5b..10a5245 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -41,6 +41,7 @@ public:
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size);
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, DebayerParams params);
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize);
++	Size binnedSize(PixelFormat inputFormat, const Size &inputSize);
+ 	const SharedFD &getStatsFD() { return stats_->getStatsFD(); }
+ 
+ private:
+@@ -98,6 +99,9 @@ private:
+ 	void debayer10P_GBGB_BGR888(uint8_t *dst, const uint8_t *src[]);
+ 	template<bool addAlphaByte, bool ccmEnabled>
+ 	void debayer10P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[]);
++	/* 2x2 binning of two MediaTek packed lines into one output line */
++	template<bool addAlphaByte, bool ccmEnabled>
++	void binMtisp_BGR888(uint8_t *dst, const uint8_t *src[]);
+ 
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+@@ -105,11 +109,17 @@ private:
+ 	int setDebayerFunctions(PixelFormat inputFormat,
+ 				PixelFormat outputFormat,
+ 				bool ccmEnabled);
++	static void unpackMtispLine(uint8_t *dst, const uint8_t *src,
++				    unsigned int pixels);
++	void copyInputLine(uint8_t *dst, const uint8_t *src);
+ 	void setupInputMemcpy(const uint8_t *linePointers[]);
+ 	void shiftLinePointers(const uint8_t *linePointers[], const uint8_t *src);
+ 	void memcpyNextLine(const uint8_t *linePointers[]);
+ 	void process2(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 	void process4(uint32_t frame, const uint8_t *src, uint8_t *dst);
++	void processBin(uint32_t frame, const uint8_t *src, uint8_t *dst);
++	void binLines(unsigned int yBegin, unsigned int yEnd, const uint8_t *src,
++		      uint8_t *dst, uint8_t *staging);
+ 	void updateGammaTable(DebayerParams &params);
+ 	void updateLookupTables(DebayerParams &params);
+ 
+@@ -148,6 +158,29 @@ private:
+ 	unsigned int lineBufferIndex_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 	bool enableInputMemcpy_;
++	/*
++	 * MediaTek packed input (Packing::MTISP): every line is unpacked to
++	 * 8 bits into the line buffers and debayered by the 8-bit functions.
++	 */
++	bool unpackMtisp_;
++	unsigned int lineBufferOffset_; /* window start in a line buffer, bytes */
++	/*
++	 * Binning (MTISP input only): the output is half the window in both
++	 * directions, each output pixel one 2x2 Bayer quad of the window
++	 * (window_ is then the input area, twice the output size). The quad's
++	 * blue, the two greens and red are at these offsets: line (1 top or
++	 * 2 bottom) and column (0 or 1), in the order after any red/blue swap.
++	 */
++	bool binning_;
++	debayerFn binLine_;
++	unsigned int binB_[2];
++	unsigned int binG0_[2];
++	unsigned int binG1_[2];
++	unsigned int binR_[2];
++	std::vector<uint8_t> stagingBuffer_; /* packed lines, copied first */
++	/* binning: the window's line pairs split among this many threads */
++	static constexpr unsigned int kBinSlices = 3;
++	unsigned int binSlices_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index a83986b..956345e 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -114,7 +114,12 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 		}
+ 	}
+ 
+-	if (!softISPMode || softISPMode == "gpu")
++	/*
++	 * A13 port: the CPU debayer by default. The GPU one has no MediaTek
++	 * (MTISP) unpacking, which the only camera here delivers; "gpu" in
++	 * LIBCAMERA_SOFTISP_MODE or the configuration file still selects it.
++	 */
++	if (softISPMode == "gpu")
+ 		debayer_ = std::make_unique<DebayerEGL>(std::move(stats), configuration);
+ 
+ #endif
+@@ -235,6 +240,25 @@ SizeRange SoftwareIsp::sizes(PixelFormat inputFormat, const Size &inputSize)
+ 	return debayer_->sizes(inputFormat, inputSize);
+ }
+ 
++/**
++ * \brief Get the largest output size reached by 2x2 binning
++ * \param[in] inputFormat The input format
++ * \param[in] inputSize The input frame size
++ *
++ * Outputs up to this size (within sizes()) keep the field of view of the
++ * whole input: each output pixel bins a 2x2 Bayer quad (A13 port, MediaTek
++ * packed input on the CPU debayer). Larger outputs are cropped out of the
++ * full resolution.
++ *
++ * \return The largest binned output size, or a null size without binning
++ */
++Size SoftwareIsp::binnedSize(PixelFormat inputFormat, const Size &inputSize)
++{
++	ASSERT(debayer_);
++
++	return debayer_->binnedSize(inputFormat, inputSize);
++}
++
+ /**
+  * Get the output stride and the frame size in bytes for the given output format and size
+  * \param[in] outputFormat The output format
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 5c3011a..b96083f 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -415,6 +415,20 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg)
+ 		}
+ 	}
+ 
++	/*
++	 * MediaTek packed 10-bit: DebayerCpu passes its 8-bit unpacked copies
++	 * of the lines (each sample's 8 MSBs). Whole-frame statistics on the
++	 * packed buffer (processFrame(), for the GPU debayer) are not done.
++	 */
++	if (bayerFormat.bitDepth == 10 &&
++	    bayerFormat.packing == BayerFormat::Packing::MTISP &&
++	    setupStandardBayerOrder(bayerFormat.order) == 0) {
++		patternSize_.width = 4; /* 5 bytes per *4* pixels in the input */
++		processFrame_ = nullptr;
++		stats0_ = &SwStatsCpu::statsBGGR8Line0;
++		return 0;
++	}
++
+ 	if (bayerFormat.bitDepth == 10 &&
+ 	    bayerFormat.packing == BayerFormat::Packing::CSI2) {
+ 		patternSize_.height = 2;
+@@ -519,7 +533,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+  */
+ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input)
+ {
+-	if (frame % kStatPerNumFrames) {
++	if (frame % kStatPerNumFrames || !processFrame_) {
+ 		finishFrame(frame, bufferId);
+ 		return;
+ 	}
+diff --git a/src/libcamera/v4l2_pixelformat.cpp b/src/libcamera/v4l2_pixelformat.cpp
+index e8b3eb9..9639d6e 100644
+--- a/src/libcamera/v4l2_pixelformat.cpp
++++ b/src/libcamera/v4l2_pixelformat.cpp
+@@ -169,6 +169,14 @@ const std::map<V4L2PixelFormat, V4L2PixelFormat::Info> vpf2pf{
+ 		{ formats::SGRBG10_CSI2P, "10-bit Bayer GRGR/BGBG Packed" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_SRGGB10P),
+ 		{ formats::SRGGB10_CSI2P, "10-bit Bayer RGRG/GBGB Packed" } },
++	{ V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SBGGR10),
++		{ formats::SBGGR10_MTISP, "10-bit Bayer BGBG/GRGR MTISP Packed" } },
++	{ V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SGBRG10),
++		{ formats::SGBRG10_MTISP, "10-bit Bayer GBGB/RGRG MTISP Packed" } },
++	{ V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SGRBG10),
++		{ formats::SGRBG10_MTISP, "10-bit Bayer GRGR/BGBG MTISP Packed" } },
++	{ V4L2PixelFormat(V4L2_PIX_FMT_MTISP_SRGGB10),
++		{ formats::SRGGB10_MTISP, "10-bit Bayer RGRG/GBGB MTISP Packed" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_SBGGR12),
+ 		{ formats::SBGGR12, "12-bit Bayer BGBG/GRGR" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_SGBRG12),
+diff --git a/src/libcamera/v4l2_videodevice.cpp b/src/libcamera/v4l2_videodevice.cpp
+index 474d240..f33531c 100644
+--- a/src/libcamera/v4l2_videodevice.cpp
++++ b/src/libcamera/v4l2_videodevice.cpp
+@@ -26,6 +26,7 @@
+ #include <libcamera/base/unique_fd.h>
+ #include <libcamera/base/utils.h>
+ 
++#include "libcamera/internal/bayer_format.h"
+ #include "libcamera/internal/formats.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/media_device.h"
+@@ -1153,9 +1154,36 @@ std::vector<V4L2PixelFormat> V4L2VideoDevice::enumPixelformats(uint32_t code)
+ 	int ret;
+ 
+ 	if (code && !caps_.hasMediaController()) {
+-		LOG(V4L2, Error)
+-			<< "Media bus code filtering not supported by the device";
+-		return {};
++		/*
++		 * A video-centric device (no V4L2_CAP_IO_MC) does not filter
++		 * its formats by media bus code. For a raw Bayer code, keep
++		 * the pixel formats that carry the same Bayer order and bit
++		 * depth, in any packing: those are the ones the device can
++		 * store that bus format as.
++		 */
++		const BayerFormat &bus = BayerFormat::fromMbusCode(code);
++		if (!bus.isValid()) {
++			LOG(V4L2, Error)
++				<< "Media bus code filtering not supported by the device";
++			return {};
++		}
++
++		for (V4L2PixelFormat pixelFormat : enumPixelformats(0)) {
++			BayerFormat bayer = BayerFormat::fromV4L2PixelFormat(pixelFormat);
++			if (bayer.isValid() && bayer.order == bus.order &&
++			    bayer.bitDepth == bus.bitDepth)
++				formats.push_back(pixelFormat);
++		}
++
++		LOG(V4L2, Debug)
++			<< "No media bus code filtering: "
++			<< utils::join(formats, ", ",
++				       [](const V4L2PixelFormat &f) {
++					       return f.toString();
++				       })
++			<< " match the bus format " << bus;
++
++		return formats;
+ 	}
+ 
+ 	for (unsigned int index = 0; ; index++) {
+@@ -1181,6 +1209,75 @@ std::vector<V4L2PixelFormat> V4L2VideoDevice::enumPixelformats(uint32_t code)
+ 	return formats;
+ }
+ 
++/**
++ * \brief Enumerate the video inputs of the device
++ *
++ * Video-centric capture devices (without V4L2_CAP_IO_MC) may route one of
++ * several sources to the video node, selected with setInput().
++ *
++ * \return The inputs' names, indexed by input number, empty if the device
++ * does not enumerate inputs
++ */
++std::vector<std::string> V4L2VideoDevice::enumInputs()
++{
++	std::vector<std::string> inputs;
++
++	for (unsigned int index = 0; index < 64; index++) {
++		struct v4l2_input input = {};
++		input.index = index;
++
++		if (ioctl(VIDIOC_ENUMINPUT, &input) < 0)
++			break;
++
++		inputs.emplace_back(reinterpret_cast<const char *>(input.name),
++				    strnlen(reinterpret_cast<const char *>(input.name),
++					    sizeof(input.name)));
++	}
++
++	return inputs;
++}
++
++/**
++ * \brief Retrieve the selected video input
++ * \param[out] index The selected input's number
++ * \return 0 on success or a negative error code otherwise
++ */
++int V4L2VideoDevice::getInput(unsigned int *index)
++{
++	int input = 0;
++	int ret = ioctl(VIDIOC_G_INPUT, &input);
++	if (ret < 0) {
++		LOG(V4L2, Error)
++			<< "Unable to get the input: " << strerror(-ret);
++		return ret;
++	}
++
++	*index = input;
++	return 0;
++}
++
++/**
++ * \brief Select a video input
++ * \param[in] index The input's number, as enumerated by enumInputs()
++ *
++ * The device must not have buffers allocated.
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int V4L2VideoDevice::setInput(unsigned int index)
++{
++	int input = index;
++	int ret = ioctl(VIDIOC_S_INPUT, &input);
++	if (ret < 0) {
++		LOG(V4L2, Error)
++			<< "Unable to select input " << index << ": "
++			<< strerror(-ret);
++		return ret;
++	}
++
++	return 0;
++}
++
+ std::vector<SizeRange> V4L2VideoDevice::enumSizes(V4L2PixelFormat pixelFormat)
+ {
+ 	std::vector<SizeRange> sizes;
+@@ -1309,7 +1406,8 @@ int V4L2VideoDevice::setSelection(unsigned int target, Rectangle *rect)
+ }
+ 
+ int V4L2VideoDevice::requestBuffers(unsigned int count,
+-				    enum v4l2_memory memoryType)
++				    enum v4l2_memory memoryType,
++				    uint32_t flags)
+ {
+ 	struct v4l2_requestbuffers rb = {};
+ 	int ret;
+@@ -1317,6 +1415,7 @@ int V4L2VideoDevice::requestBuffers(unsigned int count,
+ 	rb.count = count;
+ 	rb.type = bufferType_;
+ 	rb.memory = memoryType;
++	rb.flags = count ? flags : 0;
+ 
+ 	ret = ioctl(VIDIOC_REQBUFS, &rb);
+ 	if (ret < 0) {
+@@ -1336,6 +1435,12 @@ int V4L2VideoDevice::requestBuffers(unsigned int count,
+ 
+ 	LOG(V4L2, Debug) << rb.count << " buffers requested.";
+ 
++	if (count && (flags & V4L2_MEMORY_FLAG_NON_COHERENT))
++		LOG(V4L2, Debug)
++			<< "Cached (non-coherent) buffers "
++			<< (rb.flags & V4L2_MEMORY_FLAG_NON_COHERENT
++				    ? "granted" : "not supported by the driver");
++
+ 	return 0;
+ }
+ 
+@@ -1343,6 +1448,8 @@ int V4L2VideoDevice::requestBuffers(unsigned int count,
+  * \brief Allocate and export buffers from the video device
+  * \param[in] count Number of buffers to allocate
+  * \param[out] buffers Vector to store allocated buffers
++ * \param[in] cpuCached Ask the driver for cached (non-coherent) buffers, which
++ * it keeps coherent by syncing the caches at queue and dequeue
+  *
+  * This function wraps buffer allocation with the V4L2 MMAP memory type. It
+  * requests \a count buffers from the driver, allocating the corresponding
+@@ -1368,9 +1475,18 @@ int V4L2VideoDevice::requestBuffers(unsigned int count,
+  * \retval -EBUSY buffers have already been allocated or imported
+  */
+ int V4L2VideoDevice::allocateBuffers(unsigned int count,
+-				     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
++				     std::vector<std::unique_ptr<FrameBuffer>> *buffers,
++				     bool cpuCached)
+ {
+-	int ret = createBuffers(count, buffers);
++	/*
++	 * Buffers the CPU reads (a software ISP) are much faster to read
++	 * cached. The driver then syncs the caches at queue and dequeue
++	 * (V4L2_MEMORY_FLAG_NON_COHERENT); only on this device's own MMAP
++	 * queue, so not for exportBuffers(), whose buffers may come back as
++	 * dmabufs, which get no cache maintenance.
++	 */
++	int ret = createBuffers(count, buffers,
++				cpuCached ? V4L2_MEMORY_FLAG_NON_COHERENT : 0);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -1429,14 +1545,15 @@ int V4L2VideoDevice::exportBuffers(unsigned int count,
+ }
+ 
+ int V4L2VideoDevice::createBuffers(unsigned int count,
+-				   std::vector<std::unique_ptr<FrameBuffer>> *buffers)
++				   std::vector<std::unique_ptr<FrameBuffer>> *buffers,
++				   uint32_t flags)
+ {
+ 	if (cache_) {
+ 		LOG(V4L2, Error) << "Buffers already allocated";
+ 		return -EINVAL;
+ 	}
+ 
+-	int ret = requestBuffers(count, V4L2_MEMORY_MMAP);
++	int ret = requestBuffers(count, V4L2_MEMORY_MMAP, flags);
+ 	if (ret < 0)
+ 		return ret;
+ 
+diff --git a/subprojects/.wraplock b/subprojects/.wraplock
+new file mode 100644
+index 0000000..e69de29

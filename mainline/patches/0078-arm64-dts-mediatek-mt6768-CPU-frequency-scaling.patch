@@ -1,0 +1,429 @@
+From 48640607d47389af4fdcda03e0610dd0cabaae9f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 78/84] arm64: dts: mediatek: mt6768: CPU frequency scaling
+
+MCUSYS's clock muxes, the clusters' clocks with topckgen's ARMPLL
+divider as the intermediate one, and their operating points: MediaTek's
+tables for the MT6769T bin (devinfo segment 0x09, the "G75" tables of
+Samsung's kernel) with the voltages without EEM. The little cluster
+(Cortex-A55, cpu0-5) runs on VPROC12, the big one (Cortex-A75, cpu6-7)
+on VPROC11; the PMIC keeps each cluster's SRAM supply 0.1 V above.
+
+On the A13 the two supplies, never off. VPROC12 is shared with the CCI,
+which stays at LK's 821 MHz for now: the little cluster never takes it
+below the 0.78125 V that needs.
+
+The dynamic-power-coefficients (A55 about 0.18 W at 1.8 GHz and 1.0 V,
+A75 about 0.66 W at 2.0 GHz and 1.09 V) are estimates for the energy
+model, to be refined by measurements.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     |  64 +++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 243 ++++++++++++++++++
+ 2 files changed, 307 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 555f56c5e..9a1df9f5b 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -225,6 +225,39 @@ reserved@bfff0000 {
+ 	};
+ };
+ 
++/* the little cluster on VPROC12, the big one on VPROC11 */
++&cpu0 {
++	proc-supply = <&mt6358_vproc12_reg>;
++};
++
++&cpu1 {
++	proc-supply = <&mt6358_vproc12_reg>;
++};
++
++&cpu2 {
++	proc-supply = <&mt6358_vproc12_reg>;
++};
++
++&cpu3 {
++	proc-supply = <&mt6358_vproc12_reg>;
++};
++
++&cpu4 {
++	proc-supply = <&mt6358_vproc12_reg>;
++};
++
++&cpu5 {
++	proc-supply = <&mt6358_vproc12_reg>;
++};
++
++&cpu6 {
++	proc-supply = <&mt6358_vproc11_reg>;
++};
++
++&cpu7 {
++	proc-supply = <&mt6358_vproc11_reg>;
++};
++
+ /* Volume Up: a key of the SoC's keypad (row 0, column 1) */
+ /* the GPU on VGPU, its SRAM on VSRAM_GPU */
+ /* the panel: BOE, on the Himax HX83112F, video mode on four lanes */
+@@ -412,6 +445,37 @@ rtc {
+ 		regulators {
+ 			compatible = "mediatek,mt6358-regulator";
+ 
++			/*
++			 * The big cluster's supply. On at 0.8 V from LK; never
++			 * off (it feeds running CPUs), and within MediaTek's
++			 * Vproc range (up to 1.12 V). Up 10 mV/us and down
++			 * 7.5 mV/us in MediaTek's numbers: 6.25 mV/us is slower
++			 * than either.
++			 */
++			mt6358_vproc11_reg: buck_vproc11 {
++				regulator-name = "vproc11";
++				regulator-min-microvolt = <675000>;
++				regulator-max-microvolt = <1118750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-always-on;
++			};
++
++			/*
++			 * The little cluster's supply, shared with the CCI: the
++			 * CCI stays at LK's 821 MHz for now, which needs
++			 * 0.78125 V, so the little cluster never takes VPROC12
++			 * below that.
++			 */
++			mt6358_vproc12_reg: buck_vproc12 {
++				regulator-name = "vproc12";
++				regulator-min-microvolt = <781250>;
++				regulator-max-microvolt = <1118750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-always-on;
++			};
++
+ 			mt6358_vgpu_reg: buck_vgpu {
+ 				regulator-name = "vgpu";
+ 				regulator-min-microvolt = <612500>;
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index b7af34bb4..58199259f 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -41,6 +41,12 @@ cpu0: cpu@0 {
+ 			reg = <0x000>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <495>;
++			clocks = <&mcusys CLK_MCU_MP0_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster0_opp>;
++			dynamic-power-coefficient = <100>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu1: cpu@100 {
+@@ -49,6 +55,12 @@ cpu1: cpu@100 {
+ 			reg = <0x100>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <495>;
++			clocks = <&mcusys CLK_MCU_MP0_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster0_opp>;
++			dynamic-power-coefficient = <100>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu2: cpu@200 {
+@@ -57,6 +69,12 @@ cpu2: cpu@200 {
+ 			reg = <0x200>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <495>;
++			clocks = <&mcusys CLK_MCU_MP0_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster0_opp>;
++			dynamic-power-coefficient = <100>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu3: cpu@300 {
+@@ -65,6 +83,12 @@ cpu3: cpu@300 {
+ 			reg = <0x300>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <495>;
++			clocks = <&mcusys CLK_MCU_MP0_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster0_opp>;
++			dynamic-power-coefficient = <100>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu4: cpu@400 {
+@@ -73,6 +97,12 @@ cpu4: cpu@400 {
+ 			reg = <0x400>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <495>;
++			clocks = <&mcusys CLK_MCU_MP0_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster0_opp>;
++			dynamic-power-coefficient = <100>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu5: cpu@500 {
+@@ -81,6 +111,12 @@ cpu5: cpu@500 {
+ 			reg = <0x500>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <495>;
++			clocks = <&mcusys CLK_MCU_MP0_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster0_opp>;
++			dynamic-power-coefficient = <100>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu6: cpu@600 {
+@@ -89,6 +125,12 @@ cpu6: cpu@600 {
+ 			reg = <0x600>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1024>;
++			clocks = <&mcusys CLK_MCU_MP1_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster1_opp>;
++			dynamic-power-coefficient = <280>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu7: cpu@700 {
+@@ -97,6 +139,12 @@ cpu7: cpu@700 {
+ 			reg = <0x700>;
+ 			enable-method = "psci";
+ 			capacity-dmips-mhz = <1024>;
++			clocks = <&mcusys CLK_MCU_MP1_SEL>,
++				 <&topckgen CLK_TOP_ARMPLL_DIVIDER_PLL1_EN>;
++			clock-names = "cpu", "intermediate";
++			operating-points-v2 = <&cluster1_opp>;
++			dynamic-power-coefficient = <280>;
++			#cooling-cells = <2>;
+ 		};
+ 	};
+ 
+@@ -114,6 +162,191 @@ clk32k: oscillator-32k {
+ 		clock-output-names = "clk32k";
+ 	};
+ 
++	/*
++	 * The CPU clusters' operating points: MediaTek's tables for the
++	 * MT6769T bin (devinfo segment 0x09, the "G75" tables of Samsung's
++	 * 4.19 kernel), with the voltages they use without EEM. The little
++	 * cluster (Cortex-A55, cpu0-5) runs on VPROC12, the big one
++	 * (Cortex-A75, cpu6-7) on VPROC11; the PMIC keeps each cluster's SRAM
++	 * supply 0.1 V above them by itself.
++	 *
++	 * The cores' dynamic-power-coefficient (uW per MHz per V^2, for the
++	 * energy model the power allocator and the scheduler use): an A55
++	 * about 0.18 W at 1.8 GHz and 1.0 V, an A75 about 0.66 W at 2.0 GHz
++	 * and 1.09 V, under a busy loop. Estimates for these cores on this
++	 * 12 nm process, to be refined by battery-current measurements; the
++	 * thermal control loop corrects what they miss.
++	 */
++	cluster0_opp: opp-table-cluster0 {
++		compatible = "operating-points-v2";
++		opp-shared;
++
++		opp-500000000 {
++			opp-hz = /bits/ 64 <500000000>;
++			opp-microvolt = <650000>;
++		};
++
++		opp-774000000 {
++			opp-hz = /bits/ 64 <774000000>;
++			opp-microvolt = <675000>;
++		};
++
++		opp-850000000 {
++			opp-hz = /bits/ 64 <850000000>;
++			opp-microvolt = <700000>;
++		};
++
++		opp-900000000 {
++			opp-hz = /bits/ 64 <900000000>;
++			opp-microvolt = <718750>;
++		};
++
++		opp-950000000 {
++			opp-hz = /bits/ 64 <950000000>;
++			opp-microvolt = <731250>;
++		};
++
++		opp-999000000 {
++			opp-hz = /bits/ 64 <999000000>;
++			opp-microvolt = <743750>;
++		};
++
++		opp-1050000000 {
++			opp-hz = /bits/ 64 <1050000000>;
++			opp-microvolt = <762500>;
++		};
++
++		opp-1100000000 {
++			opp-hz = /bits/ 64 <1100000000>;
++			opp-microvolt = <775000>;
++		};
++
++		opp-1175000000 {
++			opp-hz = /bits/ 64 <1175000000>;
++			opp-microvolt = <800000>;
++		};
++
++		opp-1275000000 {
++			opp-hz = /bits/ 64 <1275000000>;
++			opp-microvolt = <831250>;
++		};
++
++		opp-1325000000 {
++			opp-hz = /bits/ 64 <1325000000>;
++			opp-microvolt = <843750>;
++		};
++
++		opp-1375000000 {
++			opp-hz = /bits/ 64 <1375000000>;
++			opp-microvolt = <856250>;
++		};
++
++		opp-1450000000 {
++			opp-hz = /bits/ 64 <1450000000>;
++			opp-microvolt = <881250>;
++		};
++
++		opp-1500000000 {
++			opp-hz = /bits/ 64 <1500000000>;
++			opp-microvolt = <893750>;
++		};
++
++		opp-1625000000 {
++			opp-hz = /bits/ 64 <1625000000>;
++			opp-microvolt = <931250>;
++		};
++
++		opp-1800000000 {
++			opp-hz = /bits/ 64 <1800000000>;
++			opp-microvolt = <1006250>;
++		};
++	};
++
++	cluster1_opp: opp-table-cluster1 {
++		compatible = "operating-points-v2";
++		opp-shared;
++
++		opp-850000000 {
++			opp-hz = /bits/ 64 <850000000>;
++			opp-microvolt = <675000>;
++		};
++
++		opp-909000000 {
++			opp-hz = /bits/ 64 <909000000>;
++			opp-microvolt = <700000>;
++		};
++
++		opp-998000000 {
++			opp-hz = /bits/ 64 <998000000>;
++			opp-microvolt = <731250>;
++		};
++
++		opp-1087000000 {
++			opp-hz = /bits/ 64 <1087000000>;
++			opp-microvolt = <768750>;
++		};
++
++		opp-1176000000 {
++			opp-hz = /bits/ 64 <1176000000>;
++			opp-microvolt = <800000>;
++		};
++
++		opp-1295000000 {
++			opp-hz = /bits/ 64 <1295000000>;
++			opp-microvolt = <843750>;
++		};
++
++		opp-1354000000 {
++			opp-hz = /bits/ 64 <1354000000>;
++			opp-microvolt = <868750>;
++		};
++
++		opp-1443000000 {
++			opp-hz = /bits/ 64 <1443000000>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-1532000000 {
++			opp-hz = /bits/ 64 <1532000000>;
++			opp-microvolt = <931250>;
++		};
++
++		opp-1621000000 {
++			opp-hz = /bits/ 64 <1621000000>;
++			opp-microvolt = <968750>;
++		};
++
++		opp-1710000000 {
++			opp-hz = /bits/ 64 <1710000000>;
++			opp-microvolt = <1000000>;
++		};
++
++		opp-1800000000 {
++			opp-hz = /bits/ 64 <1800000000>;
++			opp-microvolt = <1031250>;
++		};
++
++		opp-1850000000 {
++			opp-hz = /bits/ 64 <1850000000>;
++			opp-microvolt = <1050000>;
++		};
++
++		opp-1900000000 {
++			opp-hz = /bits/ 64 <1900000000>;
++			opp-microvolt = <1062500>;
++		};
++
++		opp-1950000000 {
++			opp-hz = /bits/ 64 <1950000000>;
++			opp-microvolt = <1075000>;
++		};
++
++		opp-2000000000 {
++			opp-hz = /bits/ 64 <2000000000>;
++			opp-microvolt = <1087500>;
++		};
++	};
++
+ 	/*
+ 	 * The GPU's operating points: MediaTek's table for the MT6768 family
+ 	 * (Samsung's 4.19 kernel), with the voltages it uses without EEM. The
+@@ -367,6 +600,16 @@ gic: interrupt-controller@c000000 {
+ 			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		/*
++		 * MCUSYS's clock muxes: the sources of the CPU clusters and of
++		 * the CCI (the page goes on with SYSIRQ, at 0x650)
++		 */
++		mcusys: clock-controller@c53a000 {
++			compatible = "mediatek,mt6768-mcusys";
++			reg = <0 0x0c53a000 0 0x300>;
++			#clock-cells = <1>;
++		};
++
+ 		/* the SoC's interrupts are active low; the GIC sees them inverted */
+ 		sysirq: interrupt-controller@c53a650 {
+ 			compatible = "mediatek,mt6768-sysirq", "mediatek,mt6577-sysirq";
+-- 
+2.53.0
+

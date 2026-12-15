@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Wi-Fi on or off on the mainline kernel, in one step:
+#   a13-wifi-mainline on | off
+#
+# on:  hands the phone's Wi-Fi calibration to the CONNSYS driver (debugfs
+#      wifi_nvram), with the factory MAC address that Samsung keeps in efs
+#      (wifi/.mac.info) put at offset 4, as Android's macloader does (the
+#      address in nvdata is zeros), then makes the Wi-Fi device (debugfs
+#      wifi): its probe powers CONNSYS up, loads the firmware, and wlan0
+#      appears.
+# off: removes the Wi-Fi device; CONNSYS powers off.
+#
+# Reads only: nvdata (mounted read-only by fstab), efs (mounted read-only
+# here for the one read, then unmounted). Nothing is written but debugfs.
+set -eu
+D=/sys/kernel/debug/18000000.connsys
+NVRAM=/nvdata/APCFG/APRDEB/WIFI
+
+case "${1:-}" in
+on)
+	[ -d $D ] || { echo "a13-wifi-mainline: no $D"; exit 1; }
+	[ -s $NVRAM ] || { echo "a13-wifi-mainline: no $NVRAM"; exit 1; }
+	# the calibration must be in place before the device is made
+	[ "$(cat $D/wifi)" = 0 ] || { echo "a13-wifi-mainline: on already"; exit 0; }
+	MAC=
+	E=$(mktemp -d)
+	if mount -o ro,nodev,nosuid,noexec,noload /dev/disk/by-partlabel/efs "$E"; then
+		MAC=$(head -c 17 "$E/wifi/.mac.info" 2>/dev/null || true)
+		umount "$E"
+	fi
+	rmdir "$E"
+	if echo "$MAC" | grep -qxiE '([0-9a-f]{2}:){5}[0-9a-f]{2}'; then
+		B=
+		for h in $(echo "$MAC" | tr : ' '); do B="$B\\$(printf %03o "0x$h")"; done
+		{ head -c 4 $NVRAM; printf "$B"; tail -c +11 $NVRAM; } > $D/wifi_nvram
+	else
+		echo "a13-wifi-mainline: no MAC address in efs, the one in nvdata stays"
+		cat $NVRAM > $D/wifi_nvram
+	fi
+	echo 1 > $D/wifi
+	for i in $(seq 50); do
+		[ -e /sys/class/net/wlan0 ] && exit 0
+		sleep 0.2
+	done
+	echo "a13-wifi-mainline: no wlan0"
+	exit 1
+	;;
+off)
+	[ -e $D/wifi ] && echo 0 > $D/wifi
+	;;
+*)
+	echo "usage: a13-wifi-mainline on|off"
+	exit 2
+	;;
+esac

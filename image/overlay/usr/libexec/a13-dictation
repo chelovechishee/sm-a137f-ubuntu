@@ -1,0 +1,15 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Voice typing for the on-screen keyboard (org.a13.Dictation): the
+assistant's speech recognition behind the keyboard's microphone key.
+Started by D-Bus activation (a13-dictation.service); it exits by itself
+after dictation_idle_exit_s without an utterance."""
+import os
+import sys
+
+# A13_ASSISTANT_PY: the PC tests run the tree of the repo
+sys.path[:0] = [os.environ.get("A13_ASSISTANT_PY") or "/usr/lib/a13-assistant/py"]
+
+from a13assistant import dictation  # noqa: E402
+
+sys.exit(dictation.main(sys.argv))

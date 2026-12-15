@@ -1,0 +1,12 @@
+# Two minutes after boot, well after the modem has started (about 50 s):
+# an oops of the boot (oops=panic) restarts the phone before this, so a
+# loop of them ends in the rescue system after two boots
+[Unit]
+Description=Clear the boot count two minutes after boot
+
+[Timer]
+OnBootSec=2min
+Unit=a13-boot-up.service
+
+[Install]
+WantedBy=timers.target

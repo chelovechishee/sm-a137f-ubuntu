@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The desktop of the release image (A13_PROFILE=release), installed WITH its
+# recommends after packages.txt, as packages-desktop.txt is for the owner's.
+# The base is Ubuntu's minimal desktop; the apps of the base set
+# (the owner's decision of 12-11) that it does not bring are named
+# here. Everything else is an optional feature (image/features/*.list,
+# packages a13-feature-NAME of our apt repo, installed from Settings).
+# image/overlay/etc/apt/preferences.d/a13-port.pref keeps out kernels, boot
+# loaders, cloud-init, ModemManager, snapd and the snap-only debs (Firefox
+# among them: the browser here is GNOME Web); a "-" suffix drops a recommend.
+ubuntu-desktop-minimal
+# the boot splash, as in packages-desktop.txt
+plymouth
+plymouth-theme-spinner
+# the browser (no Google Chrome, nor a feature of it: whoever wants it
+# installs Google's deb)
+epiphany-browser
+# /etc/default/keyboard, the layouts of the system: Settings' keyboard
+# panel writes the person's there (gnome-control-center-set-debian-keyboard
+# fails without it) and reconfigures this package
+keyboard-configuration
+# Camera (Snapshot, +a13 from LOCAL_DEBS) and Photos (Shotwell, +a13): the
+# full desktop's, not the minimal one's
+gnome-snapshot
+shotwell
+# archives in Files, and the thumbnails of videos and songs
+file-roller
+gst-video-thumbnailer
+gst-audio-thumbnailer
+# the Extras page of Settings installs the features through PackageKit
+packagekit
+# not on a phone: the connectivity check against Ubuntu's server (as in
+# packages-desktop.txt), a profiler, remote desktop (a listening service),
+# HP's printer drivers and their Python tools (printing to network printers
+# stays: cups)
+network-manager-config-connectivity-ubuntu-
+sysprof-
+gnome-remote-desktop-
+hplip-
+# the features of Ubuntu's minimal desktop's recommends, out of the image
+# and installable from Settings (no pin: their feature packages bring them
+# back): the screen reader and braille (features/accessibility.list) and
+# the CJK fonts (features/cjk.list). The braille embossing filters
+# (liblouisutdml-bin or liblouis-bin, a recommend of cups-filters) are left
+# out of the image and of the features; printing itself stays. After this
+# list build-rootfs.sh puts a13-desktop in place of ubuntu-desktop-minimal,
+# so that no recommend of the latter keeps a removed feature on the disk
+orca-
+brltty-
+speech-dispatcher-
+liblouisutdml-bin-
+liblouis-bin-
+fonts-noto-cjk-
+# a debugger for apport's crash reports (apport-gtk recommends gdb or
+# gdb-minimal): apport works without it, with no backtrace made on the phone.
+# perl and cpp stay: update-manager (a Depends of ubuntu-desktop-minimal)
+# depends on libgtk3-perl, which depends on perl; x11-xserver-utils
+# (packages.txt) depends on cpp
+gdb-
+gdb-minimal-

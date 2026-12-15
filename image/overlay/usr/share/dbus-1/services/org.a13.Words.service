@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.a13.Words
+Exec=/usr/libexec/a13-words --idle-exit 900
+SystemdService=a13-words.service

@@ -1,0 +1,37 @@
+From 3c558dab97b24e57a1e7ea419727cb8a4bcae2f4 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:32 +0000
+Subject: [PATCH 20/84] dt-bindings: mfd: ti-lmu: the Kinetic KTZ8864
+
+Kinetic's KTZ8864 has the LM36274's registers (two LED strings, the
+panel's +5.5 V and -5.5 V bias) at the same address: "kinetic,ktz8864",
+"ti,lm36274".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/mfd/ti-lmu.txt | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/mfd/ti-lmu.txt b/Documentation/devicetree/bindings/mfd/ti-lmu.txt
+index 2296b8f24..d4eaf7fc4 100644
+--- a/Documentation/devicetree/bindings/mfd/ti-lmu.txt
++++ b/Documentation/devicetree/bindings/mfd/ti-lmu.txt
+@@ -17,12 +17,14 @@ Required properties:
+                 "ti,lm3633"
+                 "ti,lm3695"
+ 		"ti,lm36274"
++		"kinetic,ktz8864", "ti,lm36274" for Kinetic's KTZ8864, which
++		has the LM36274's registers
+   - reg: I2C slave address.
+          0x11 for LM3632
+          0x29 for LM3631
+          0x36 for LM3633
+          0x63 for LM3695
+-         0x11 for LM36274
++         0x11 for LM36274 and KTZ8864
+ 
+ Optional properties:
+   - enable-gpios: A GPIO specifier for hardware enable pin.
+-- 
+2.53.0
+

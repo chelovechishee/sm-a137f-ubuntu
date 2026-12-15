@@ -1,0 +1,548 @@
+Description: Calls for the SM-A137F: the phone's block list
+ - The long-press menu of a call in the history has «Заблокировать номер»
+   (asked first: calls from it will be declined without ringing, its SMS
+   come into Chatty's archive without a notification) or «Разблокировать
+   номер», for phone numbers.
+ - The main menu has «Заблокированные номера»: the list, each number with
+   «Разблокировать», and a switch «Звонки со скрытого номера».
+ - The list is ~/.config/a13/blocked-numbers, shared with a13-ril (which
+   declines the calls on it before they ring, so they never reach Calls),
+   Chatty and a13-block; written whole and atomically, mode 0600. Numbers
+   compare by their last 10 digits (src/calls-a13-block.c).
+ - ru (pkg/gnome-calls/po-a13/ru.po): the new strings.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-07
+
+diff --git a/src/calls-a13-block.c b/src/calls-a13-block.c
+new file mode 100644
+index 0000000..3c6be23
+--- /dev/null
++++ b/src/calls-a13-block.c
+@@ -0,0 +1,344 @@
++/*
++ * The phone's block list (SM-A137F port).
++ *
++ * ~/.config/a13/blocked-numbers: one entry a line, "#" starts a comment; a
++ * number in any form, or "hidden" for the calls that come without a
++ * number. a13-ril reads it at each incoming call and declines a call from
++ * a number on it before it rings (so such a call never reaches Calls);
++ * Chatty puts the chats of its numbers into its archive without a
++ * notification; a13-block changes it from a shell. Numbers compare by
++ * their last 10 digits when both have 10 or more (+7 999..., 8 999... and
++ * 999... agree), else by all their digits: as a13-ril's number_key().
++ *
++ * Here: «Заблокировать номер» / «Разблокировать номер» in the long-press
++ * menu of a call in the history (with a confirmation for blocking), and
++ * «Заблокированные номера» in the main menu: the list, each number with
++ * «Разблокировать», and a switch for the calls without a number.
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#define G_LOG_DOMAIN "CallsA13Block"
++
++#include "calls-a13-block.h"
++#include <cui-call.h>
++#include <errno.h>
++
++#include <adwaita.h>
++#include <glib/gi18n.h>
++#include <glib/gstdio.h>
++
++#define HIDDEN "hidden"
++
++static char *
++list_path (void)
++{
++  return g_build_filename (g_get_user_config_dir (), "a13", "blocked-numbers", NULL);
++}
++
++
++char *
++calls_a13_block_key (const char *number)
++{
++  g_autoptr (GString) d = g_string_new (NULL);
++
++  for (const char *p = number; p && *p; p++)
++    if (g_ascii_isdigit (*p))
++      g_string_append_c (d, *p);
++  if (d->len > 10)
++    g_string_erase (d, 0, d->len - 10);
++  return g_string_free (g_steal_pointer (&d), FALSE);
++}
++
++
++/* the file's lines (none when there is no file) */
++static GStrv
++read_lines (void)
++{
++  g_autofree char *path = list_path ();
++  g_autofree char *text = NULL;
++
++  if (!g_file_get_contents (path, &text, NULL, NULL))
++    return g_new0 (char *, 1);
++  return g_strsplit (text, "\n", -1);
++}
++
++
++/* a line's entry, without its comment and blanks; NULL if none */
++static char *
++entry_of (const char *line)
++{
++  g_autofree char *e = g_strdup (line);
++  char *hash = strchr (e, '#');
++
++  if (hash)
++    *hash = '\0';
++  g_strstrip (e);
++  return *e ? g_steal_pointer (&e) : NULL;
++}
++
++
++static gboolean
++entry_matches (const char *entry, const char *number)
++{
++  g_autofree char *k = calls_a13_block_key (number);
++  g_autofree char *ek = NULL;
++
++  if (g_strcmp0 (entry, HIDDEN) == 0)
++    return *k == '\0';
++  ek = calls_a13_block_key (entry);
++  return *k && g_strcmp0 (ek, k) == 0;
++}
++
++
++gboolean
++calls_a13_block_has (const char *number)
++{
++  g_auto (GStrv) lines = read_lines ();
++
++  for (guint i = 0; lines[i]; i++) {
++    g_autofree char *e = entry_of (lines[i]);
++
++    if (e && entry_matches (e, number))
++      return TRUE;
++  }
++  return FALSE;
++}
++
++
++/* the numbers on the list (without "hidden"), as written */
++static GPtrArray *
++list_numbers (gboolean *hidden)
++{
++  g_auto (GStrv) lines = read_lines ();
++  GPtrArray *out = g_ptr_array_new_with_free_func (g_free);
++
++  *hidden = FALSE;
++  for (guint i = 0; lines[i]; i++) {
++    char *e = entry_of (lines[i]);
++
++    if (!e)
++      continue;
++    if (g_strcmp0 (e, HIDDEN) == 0) {
++      *hidden = TRUE;
++      g_free (e);
++    } else {
++      g_ptr_array_add (out, e);
++    }
++  }
++  return out;
++}
++
++
++gboolean
++calls_a13_block_set (const char *number,
++                     gboolean    blocked)
++{
++  g_autofree char *path = list_path ();
++  g_autofree char *dir = g_path_get_dirname (path);
++  g_auto (GStrv) lines = read_lines ();
++  g_autoptr (GString) out = g_string_new (NULL);
++  g_autoptr (GError) error = NULL;
++  gboolean is_hidden = g_strcmp0 (number, HIDDEN) == 0;
++  gboolean found = FALSE;
++  guint n = g_strv_length (lines);
++
++  if (!is_hidden) {
++    g_autofree char *k = calls_a13_block_key (number);
++
++    if (!*k)
++      return FALSE;
++  }
++  /* (the last empty piece of a file that ends with a newline) */
++  if (n && !*lines[n - 1])
++    n--;
++  for (guint i = 0; i < n; i++) {
++    g_autofree char *e = entry_of (lines[i]);
++    gboolean match = e && (is_hidden ? g_strcmp0 (e, HIDDEN) == 0
++                                     : g_strcmp0 (e, HIDDEN) != 0 && entry_matches (e, number));
++
++    if (match) {
++      found = TRUE;
++      if (!blocked)
++        continue;
++    }
++    g_string_append_printf (out, "%s\n", lines[i]);
++  }
++  if (blocked && !found)
++    g_string_append_printf (out, "%s\n", is_hidden ? HIDDEN : number);
++  if (blocked == found)
++    return TRUE;
++
++  if (g_mkdir_with_parents (dir, 0700) < 0 ||
++      !g_file_set_contents_full (path, out->str, out->len,
++                                 G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE,
++                                 0600, &error)) {
++    g_warning ("the block list not written: %s", error ? error->message : g_strerror (errno));
++    return FALSE;
++  }
++  g_debug ("a number %s the block list", blocked ? "added to" : "removed from");
++  return TRUE;
++}
++
++
++/* --- blocking from the history: asked first --- */
++
++static void
++ask_response_cb (AdwAlertDialog *dialog,
++                 const char     *response,
++                 gpointer        user_data)
++{
++  const char *number = g_object_get_data (G_OBJECT (dialog), "a13-number");
++
++  if (g_strcmp0 (response, "block") == 0 && number)
++    calls_a13_block_set (number, TRUE);
++}
++
++
++void
++calls_a13_block_ask (GtkWidget  *parent,
++                     const char *number)
++{
++  g_autofree char *pretty = cui_call_format_number (number);
++  g_autofree char *title = g_strdup_printf (_("Block %s?"), pretty ? pretty : number);
++  AdwDialog *dialog;
++
++  dialog = adw_alert_dialog_new (title,
++                                 _("Calls from this number will be declined at once, without "
++                                   "ringing, and its messages will come without a notification, "
++                                   "into the archive of Chats."));
++  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
++                                  "cancel", _("_Cancel"),
++                                  "block", _("_Block"),
++                                  NULL);
++  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "block",
++                                            ADW_RESPONSE_DESTRUCTIVE);
++  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "cancel");
++  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
++  g_object_set_data_full (G_OBJECT (dialog), "a13-number", g_strdup (number), g_free);
++  g_signal_connect (dialog, "response", G_CALLBACK (ask_response_cb), NULL);
++  adw_dialog_present (dialog, parent);
++}
++
++
++/* --- the list --- */
++
++typedef struct {
++  AdwPreferencesGroup *group;
++  GtkWidget           *empty;
++  AdwSwitchRow        *hidden;
++  GPtrArray           *rows;
++  gboolean             syncing;
++} ListView;
++
++
++static void fill_list (ListView *view);
++
++
++static void
++unblock_clicked_cb (GtkButton *button,
++                    ListView  *view)
++{
++  const char *number = g_object_get_data (G_OBJECT (button), "a13-number");
++
++  calls_a13_block_set (number, FALSE);
++  fill_list (view);
++}
++
++
++static void
++hidden_changed_cb (AdwSwitchRow *row,
++                   GParamSpec   *pspec,
++                   ListView     *view)
++{
++  if (view->syncing)
++    return;
++  calls_a13_block_set (HIDDEN, adw_switch_row_get_active (row));
++}
++
++
++static void
++fill_list (ListView *view)
++{
++  gboolean hidden;
++  g_autoptr (GPtrArray) numbers = list_numbers (&hidden);
++
++  for (guint i = 0; i < view->rows->len; i++)
++    adw_preferences_group_remove (view->group, g_ptr_array_index (view->rows, i));
++  g_ptr_array_set_size (view->rows, 0);
++
++  for (guint i = 0; i < numbers->len; i++) {
++    const char *number = g_ptr_array_index (numbers, i);
++    g_autofree char *pretty = cui_call_format_number (number);
++    GtkWidget *row = adw_action_row_new ();
++    GtkWidget *button = gtk_button_new_with_mnemonic (_("_Unblock"));
++
++    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), pretty ? pretty : number);
++    adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
++    gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
++    g_object_set_data_full (G_OBJECT (button), "a13-number", g_strdup (number), g_free);
++    g_signal_connect (button, "clicked", G_CALLBACK (unblock_clicked_cb), view);
++    adw_action_row_add_suffix (ADW_ACTION_ROW (row), button);
++    adw_preferences_group_add (view->group, row);
++    g_ptr_array_add (view->rows, row);
++  }
++  gtk_widget_set_visible (view->empty, numbers->len == 0);
++
++  view->syncing = TRUE;
++  adw_switch_row_set_active (view->hidden, hidden);
++  view->syncing = FALSE;
++}
++
++
++static void
++list_view_free (gpointer data)
++{
++  ListView *view = data;
++
++  g_ptr_array_unref (view->rows);
++  g_free (view);
++}
++
++
++void
++calls_a13_block_show_list (GtkWidget *parent)
++{
++  AdwDialog *dialog = adw_dialog_new ();
++  GtkWidget *toolbar = adw_toolbar_view_new ();
++  GtkWidget *page = adw_preferences_page_new ();
++  AdwPreferencesGroup *hidden_group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
++  ListView *view = g_new0 (ListView, 1);
++
++  adw_dialog_set_title (dialog, _("Blocked Numbers"));
++  adw_dialog_set_content_width (dialog, 420);
++  adw_dialog_set_content_height (dialog, 560);
++  adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (toolbar), adw_header_bar_new ());
++
++  view->rows = g_ptr_array_new ();
++  view->group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
++  adw_preferences_group_set_description (view->group,
++                                         _("Calls from these numbers are declined without "
++                                           "ringing; their messages come without a "
++                                           "notification, into the archive of Chats. To "
++                                           "block a number, long-press its call in the "
++                                           "history, or use the menu of its chat in Chats."));
++  view->empty = gtk_label_new (_("No blocked numbers"));
++  gtk_widget_add_css_class (view->empty, "dim-label");
++  gtk_widget_set_margin_top (view->empty, 12);
++  adw_preferences_group_add (view->group, view->empty);
++
++  view->hidden = ADW_SWITCH_ROW (adw_switch_row_new ());
++  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (view->hidden), _("Calls Without a Number"));
++  adw_action_row_set_subtitle (ADW_ACTION_ROW (view->hidden),
++                               _("Decline the calls that come with a hidden number"));
++  adw_preferences_group_add (hidden_group, GTK_WIDGET (view->hidden));
++  g_signal_connect (view->hidden, "notify::active", G_CALLBACK (hidden_changed_cb), view);
++
++  adw_preferences_page_add (ADW_PREFERENCES_PAGE (page), view->group);
++  adw_preferences_page_add (ADW_PREFERENCES_PAGE (page), hidden_group);
++  adw_toolbar_view_set_content (ADW_TOOLBAR_VIEW (toolbar), page);
++  adw_dialog_set_child (dialog, toolbar);
++  g_object_set_data_full (G_OBJECT (dialog), "a13-view", view, list_view_free);
++
++  fill_list (view);
++  adw_dialog_present (dialog, parent);
++}
+diff --git a/src/calls-a13-block.h b/src/calls-a13-block.h
+new file mode 100644
+index 0000000..dcf861f
+--- /dev/null
++++ b/src/calls-a13-block.h
+@@ -0,0 +1,22 @@
++/*
++ * The phone's block list (SM-A137F port): ~/.config/a13/blocked-numbers,
++ * shared with a13-ril (which declines the calls on it), Chatty and
++ * a13-block. See calls-a13-block.c.
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#pragma once
++
++#include <gtk/gtk.h>
++
++G_BEGIN_DECLS
++
++char      *calls_a13_block_key        (const char *number);
++gboolean   calls_a13_block_has        (const char *number);
++gboolean   calls_a13_block_set        (const char *number,
++                                       gboolean    blocked);
++void       calls_a13_block_ask        (GtkWidget  *parent,
++                                       const char *number);
++void       calls_a13_block_show_list  (GtkWidget  *parent);
++
++G_END_DECLS
+diff --git a/src/calls-call-record-row.c b/src/calls-call-record-row.c
+index dec70d7..97cda86 100644
+--- a/src/calls-call-record-row.c
++++ b/src/calls-call-record-row.c
+@@ -25,6 +25,7 @@
+ #define G_LOG_DOMAIN "CallsCallRecordRow"
+ 
+ #include "calls-call-record-row.h"
++#include "calls-a13-block.h"
+ #include "calls-best-match.h"
+ #include "calls-contacts-provider.h"
+ #include "calls-manager.h"
+@@ -308,6 +309,19 @@ setup_popover_actions (CallsCallRecordRow *self)
+   g_simple_action_set_enabled (G_SIMPLE_ACTION (action_sms), enable_sms);
+   g_simple_action_set_enabled (G_SIMPLE_ACTION (action_copy), enable_copy);
+ 
++  /* a13: the phone's block list, for a phone number (the list as it is now) */
++  {
++    gboolean tel = enable_copy && g_strcmp0 (protocol, "tel") == 0;
++    gboolean blocked = tel && calls_a13_block_has (target);
++
++    g_simple_action_set_enabled (G_SIMPLE_ACTION (g_action_map_lookup_action (self->action_map,
++                                                                             "block-number")),
++                                 tel && !blocked);
++    g_simple_action_set_enabled (G_SIMPLE_ACTION (g_action_map_lookup_action (self->action_map,
++                                                                             "unblock-number")),
++                                 blocked);
++  }
++
+   contacts_provider = calls_manager_get_contacts_provider (calls_manager_get_default ());
+ 
+   if (calls_contacts_provider_get_can_add_contacts (contacts_provider) &&
+@@ -613,8 +627,39 @@ new_sms_activated (GSimpleAction *action,
+ }
+ 
+ 
++/* a13: the phone's block list (calls-a13-block.c) */
++static void
++block_number_activated (GSimpleAction *action,
++                        GVariant      *parameter,
++                        gpointer       data)
++{
++  CallsCallRecordRow *self = CALLS_CALL_RECORD_ROW (data);
++  g_autofree char *target = NULL;
++
++  g_object_get (self->record, "target", &target, NULL);
++  g_return_if_fail (target);
++  calls_a13_block_ask (GTK_WIDGET (self), target);
++}
++
++
++static void
++unblock_number_activated (GSimpleAction *action,
++                          GVariant      *parameter,
++                          gpointer       data)
++{
++  CallsCallRecordRow *self = CALLS_CALL_RECORD_ROW (data);
++  g_autofree char *target = NULL;
++
++  g_object_get (self->record, "target", &target, NULL);
++  g_return_if_fail (target);
++  calls_a13_block_set (target, FALSE);
++}
++
++
+ static GActionEntry entries[] =
+ {
++  { "block-number", block_number_activated },
++  { "unblock-number", unblock_number_activated },
+   { "delete-call", delete_call_activated },
+   { "copy-number", copy_number_activated },
+   { "new-contact", new_contact_activated },
+diff --git a/src/calls-main-window.c b/src/calls-main-window.c
+index 86ec29f..3c64c35 100644
+--- a/src/calls-main-window.c
++++ b/src/calls-main-window.c
+@@ -31,6 +31,7 @@
+ #include "calls-in-app-notification.h"
+ #include "calls-history-box.h"
+ #include "calls-main-window.h"
++#include "calls-a13-block.h"
+ #include "calls-manager.h"
+ #include "calls-new-call-box.h"
+ #include "calls-origin.h"
+@@ -127,9 +128,20 @@ about_action (GSimpleAction *action,
+ }
+ 
+ 
++/* a13: the phone's block list (calls-a13-block.c) */
++static void
++blocked_numbers_action (GSimpleAction *action,
++                        GVariant      *parameter,
++                        gpointer       user_data)
++{
++  calls_a13_block_show_list (GTK_WIDGET (user_data));
++}
++
++
+ static const GActionEntry window_entries[] =
+ {
+   { "about", about_action },
++  { "blocked-numbers", blocked_numbers_action },
+ };
+ 
+ 
+diff --git a/src/meson.build b/src/meson.build
+index c211757..ceb2f35 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -88,6 +88,7 @@ calls_generated_sources = [
+ ]
+ 
+ calls_sources = files([
++  'calls-a13-block.c', 'calls-a13-block.h',
+   'calls-account.c', 'calls-account.h',
+   'calls-account-overview.c', 'calls-account-overview.h',
+   'calls-account-provider.c', 'calls-account-provider.h',
+diff --git a/src/ui/call-record-row.ui b/src/ui/call-record-row.ui
+index 811a064..82c11d1 100644
+--- a/src/ui/call-record-row.ui
++++ b/src/ui/call-record-row.ui
+@@ -83,5 +83,17 @@
+         <attribute name="hidden-when">action-disabled</attribute>
+       </item>
+     </section>
++    <section>
++      <item>
++        <attribute name="label" translatable="yes">_Block Number</attribute>
++        <attribute name="action">row-history.block-number</attribute>
++        <attribute name="hidden-when">action-disabled</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">_Unblock Number</attribute>
++        <attribute name="action">row-history.unblock-number</attribute>
++        <attribute name="hidden-when">action-disabled</attribute>
++      </item>
++    </section>
+   </menu>
+ </interface>
+diff --git a/src/ui/main-window.ui b/src/ui/main-window.ui
+index 220e6a6..bfd30f2 100644
+--- a/src/ui/main-window.ui
++++ b/src/ui/main-window.ui
+@@ -155,6 +155,10 @@
+         <attribute name="label" translatable="yes">_VoIP Accounts</attribute>
+         <attribute name="action">app.accounts</attribute>
+       </item>
++      <item>
++        <attribute name="label" translatable="yes">_Blocked Numbers</attribute>
++        <attribute name="action">win.blocked-numbers</attribute>
++      </item>
+     </section>
+     <section>
+       <!--item>

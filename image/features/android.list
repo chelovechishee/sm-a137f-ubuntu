@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "android" of the release image: one package a13-feature-android of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-android), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# Android apps in Waydroid, ~30 MB; the LineageOS images (~800 MB) are
+# fetched by "waydroid init" itself, with its own progress
+waydroid
+/usr/sbin/a13-binderfs
+/usr/lib/systemd/system/a13-binderfs.service
+/usr/lib/systemd/system/waydroid-container.service.d
+/usr/lib/tmpfiles.d/a13-waydroid.conf
+/var/lib/waydroid/overlay
+# WhatsApp in Waydroid: photos both ways, always ready, the call's earpiece
+/usr/sbin/a13-waydroid-photos
+/usr/sbin/a13-waydroid-background
+/usr/sbin/a13-waydroid-route
+/etc/default/a13-waydroid-photos
+/etc/default/a13-waydroid-background
+/usr/lib/systemd/system/a13-waydroid-photos.service
+/usr/lib/systemd/system/a13-waydroid-received.service
+/usr/lib/systemd/system/a13-waydroid-background.service
+/usr/lib/systemd/system/a13-waydroid-route@.service
+/usr/lib/systemd/user/a13-waydroid-session.service
+/usr/share/polkit-1/rules.d/50-a13-waydroid-route.rules
+# postinst: systemctl enable a13-binderfs.service a13-waydroid-photos.service a13-waydroid-received.service a13-waydroid-background.service
+# postinst: systemctl --global enable a13-waydroid-session.service
+# the grid: Waydroid's own launcher hidden (the whole Android desktop); the
+# shell's android.js and NetworkManager's exclusions (20-a13.conf) stay in
+# the base image

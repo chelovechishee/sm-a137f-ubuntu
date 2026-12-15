@@ -1,0 +1,19 @@
+# The phone's photos for Android's apps in Waydroid, read-only, bound into
+# Android's shared storage before the container starts (a bind made later
+# would not reach Android's /data); new photos scanned while it runs
+# (a13-waydroid-photos). Comes and goes with the container.
+[Unit]
+Description=The phone's photos for the Android apps (read-only)
+Before=waydroid-container.service
+PartOf=waydroid-container.service
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/a13-waydroid-photos mount
+ExecStart=/usr/sbin/a13-waydroid-photos watch
+ExecStopPost=/usr/sbin/a13-waydroid-photos umount
+Nice=10
+
+[Install]
+WantedBy=waydroid-container.service

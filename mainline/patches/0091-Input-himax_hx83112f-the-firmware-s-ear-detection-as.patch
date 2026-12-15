@@ -1,0 +1,315 @@
+From a15dd54de9c2384b4384eaf586b75b7896db1ccb Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:21:21 +0000
+Subject: [PATCH 91/94] Input: himax_hx83112f: the firmware's ear detection as
+ an IIO proximity channel
+
+The A13 has no proximity sensor: Samsung's "Ear Hover Proximity" is the
+HX83112F firmware's own ear detection. Switched on through 0x10007f20
+(0xa11aa11a: mode 1, Samsung's call mode; 0xa33aa33a: mode 3; 0: off),
+it reports the state in the high nibble of the second state byte of
+each touch report (bytes 53 and 54; 0xff there: no state).
+
+An IIO device "hx83112f" shows it: in_proximity_raw is that nibble
+times 16 (0: far), in_proximity_nearlevel 8, so that iio-sensor-proxy
+(near above 1.1 x the level, far below 0.9 x) sees a change of one
+step. Ear detection is off until in_proximity_ear_detect is set to 1
+or 3; it is set again after each firmware load, the state reset to far
+then. A mutex now serializes the bus between the interrupt thread, the
+loader and the attribute.
+
+It runs only while the panel is on: with the panel powered down the
+firmware is gone and the last state stays.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/input/touchscreen/himax/hx83xxx_spi/himax_ic_core.h
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/Kconfig          |   4 +-
+ drivers/input/touchscreen/himax_hx83112f.c | 151 +++++++++++++++++++++
+ 2 files changed, 154 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index e7fa61964..377bb129d 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1418,12 +1418,14 @@ config TOUCHSCREEN_HIMAX_HX83112F
+ 	tristate "Himax HX83112F touchscreen (SPI)"
+ 	depends on SPI
+ 	depends on DRM || !DRM
++	depends on IIO
+ 	select CRC32
+ 	select FW_LOADER
+ 	help
+ 	  Say Y here to enable support for the touchscreen of the Himax
+ 	  HX83112F display driver on SPI, which runs its firmware from
+-	  SRAM: it is loaded from a file at every power-on.
++	  SRAM: it is loaded from a file at every power-on. Its firmware's
++	  ear detection is an IIO proximity channel.
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112f.
+diff --git a/drivers/input/touchscreen/himax_hx83112f.c b/drivers/input/touchscreen/himax_hx83112f.c
+index 0a03e9230..b0ab078f7 100644
+--- a/drivers/input/touchscreen/himax_hx83112f.c
++++ b/drivers/input/touchscreen/himax_hx83112f.c
+@@ -21,6 +21,14 @@
+  * time it is powered on. The panel may only appear later (its driver a
+  * module) or not at all, the display staying as the bootloader left it:
+  * until then the touchscreen runs on its own and keeps looking.
++ *
++ * The firmware can also tell an ear (a face) near the screen, for calls:
++ * off until asked for (in_proximity_ear_detect of the IIO device, 1 or 3,
++ * the firmware's two modes), then each report carries the state in the
++ * high nibble of its second state byte. The IIO channel shows it as
++ * in_proximity_raw: that nibble times 16, 0 when far, with
++ * in_proximity_nearlevel 8. It only runs while the panel is on: when the
++ * panel is powered down the firmware is gone, and the last state stays.
+  */
+ 
+ #include <linux/bits.h>
+@@ -29,11 +37,13 @@
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/iio/iio.h>
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
+ #include <linux/input/touchscreen.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/sizes.h>
+ #include <linux/spi/spi.h>
+@@ -80,6 +90,9 @@
+ #define HX_SORTING_MODE		0x10007f04
+ #define HX_RAW_OUT_SEL		0x100072ec
+ #define HX_N_FRAME		0x10007294
++#define HX_PROX_MODE		0x10007f20	/* ear detect: off, mode 1, mode 3 */
++#define HX_PROX_MODE_1		0xa11aa11a
++#define HX_PROX_MODE_3		0xa33aa33a
+ 
+ #define HX_IC_ID_HX83112F	0x83112f
+ 
+@@ -94,6 +107,8 @@
+ #define HX_REPORT_POINTS	(HX_MAX_POINTS * 4 + 12)	/* 52 */
+ #define HX_REPORT_LEN		(HX_REPORT_POINTS + 4 + 24)	/* 80 */
+ #define HX_NO_POINTS		0xff
++#define HX_REPORT_STATE		(HX_REPORT_POINTS + 1)	/* 2 bytes, 0xff: none */
++#define HX_PROX_NEAR_LEVEL	8
+ 
+ #define HX_MAX_XFER		(SZ_64K + 8)
+ 
+@@ -109,6 +124,9 @@ struct hx_ts {
+ 	struct drm_panel_follower follower;
+ 	struct delayed_work follow_work;
+ 	bool following;
++	struct mutex lock;	/* the bus (tx, rx), running, ear_mode */
++	unsigned int ear_mode;	/* 0, 1 or 3 */
++	int prox;		/* in_proximity_raw */
+ 	u8 *tx;		/* DMA-safe buffers */
+ 	u8 *rx;
+ };
+@@ -517,9 +535,11 @@ static irqreturn_t hx_irq(int irq, void *dev_id)
+ 	u8 sum = 0, sel;
+ 	int i, ret;
+ 
++	mutex_lock(&ts->lock);
+ 	hx_write8(ts, HX_BUS_EVENT_BURST, 0);
+ 	ret = hx_read(ts, HX_BUS_EVENT, buf, sizeof(buf));
+ 	hx_write8(ts, HX_BUS_EVENT_BURST, 1);
++	mutex_unlock(&ts->lock);
+ 	if (ret)
+ 		return IRQ_HANDLED;
+ 
+@@ -537,10 +557,123 @@ static irqreturn_t hx_irq(int irq, void *dev_id)
+ 	if (sel != 0 && sel != 0xf)
+ 		return IRQ_HANDLED;
+ 
++	if (READ_ONCE(ts->ear_mode) && buf[HX_REPORT_STATE] != 0xff &&
++	    buf[HX_REPORT_STATE + 1] != 0xff)
++		WRITE_ONCE(ts->prox, buf[HX_REPORT_STATE + 1] & 0xf0);
++
+ 	hx_report(ts, buf);
+ 	return IRQ_HANDLED;
+ }
+ 
++/* tell the running firmware the ear-detect mode; under ts->lock */
++static int hx_ear_mode(struct hx_ts *ts)
++{
++	static const u32 magic[] = { 0, HX_PROX_MODE_1, 0, HX_PROX_MODE_3 };
++	int ret;
++
++	ret = hx_write32(ts, HX_PROX_MODE, magic[ts->ear_mode]);
++	if (ret)
++		dev_err(&ts->spi->dev, "ear detect mode %u: %d\n",
++			ts->ear_mode, ret);
++
++	return ret;
++}
++
++static int hx_prox_read_raw(struct iio_dev *indio_dev,
++			    struct iio_chan_spec const *chan,
++			    int *val, int *val2, long mask)
++{
++	struct hx_ts *ts = *(struct hx_ts **)iio_priv(indio_dev);
++
++	if (mask != IIO_CHAN_INFO_RAW)
++		return -EINVAL;
++
++	*val = READ_ONCE(ts->prox);
++	return IIO_VAL_INT;
++}
++
++static ssize_t hx_prox_nearlevel(struct iio_dev *indio_dev, uintptr_t priv,
++				 const struct iio_chan_spec *chan, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", HX_PROX_NEAR_LEVEL);
++}
++
++static ssize_t hx_prox_ear_show(struct iio_dev *indio_dev, uintptr_t priv,
++				const struct iio_chan_spec *chan, char *buf)
++{
++	struct hx_ts *ts = *(struct hx_ts **)iio_priv(indio_dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(ts->ear_mode));
++}
++
++static ssize_t hx_prox_ear_store(struct iio_dev *indio_dev, uintptr_t priv,
++				 const struct iio_chan_spec *chan,
++				 const char *buf, size_t len)
++{
++	struct hx_ts *ts = *(struct hx_ts **)iio_priv(indio_dev);
++	unsigned int mode;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &mode);
++	if (ret)
++		return ret;
++	if (mode != 0 && mode != 1 && mode != 3)
++		return -EINVAL;
++
++	mutex_lock(&ts->lock);
++	ts->ear_mode = mode;
++	if (!mode)
++		ts->prox = 0;
++	/* else the firmware's next start sets it */
++	ret = ts->running ? hx_ear_mode(ts) : 0;
++	mutex_unlock(&ts->lock);
++
++	return ret ?: len;
++}
++
++static const struct iio_chan_spec_ext_info hx_prox_ext_info[] = {
++	{
++		.name = "nearlevel",
++		.shared = IIO_SEPARATE,
++		.read = hx_prox_nearlevel,
++	},
++	{
++		.name = "ear_detect",
++		.shared = IIO_SEPARATE,
++		.read = hx_prox_ear_show,
++		.write = hx_prox_ear_store,
++	},
++	{ }
++};
++
++static const struct iio_chan_spec hx_prox_channel = {
++	.type = IIO_PROXIMITY,
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	.ext_info = hx_prox_ext_info,
++};
++
++static const struct iio_info hx_prox_info = {
++	.read_raw = hx_prox_read_raw,
++};
++
++static int hx_prox_register(struct hx_ts *ts)
++{
++	struct device *dev = &ts->spi->dev;
++	struct iio_dev *indio_dev;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(ts));
++	if (!indio_dev)
++		return -ENOMEM;
++	*(struct hx_ts **)iio_priv(indio_dev) = ts;
++	indio_dev->name = "hx83112f";
++	indio_dev->info = &hx_prox_info;
++	indio_dev->channels = &hx_prox_channel;
++	indio_dev->num_channels = 1;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
+ /* the firmware lives in the root filesystem: try until it is there */
+ static void hx_fw_work(struct work_struct *work)
+ {
+@@ -552,7 +685,9 @@ static void hx_fw_work(struct work_struct *work)
+ 	/* a (re)load: the old firmware is gone or about to be */
+ 	if (ts->running) {
+ 		disable_irq(ts->spi->irq);
++		mutex_lock(&ts->lock);
+ 		ts->running = false;
++		mutex_unlock(&ts->lock);
+ 	}
+ 
+ 	ret = firmware_request_nowarn(&fw, ts->fw_name, dev);
+@@ -564,15 +699,22 @@ static void hx_fw_work(struct work_struct *work)
+ 		return;
+ 	}
+ 
++	mutex_lock(&ts->lock);
+ 	ret = hx_power_on(ts, fw);
+ 	release_firmware(fw);
+ 	if (ret) {
++		mutex_unlock(&ts->lock);
+ 		dev_err(dev, "failed to start: %d\n", ret);
+ 		return;
+ 	}
+ 
+ 	dev_info(dev, "running %s\n", ts->fw_name);
++	/* a new firmware: far until it tells otherwise */
++	ts->prox = 0;
++	if (ts->ear_mode)
++		hx_ear_mode(ts);
+ 	ts->running = true;
++	mutex_unlock(&ts->lock);
+ 	enable_irq(ts->spi->irq);
+ }
+ 
+@@ -594,7 +736,9 @@ static int hx_panel_unpreparing(struct drm_panel_follower *follower)
+ 	cancel_delayed_work_sync(&ts->fw_work);
+ 	if (ts->running) {
+ 		disable_irq(ts->spi->irq);
++		mutex_lock(&ts->lock);
+ 		ts->running = false;
++		mutex_unlock(&ts->lock);
+ 	}
+ 
+ 	return 0;
+@@ -646,6 +790,9 @@ static int hx_probe(struct spi_device *spi)
+ 		return -ENOMEM;
+ 	ts->spi = spi;
+ 	spi_set_drvdata(spi, ts);
++	ret = devm_mutex_init(dev, &ts->lock);
++	if (ret)
++		return ret;
+ 
+ 	ts->tx = devm_kmalloc(dev, HX_MAX_XFER, GFP_KERNEL);
+ 	ts->rx = devm_kmalloc(dev, 256, GFP_KERNEL);
+@@ -685,6 +832,10 @@ static int hx_probe(struct spi_device *spi)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = hx_prox_register(ts);
++	if (ret)
++		return dev_err_probe(dev, ret, "no proximity channel\n");
++
+ 	/* on once the firmware runs */
+ 	ret = devm_request_threaded_irq(dev, spi->irq, NULL, hx_irq,
+ 					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+-- 
+2.53.0
+

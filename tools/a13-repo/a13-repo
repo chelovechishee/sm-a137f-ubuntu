@@ -1,0 +1,411 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The SM-A137F port's own apt repository: build our packages, put them into
+# a signed repository, check it, and stage it for GitHub. It never uploads
+# or pushes anything: `stage` prints the commands, the maintainer runs them.
+# As in the tablet project's docs/maintenance.md (sm-t510-ubuntu): packages
+# are built on this PC and installed on the maintainer's phone first; only
+# tested files are published; never by a CI service. tools/publish-apt.sh
+# runs update and stage into the GitHub Pages repository's own tree.
+#
+#   a13-repo build              our packages (pkg/a13-features/build.sh,
+#                               pkg/build-system.sh: a13-support and
+#                               a13-kernel, pkg/a13-desktop/build.sh) and
+#                               the +a13 app builds into DEBS;
+#                               refused when one holds a build path of this
+#                               PC or a private pattern (tools/a13-leak-check;
+#                               update checks again)
+#   a13-repo update KEY         DEBS into the repository REPO, indexes
+#                               signed with KEY (a full fingerprint); a
+#                               package no longer built: move its pool/
+#                               directory away, update indexes without it
+#   a13-repo verify [KEYRING]   check REPO as apt will: signatures, index
+#                               hashes, every package against the index
+#   a13-repo stage [KEYRING]    verify, add the page and the key package by
+#                               a fixed name, print the commands to publish
+#   a13-repo set-key KEY        put KEY's public part into the image
+#                               (overlay a13-archive-keyring.asc); the
+#                               release image's source is on
+#                               (image/overlay-release), the dev image's off
+#   a13-repo sizes STATUS       measure each feature's download and disk
+#                               size on top of an image whose dpkg status
+#                               file is STATUS (-> SIZES, default
+#                               pkg/a13-features/sizes, which build reads)
+#   a13-repo models DIR         check the model files in DIR against
+#                               pkg/a13-features/models.list, print the
+#                               commands that upload them to a release
+#
+# The layout is the one of the t510 project: pool/main/<x>/<package>/ and
+# dists/resolute/{InRelease,Release,Release.gpg,main/binary-arm64/Packages*},
+# served as static files by GitHub Pages from a repository of its own
+# (REMOTE, URL). Why not the assets of a GitHub release: they have no
+# directories, a "latest" link switches the whole repository at once while
+# an upload is still running, and older versions (apt install pkg=VERSION,
+# the way back of a13-updates) would be gone.
+#
+# A version once published is never replaced: the same version with other
+# contents is refused (raise the version: CHANGELOG.md), the same file is
+# skipped. Each package keeps its last KEEP versions. The project version
+# (CHANGELOG.md's top heading, x.y.z or x.y.z~rcN: tools/a13-version.sh) is
+# the version of a13-support, the features and their shared packages, and
+# the +PROJECT part of a13-kernel's: build and update refuse packages of
+# ours that carry another one (VERSION=x.y.z: a test build of another).
+#
+# Environment:
+#   DEBS     the packages to publish (default out/a13-repo/debs)
+#   APPS     where the +a13 app builds are (default out/apps/debs-arm64 and
+#            out/local-debs); MISSING_APPS=ok publishes without the ones
+#            not found (a test)
+#   REPO     the repository (default out/a13-repo/apt)
+#   REMOTE, URL   where it is published (git remote, the address the
+#            phones use: image/overlay/etc/apt/sources.list.d/a13.sources)
+#   KEEP     versions kept of each package (3)
+#   GNUPGHOME  the gpg holding KEY (a throw-away one in the tests)
+set -euo pipefail
+ROOT=$(realpath "$(dirname "$0")/../..")
+WORK=$ROOT/out/a13-repo
+DEBS=$(realpath -m "${DEBS:-$WORK/debs}")
+REPO=$(realpath -m "${REPO:-$WORK/apt}")
+. "$ROOT/tools/public-names.sh"
+REMOTE=${REMOTE:-$A13_GH_APT_REMOTE}
+SRCFILE=$ROOT/image/overlay-release/etc/apt/sources.list.d/a13.sources
+URL=${URL:-$(sed -n 's/^URIs: *//p' "$SRCFILE")}
+KEYASC=$ROOT/image/overlay/usr/share/keyrings/a13-archive-keyring.asc
+SUITE=resolute
+KEEP=${KEEP:-3}
+B=dists/$SUITE/main/binary-arm64
+
+die() { echo "a13-repo: $*" >&2; exit 1; }
+. "$ROOT/tools/a13-version.sh"
+
+# the packages of ours in DIR carry the project version VERSION
+check_versions() { # dir
+	local v deb name ver
+	v=$(a13_version "$ROOT" 2>/dev/null) || die "$(a13_version "$ROOT" 2>&1 >/dev/null)"
+	for deb in "$1"/*.deb; do
+		[ -f "$deb" ] || continue
+		name=$(dpkg-deb -f "$deb" Package)
+		ver=$(dpkg-deb -f "$deb" Version)
+		case $name in
+		a13-support|a13-feature-*|a13-lang-*|a13-asr|a13-words-*|a13-source-*)
+			[ "$ver" = "$v" ] || die "$(basename "$deb"): version $ver, not the project's $v (CHANGELOG.md)" ;;
+		a13-kernel)
+			[ "${ver#*+}" = "$v" ] || die "$(basename "$deb"): version $ver, not KERNEL+$v (CHANGELOG.md)" ;;
+		esac
+	done
+}
+usage() { sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 1; }
+
+# a full fingerprint whose secret key is here and not expired
+check_key() { # fpr
+	[[ $1 =~ ^[0-9A-F]{40}$ ]] || die "KEY: the key's full fingerprint (40 hex digits, gpg -K --with-colons)"
+	gpg --list-secret-keys "$1" >/dev/null 2>&1 || die "no secret key $1 in ${GNUPGHOME:-~/.gnupg}"
+	local pub exp now
+	pub=$(gpg --with-colons --list-keys "$1" | awk -F: '$1 == "pub" { print $2 ":" $7; exit }')
+	case ${pub%%:*} in e|r|d|i) die "key $1 is expired, revoked or invalid" ;; esac
+	exp=${pub#*:}; now=$(date +%s)
+	[ -z "$exp" ] || [ "$exp" -gt $((now + 90 * 86400)) ] ||
+		echo "a13-repo: key $1 expires $(date -d "@$exp" +%F): extend it, then publish a new a13-archive-keyring" >&2
+}
+
+# the +a13 builds of Ubuntu apps that go into the repository: the binaries
+# each pkg/<source>/build-<source>.sh keeps (KEEP_DEBS), at the version the
+# tree says (UBUNTU_VER+a13.A13REV)
+apps() {
+	local s src ver rev keep epoch p f
+	for s in "$ROOT"/pkg/*/build-*.sh; do
+		src=$(sed -n 's/^SRC=//p' "$s")
+		ver=$(sed -n 's/^UBUNTU_VER=//p' "$s")
+		rev=$(sed -n 's/^A13REV=${A13REV:-\([0-9]*\)}/\1/p' "$s")
+		keep=$(sed -n 's/^KEEP_DEBS="\(.*\)"/\1/p' "$s")
+		epoch=$(sed -n 's/^EPOCH=//p' "$s")
+		# libmutter's script is older than pkg/a13-deb.sh
+		if [ -z "$src" ] && [ "$(basename "$s")" = build-libmutter.sh ]; then
+			src=mutter; keep="libmutter-18-0 gir1.2-mutter-18"
+		fi
+		[ -n "$src" ] && [ -n "$ver" ] && [ -n "$rev" ] && [ -n "$keep" ] || { echo "?? $s" >&2; continue; }
+		for p in $keep; do echo "$src $p $epoch$ver+a13.$rev ${ver}+a13.$rev"; done
+	done
+}
+
+cmd_build() {
+	"$ROOT/pkg/a13-features/build.sh" "$DEBS"
+	# after the features: build.sh empties DEBS first
+	"$ROOT/pkg/build-system.sh" "$DEBS"
+	"$ROOT/pkg/a13-desktop/build.sh" "$DEBS"
+	local dirs=${APPS:-"$ROOT/out/apps/debs-arm64 $ROOT/out/local-debs"} src p ver fver f missing=0
+	echo "== the +a13 app builds (from $dirs)" >&2
+	while read -r src p ver fver; do
+		# (a directory of APPS that is not there: no stop under pipefail)
+		f=$(find $dirs \( -name "${p}_${fver}_arm64.deb" -o -name "${p}_${fver}_all.deb" \) 2>/dev/null | head -1 || true)
+		if [ -n "$f" ]; then
+			[ "$(dpkg-deb -f "$f" Version)" = "$ver" ] || die "$f is not version $ver"
+			cp "$f" "$DEBS/"
+			echo "   $(basename "$f")" >&2
+		else
+			echo "-- $p $ver: not built (pkg/$src)" >&2
+			missing=$((missing + 1))
+		fi
+	done < <(apps)
+	(cd "$DEBS" && sha256sum ./*.deb > SHA256SUMS)
+	check_versions "$DEBS"
+	leaks "$DEBS"/*.deb
+	[ "$missing" = 0 ] || [ "${MISSING_APPS:-}" = ok ] ||
+		die "$missing app packages not built: build them (pkg/<source>/build-<source>.sh), or MISSING_APPS=ok"
+}
+
+# no package goes out with this PC in it: a build path (home, worktree) or
+# a match of the maintainer's private patterns (tools/a13-leak-check)
+leaks() { # deb...
+	"$ROOT/tools/a13-leak-check" "$@" ||
+		die "packages with this PC's paths or private data in them (above): fix the build, then a13-repo build"
+}
+
+# what apt reads of a package besides its files: control, scripts, md5sums
+meta() { dpkg-deb --ctrl-tarfile "$1" | tar -xO | sha256sum | cut -d' ' -f1; }
+
+cmd_update() {
+	local key=${1:-} added=0 deb name ver pool dest old f
+	check_key "$key"
+	ls "$DEBS"/*.deb >/dev/null 2>&1 || die "no packages in $DEBS: a13-repo build"
+	check_versions "$DEBS"
+	leaks "$DEBS"/*.deb
+	mkdir -p "$REPO"
+	for deb in "$DEBS"/*.deb; do
+		name=$(dpkg-deb -f "$deb" Package)
+		ver=$(dpkg-deb -f "$deb" Version)
+		# the maintainer's own package: installed by hand, never published
+		[ "$name" != a13-owner ] || die "$deb: a13-owner is never published"
+		pool=pool/main/${name:0:1}/$name
+		[ "${name:0:3}" != lib ] || pool=pool/main/${name:0:4}/$name
+		dest=$REPO/$pool/${name}_${ver#*:}_$(dpkg-deb -f "$deb" Architecture).deb
+		if [ -f "$dest" ]; then
+			[ "$(meta "$dest")" = "$(meta "$deb")" ] ||
+				die "$name $ver is published with other contents: raise its version"
+			continue
+		fi
+		for old in "$REPO/$pool"/*.deb; do
+			[ -f "$old" ] || continue
+			dpkg --compare-versions "$ver" gt "$(dpkg-deb -f "$old" Version)" ||
+				die "$name $ver is not newer than the published $(dpkg-deb -f "$old" Version)"
+		done
+		mkdir -p "$REPO/$pool"
+		cp "$deb" "$dest"
+		echo "  $name $ver: new"
+		added=$((added + 1))
+		ls "$REPO/$pool"/*.deb | while read -r f; do echo "$(dpkg-deb -f "$f" Version) $f"; done |
+			sort -V -r | tail -n +$((KEEP + 1)) | while read -r ver f; do
+				echo "  $name $ver: removed (keeping $KEEP versions)"
+				rm "$f"
+			done
+	done
+	# (a package no longer built is taken out of pool/ by hand, its
+	# directory moved away: the index is made again without it)
+	if [ "$added" -eq 0 ] && [ -f "$REPO/$B/Packages" ] &&
+		cmp -s <(awk '/^Filename:/ { print $2 }' "$REPO/$B/Packages" | sort) \
+			<(cd "$REPO" && find pool -name '*.deb' | sort); then
+		echo "nothing new"
+		return 0
+	fi
+
+	rm -rf "$REPO/dists"
+	mkdir -p "$REPO/$B"
+	(cd "$REPO" && dpkg-scanpackages --multiversion --arch arm64 pool /dev/null 2>/dev/null) > "$REPO/$B/Packages"
+	gzip -9nk "$REPO/$B/Packages"
+	xz -9 -k "$REPO/$B/Packages"
+	{
+		echo "Origin: A13"
+		echo "Label: SM-A137F Ubuntu"
+		echo "Suite: $SUITE"
+		echo "Codename: $SUITE"
+		echo "Date: $(LC_ALL=C date -Ru)"
+		echo "Architectures: arm64"
+		echo "Components: main"
+		echo "Description: the SM-A137F port's own packages for Ubuntu 26.04"
+		echo "SHA256:"
+		for f in main/binary-arm64/Packages main/binary-arm64/Packages.gz main/binary-arm64/Packages.xz; do
+			printf ' %s %s %s\n' "$(sha256sum < "$REPO/dists/$SUITE/$f" | cut -d' ' -f1)" \
+				"$(stat -c %s "$REPO/dists/$SUITE/$f")" "$f"
+		done
+	} > "$REPO/dists/$SUITE/Release"
+	# not --batch: gpg-agent asks for the key's passphrase
+	export GPG_TTY=${GPG_TTY:-$(tty 2>/dev/null || true)}
+	gpg --yes --digest-algo SHA512 --local-user "$key" --clearsign \
+		-o "$REPO/dists/$SUITE/InRelease" "$REPO/dists/$SUITE/Release"
+	gpg --yes --digest-algo SHA512 --local-user "$key" --armor --detach-sign \
+		-o "$REPO/dists/$SUITE/Release.gpg" "$REPO/dists/$SUITE/Release"
+	echo "repository in $REPO, signed by $key"
+}
+
+cmd_verify() {
+	local ring=${1:-$KEYASC} t ok=0 f sum size name want got
+	gpg --show-keys "$ring" >/dev/null 2>&1 || die "$ring holds no key"
+	t=$(mktemp -d); trap 'rm -rf "$t"; trap - RETURN' RETURN
+	gpg --dearmor < "$ring" > "$t/ring.gpg" 2>/dev/null || cp "$ring" "$t/ring.gpg"
+	local D=$REPO/dists/$SUITE
+	gpgv --keyring "$t/ring.gpg" "$D/InRelease" 2>/dev/null || die "InRelease: no good signature by $ring"
+	gpgv --keyring "$t/ring.gpg" "$D/Release.gpg" "$D/Release" 2>/dev/null || die "Release.gpg: no good signature by $ring"
+	# InRelease says the same as Release
+	gpgv --keyring "$t/ring.gpg" --output "$t/inrelease" "$D/InRelease" 2>/dev/null
+	cmp -s "$t/inrelease" "$D/Release" || die "InRelease and Release differ"
+	while read -r sum size f; do
+		[ "$(sha256sum < "$D/$f" | cut -d' ' -f1)" = "$sum" ] && [ "$(stat -c %s "$D/$f")" = "$size" ] ||
+			die "$f does not match Release"
+	done < <(sed -n '/^SHA256:/,/^[^ ]/{/^ /p}' "$D/Release")
+	cmp -s <(zcat "$D/main/binary-arm64/Packages.gz") "$D/main/binary-arm64/Packages" &&
+		cmp -s <(xzcat "$D/main/binary-arm64/Packages.xz") "$D/main/binary-arm64/Packages" ||
+		die "Packages.gz/.xz differ from Packages"
+	# every package in the index is there with its hash and size, and
+	# nothing in pool/ is left out of the index
+	while IFS=' ' read -r f size want; do
+		[ -f "$REPO/$f" ] || die "$f: in the index, not in pool/"
+		got=$(sha256sum < "$REPO/$f" | cut -d' ' -f1)
+		[ "$got" = "$want" ] && [ "$(stat -c %s "$REPO/$f")" = "$size" ] || die "$f: not what the index says"
+		ok=$((ok + 1))
+	done < <(awk '/^Filename:/ { f = $2 } /^Size:/ { s = $2 } /^SHA256:/ { print f, s, $2 }' "$D/main/binary-arm64/Packages")
+	[ "$ok" = "$(find "$REPO/pool" -name '*.deb' | wc -l)" ] || die "pool/ holds packages the index does not list"
+	! grep -qx 'Package: a13-owner' "$D/main/binary-arm64/Packages" || die "a13-owner is in the repository: it is never published"
+	# Valid dates: the signature is not older than the newest package
+	echo "verified: $ok packages, signed by $(gpg --show-keys --with-colons "$ring" | awk -F: '$1 == "fpr" { print $10; exit }')"
+}
+
+cmd_stage() {
+	cmd_verify "$@"
+	local kr
+	kr=$(ls "$REPO"/pool/main/a/a13-archive-keyring/*.deb 2>/dev/null | sort -V | tail -1 || true)
+	if [ -n "$kr" ]; then
+		cp "$kr" "$REPO/a13-archive-keyring.deb"
+	else
+		echo "a13-repo: no a13-archive-keyring in the repository yet (a13-repo set-key, then build and update)" >&2
+	fi
+	touch "$REPO/.nojekyll"
+	cat > "$REPO/index.html" <<-EOF
+	<!doctype html>
+	<meta charset="utf-8">
+	<title>SM-A137F Ubuntu packages</title>
+	<p>The apt repository of <a href="$A13_GH_URL">$A13_GH_REPO</a>, Ubuntu on the
+	Samsung Galaxy A13 (SM-A137F). Phones installed from its releases have it
+	already (updates, Settings › Extras). By hand:</p>
+	<pre>curl -fLo /tmp/a13-archive-keyring.deb $URL/a13-archive-keyring.deb
+	sudo apt install /tmp/a13-archive-keyring.deb
+	sudo apt update</pre>
+	EOF
+	local list
+	list=$(awk '/^Package:/ { p = $2 } /^Version:/ { print "  " p " " $2 }' "$REPO/$B/Packages")
+	echo
+	echo "$list"
+	echo
+	echo "Staged in $REPO. Nothing was uploaded. To publish (after the phone test):"
+	echo
+	cat <<-EOF
+	  cd $REPO
+	  git init -q -b main 2>/dev/null || true
+	  git remote get-url origin >/dev/null 2>&1 || git remote add origin $REMOTE
+	  git checkout -q --orphan publish
+	  git add -A
+	  TZ=UTC git -c user.name=$A13_GH_NAME -c user.email=$A13_GH_EMAIL \\
+	      commit -qm "Packages" -m "\$(awk '/^Package:/ { p = \$2 } /^Version:/ { print p " " \$2 }' $B/Packages)"
+	  git branch -M main
+	  git push -f origin main          # GitHub Pages serves it at $URL
+	EOF
+}
+
+cmd_set_key() {
+	local key=${1:-}
+	check_key "$key"
+	gpg --export --armor --export-options export-minimal "$key" > "$KEYASC.new"
+	gpg --show-keys "$KEYASC.new" >/dev/null 2>&1 || die "export of $key failed"
+	mv "$KEYASC.new" "$KEYASC"
+	grep -q '^Enabled: yes$' "$SRCFILE" || die "${SRCFILE#"$ROOT"/} is not enabled"
+	echo "key $key in ${KEYASC#"$ROOT"/} (the release image's source: ${SRCFILE#"$ROOT"/}); commit it"
+}
+
+# Each feature's size on top of an image: apt resolves the metapackage
+# against the image's dpkg status (no install, nothing runs): the download
+# is the sum of the .debs apt would fetch, the disk the sum of their
+# Installed-Size. The chroot is the amd64 Ubuntu Base (native speed)
+# looking at arm64 indexes; our repository REPO is added for our packages.
+cmd_sizes() {
+	local status=${1:-} c=$WORK/chroot-amd64 out=${SIZES:-$ROOT/pkg/a13-features/sizes} f name
+	[ -f "$status" ] || die "sizes STATUS: the dpkg status file of the release image (ROOTFS/var/lib/dpkg/status)"
+	[ -f "$REPO/$B/Packages" ] || die "no repository in $REPO (a13-repo update)"
+	local feats
+	# NAME:PACKAGE of each feature (a13-feature-NAME, a13-lang-LL)
+	feats=$(for f in "$ROOT"/pkg/a13-features/features/*; do
+		case $f in *.*) continue ;; esac
+		echo "$(basename "$f"):$(sed -n 's/^Package: //p' "$f")"
+	done | tr '\n' ' ')
+	BIND="$(dirname "$(realpath "$status")"):/a13/statusdir $REPO:/a13/repo" \
+		"$ROOT/tools/a13-repo/chroot.sh" "$c" amd64 -- bash -euc '
+		A=(-o APT::Architecture=arm64 -o APT::Architectures::=arm64 -o Dir::State::status=/a13/status
+		   -o Dir::State::Lists=/a13/lists -o Dir::Cache=/a13/cache -o Debug::NoLocking=1)
+		mkdir -p /a13/lists/partial /a13/cache/archives/partial
+		cp "/a13/statusdir/'"$(basename "$status")"'" /a13/status
+		sed -i "s/^Components: main restricted$/Components: main restricted universe/; s/^URIs: .*/URIs: http:\/\/ports.ubuntu.com\/ubuntu-ports\//" \
+			/etc/apt/sources.list.d/ubuntu.sources
+		echo "deb [trusted=yes] file:/a13/repo resolute main" > /etc/apt/sources.list.d/a13.list
+		apt-get "${A[@]}" -qq update
+		for np in '"$feats"'; do
+			n=${np%%:*}
+			# a third party'"'"'s feature: its source package is part of the
+			# measure, its repository is not reachable from here
+			uris=$(apt-get "${A[@]}" -qq --print-uris install "${np#*:}" 2>/dev/null || true)
+			dl=$(awk "{ s += \$3 } END { printf \"%d\", s / 1000000 + 0.5 }" <<<"$uris")
+			pk=$(awk "{ print \$2 }" <<<"$uris" | sed "s/_.*//")
+			disk=0
+			for p in $pk; do
+				k=$(apt-cache "${A[@]}" show --no-all-versions "$p" 2>/dev/null | sed -n "s/^Installed-Size: //p" | head -1)
+				disk=$((disk + ${k:-0}))
+			done
+			if [ -z "$uris" ]; then echo "$n - - unresolved"; else echo "$n $dl $((disk / 1000)) $(date +%F)"; fi
+		done' > "$WORK/sizes.new"
+	{
+		# REUSE-IgnoreStart (the generated file's own licence line)
+		echo "# SPDX-License-Identifier: GPL-2.0-or-later"
+		# REUSE-IgnoreEnd
+		echo "# feature  download-MB  disk-MB  measured  (tools/a13-repo/a13-repo sizes,"
+		echo "# on top of the dpkg status of $(basename "$(dirname "$(dirname "$(dirname "$(dirname "$(realpath "$status")")")")")")"
+		grep -v ' unresolved$' "$WORK/sizes.new"
+	} > "$out"
+	grep ' unresolved$' "$WORK/sizes.new" | sed 's/^/a13-repo: not measured (dependencies not in reach): /' >&2 || true
+	cat "$out"
+}
+
+cmd_models() {
+	local dir=${1:-} id pkg file as bytes sum lic title url tag ok=1
+	[ -d "$dir" ] || die "models DIR: the directory holding the model files"
+	url=$(sed -n 's/^MODELS_URL=${MODELS_URL:-\(.*\)}$/\1/p' "$ROOT/pkg/a13-features/build.sh")
+	tag=${url##*/}
+	local files=()
+	if ! grep -qv '^[[:space:]]*\(#\|$\)' "$ROOT/pkg/a13-features/models.list"; then
+		echo "pkg/a13-features/models.list lists no model: nothing to upload."
+		return 0
+	fi
+	while read -r id pkg file as bytes sum lic title; do
+		[ -n "$id" ] && [ "${id:0:1}" != "#" ] || continue
+		if [ ! -f "$dir/$file" ]; then echo "$file: missing"; ok=0; continue; fi
+		[ "$(stat -c %s "$dir/$file")" = "$bytes" ] && [ "$(sha256sum < "$dir/$file" | cut -d' ' -f1)" = "$sum" ] ||
+			{ echo "$file: size or sha256 differ from models.list"; ok=0; continue; }
+		echo "$file: ok ($bytes bytes, $lic)"
+		files+=("$dir/$file")
+	done < "$ROOT/pkg/a13-features/models.list"
+	[ "$ok" = 1 ] || die "fix the files or models.list first"
+	echo
+	echo "Nothing was uploaded. To publish the models as assets of the release $tag:"
+	local gh=${url#https://github.com/}; gh=${gh%%/releases/*}
+	echo "  gh release create $tag --repo $gh --title \"Models\" \\"
+	echo "      --notes \"Models the phone downloads from Settings (pkg/a13-features/models.list).\""
+	printf '  gh release upload %s --repo %s' "$tag" "$gh"
+	printf ' %q' "${files[@]}"; echo
+}
+
+case ${1:-} in
+build) shift; cmd_build "$@" ;;
+update) shift; cmd_update "$@" ;;
+verify) shift; cmd_verify "$@" ;;
+stage) shift; cmd_stage "$@" ;;
+set-key) shift; cmd_set_key "$@" ;;
+sizes) shift; cmd_sizes "$@" ;;
+models) shift; cmd_models "$@" ;;
+*) usage ;;
+esac

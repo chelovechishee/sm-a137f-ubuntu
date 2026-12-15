@@ -1,0 +1,225 @@
+Description: the photo grid scrolls smoothly (no full redraw per scroll step)
+ The thumbnail grid (CheckerboardLayout in a GtkViewport) scrolled at 10-20
+ frames a second on the phone. Every change of the scroll position called
+ need_exposure(), which queued a redraw of the whole widget: GtkViewport's
+ pixel cache, which would otherwise move what is already drawn and draw only
+ the rows coming in, was thrown away on every step, so every frame repainted
+ every visible thumbnail. And every thumbnail paint converted its pixbuf into
+ a new cairo surface (gdk_cairo_set_source_pixbuf) and scaled it up 2x to the
+ screen's pixels with a bilinear filter.
+ .
+ - CheckerboardLayout: a scroll step updates the exposed items without a
+   redraw; draw() paints the items in the area being drawn (the pixel cache
+   asks for strips and its margins), not only the visible page. Items one page
+   above and below the visible page are exposed too, so their thumbnails load
+   ahead and the cache's margins are right; an item's new image is redrawn
+   when it is in that area.
+ - CheckerboardPage: the viewport's child (the stack) gets the grid's own
+   opaque background class (content-view), so the pixel cache is an opaque
+   surface: scrolling copies it instead of clearing and blending it.
+ - CheckerboardItem: the thumbnail is converted and scaled once into a cairo
+   surface of the screen's pixel size; painting it is a plain copy. It is made
+   again when the image or the scale changes, and dropped with the image. On a
+   scale 2 screen it is made from the larger thumbnail the shown one was
+   scaled from (Thumbnail's 360 px one, once the good-quality fetch is in), so
+   the grid is sharp instead of a 2x blow-up.
+ Measured on the PC (headless weston 540x1204 at scale 2, 3000 generated
+ photos, main-thread CPU per frame at 1500 px/s): 11.5 ms -> 1.2 ms (p50);
+ main-thread instructions per frame (callgrind, 25 px steps): 246 M -> 9 M.
+ No new strings.
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-11
+---
+diff --git a/src/CheckerboardItem.vala b/src/CheckerboardItem.vala
+index a8a5e63..e07ba8c 100644
+--- a/src/CheckerboardItem.vala
++++ b/src/CheckerboardItem.vala
+@@ -42,6 +42,11 @@ public abstract class CheckerboardItem : ThumbnailView {
+     private Gdk.Pixbuf pixbuf = null;
+     private Gdk.Pixbuf display_pixbuf = null;
+     private Gdk.Pixbuf brightened = null;
++    // a13: the shown thumbnail as a surface at the screen's pixel size (see a13_paint_cached)
++    private Cairo.ImageSurface? a13_surface = null;
++    private Gdk.Pixbuf? a13_surface_source = null;
++    private Gdk.Pixbuf? a13_surface_hires = null;
++    private double a13_surface_scale = 0;
+     private Dimensions pixbuf_dim = Dimensions();
+     private int col = -1;
+     private int row = -1;
+@@ -363,6 +368,9 @@ public abstract class CheckerboardItem : ThumbnailView {
+         
+         pixbuf = null;
+         display_pixbuf = null;
++        a13_surface = null;
++        a13_surface_source = null;
++        a13_surface_hires = null;
+         pixbuf_dim = dim;
+         
+         recalc_size("clear_image");
+@@ -489,7 +497,65 @@ public abstract class CheckerboardItem : ThumbnailView {
+     }
+ 
+     protected virtual void paint_image(Cairo.Context ctx, Gdk.Pixbuf pixbuf, Gdk.Point origin) {
+-        paint_pixmap_with_background(ctx, pixbuf, origin.x, origin.y);
++        if (!pixbuf.get_has_alpha())
++            a13_paint_cached(ctx, pixbuf, origin);
++        else
++            paint_pixmap_with_background(ctx, pixbuf, origin.x, origin.y);
++    }
++
++    // a13: a larger image of the same thumbnail (the one it was scaled down from), if the
++    // subclass keeps one: on a scale 2 screen the surface is made from it, sharp, instead of
++    // scaling the small one up
++    protected virtual Gdk.Pixbuf? a13_get_hires_source() {
++        return null;
++    }
++
++    // a13: Gdk.cairo_set_source_pixbuf on every draw converted the pixbuf into a new cairo
++    // surface and cairo scaled it up to the screen's pixels (scale 2 on the phone), for every
++    // thumbnail in every frame of a scroll. The thumbnail is now converted and scaled once
++    // (same filter, same look) into a surface with the screen's pixel size; drawing it is a
++    // plain pixel copy. It is made again when the image or the scale changes and dropped
++    // with the image (clear_image: the item left the exposed area).
++    private void a13_paint_cached(Cairo.Context ctx, Gdk.Pixbuf pixbuf, Gdk.Point origin) {
++        double sx, sy;
++        ctx.get_target().get_device_scale(out sx, out sy);
++        Cairo.Matrix m = ctx.get_matrix();
++        double scale = sx * m.xx;
++        if (scale < 1.0 || scale > 4.0 || m.xy != 0.0 || m.yx != 0.0 || m.yy != m.xx) {
++            // rotated or unusual: the old way
++            paint_pixmap_with_background(ctx, pixbuf, origin.x, origin.y);
++            return;
++        }
++
++        int w = (int) Math.ceil(pixbuf.width * scale);
++        int h = (int) Math.ceil(pixbuf.height * scale);
++        // the larger image only for the plain thumbnail (not a brightened copy) and only if
++        // it is at least as large as the surface
++        Gdk.Pixbuf? hires = (pixbuf == this.pixbuf && scale > 1.0) ? a13_get_hires_source() : null;
++        if (hires != null && (hires.get_has_alpha() || hires.width < w || hires.height < h))
++            hires = null;
++
++        if (a13_surface == null || a13_surface_source != pixbuf || a13_surface_hires != hires
++            || a13_surface_scale != scale) {
++            Gdk.Pixbuf src = (hires != null) ? hires : pixbuf;
++            var surface = new Cairo.ImageSurface(Cairo.Format.RGB24, w, h);
++            var cr = new Cairo.Context(surface);
++            cr.scale((double) w / src.width, (double) h / src.height);
++            Gdk.cairo_set_source_pixbuf(cr, src, 0, 0);
++            cr.get_source().set_extend(Cairo.Extend.PAD);
++            cr.set_operator(Cairo.Operator.SOURCE);
++            cr.paint();
++            surface.flush();
++            surface.set_device_scale(scale, scale);
++            a13_surface = surface;
++            a13_surface_source = pixbuf;
++            a13_surface_hires = hires;
++            a13_surface_scale = scale;
++        }
++
++        ctx.set_source_surface(a13_surface, origin.x, origin.y);
++        ctx.rectangle(origin.x, origin.y, pixbuf.width, pixbuf.height);
++        ctx.fill();
+     }
+ 
+     private int get_selection_border_width(int scale) {
+diff --git a/src/CheckerboardLayout.vala b/src/CheckerboardLayout.vala
+index 3ad23d8..1c81dab 100644
+--- a/src/CheckerboardLayout.vala
++++ b/src/CheckerboardLayout.vala
+@@ -181,7 +181,13 @@ public class CheckerboardLayout : Gtk.DrawingArea {
+     
+     private void on_viewport_shifted() {
+         update_visible_page();
+-        need_exposure("on_viewport_shift");
++        // a13: no redraw of the whole grid on every scroll step: GtkViewport's pixel cache
++        // moves what is drawn and draws only the rows coming in; the items coming near the
++        // page are exposed here (their thumbnails load ahead of the page)
++        if (is_in_view)
++            expose_items("on_viewport_shift");
++        else
++            exposure_dirty = true;
+ 
+         clear_anchor();
+     }
+@@ -329,6 +335,15 @@ public class CheckerboardLayout : Gtk.DrawingArea {
+         queue_draw();
+     }
+     
++    // a13: items this far above and below the visible page are exposed too (one page each
++    // way), so the pixel cache's margins and the next rows have their thumbnails in time
++    private Gdk.Rectangle a13_expose_area() {
++        Gdk.Rectangle area = visible_page;
++        area.y -= visible_page.height;
++        area.height += 2 * visible_page.height;
++        return area;
++    }
++
+     private void update_visible_page() {
+         if (hadjustment != null && vadjustment != null)
+             visible_page = get_adjustment_page(hadjustment, vadjustment);
+@@ -675,7 +690,7 @@ public class CheckerboardLayout : Gtk.DrawingArea {
+         
+         view.freeze_notifications();
+         
+-        Gee.List<CheckerboardItem> items = get_visible_items();
++        Gee.List<CheckerboardItem> items = intersection(a13_expose_area());
+         foreach (CheckerboardItem item in items) {
+             new_exposed_items.add(item);
+ 
+@@ -1052,7 +1067,7 @@ public class CheckerboardLayout : Gtk.DrawingArea {
+             
+             // only mark area as dirty if visible in viewport
+             Gdk.Rectangle intersection = Gdk.Rectangle();
+-            if (!visible_page.intersect(item.allocation, out intersection))
++            if (!a13_expose_area().intersect(item.allocation, out intersection))
+                 continue;
+             
+             // grow the dirty area
+@@ -1122,8 +1137,12 @@ public class CheckerboardLayout : Gtk.DrawingArea {
+         if (exposure_dirty)
+             expose_items("draw");
+ 
+-        // have all items in the exposed area paint themselves
+-        foreach (CheckerboardItem item in intersection(visible_page)) {
++        // have all items in the exposed area paint themselves (a13: the area being drawn,
++        // which the pixel cache makes larger than the page or only a strip of it)
++        Gdk.Rectangle clip;
++        if (!Gdk.cairo_get_clip_rectangle(ctx, out clip))
++            clip = visible_page;
++        foreach (CheckerboardItem item in intersection(clip)) {
+             item.paint(get_style_context(), ctx, bg_color, item.is_selected() ? selected_color : unselected_color,
+                 border_color, focus_color);
+         }
+diff --git a/src/CheckerboardPage.vala b/src/CheckerboardPage.vala
+index 5907689..497af1e 100644
+--- a/src/CheckerboardPage.vala
++++ b/src/CheckerboardPage.vala
+@@ -62,6 +62,9 @@ public abstract class CheckerboardPage : Page {
+ 
+         viewport.set_border_width(0);
+         viewport.set_shadow_type(Gtk.ShadowType.NONE);
++        // a13: the grid's own (opaque) background on the viewport's child makes GTK's pixel
++        // cache an opaque surface: scrolling copies it instead of clearing and blending it
++        stack.get_style_context().add_class("content-view");
+ 
+         viewport.add(stack);
+ 
+diff --git a/src/Thumbnail.vala b/src/Thumbnail.vala
+index 54fe361..38e59b6 100644
+--- a/src/Thumbnail.vala
++++ b/src/Thumbnail.vala
+@@ -365,6 +365,12 @@ public class Thumbnail : MediaSourceItem {
+             unscaled_pixbuf = unscaled;
+     }
+     
++    // a13: the thumbnail this one was scaled down from (the 360 px one once the good
++    // quality fetch is in): CheckerboardItem makes the scale 2 surface from it
++    protected override Gdk.Pixbuf? a13_get_hires_source() {
++        return unscaled_pixbuf;
++    }
++
+     public override void exposed() {
+         exposure = true;
+         

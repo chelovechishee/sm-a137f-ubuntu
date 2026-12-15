@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for the strings of the A13 port's patches to GNOME Clocks (pkg/gnome-clocks/*.patch),
+# and our wording where it differs from upstream's ru.po. The build
+# (pkg/a13-deb.sh) merges this file into the source's po/ru.po before
+# building, ours first (msgcat --use-first), so these entries win.
+msgid ""
+msgstr ""
+"Project-Id-Version: gnome-clocks a13\n"
+"PO-Revision-Date: 2026-12-11 09:00+0000\n"
+"Last-Translator: A13 port\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#. Translators: Tooltip for the + button
+msgid "New Alarm"
+msgstr "Новый будильник"
+
+msgid "_Cancel"
+msgstr "_Отмена"
+
+#, c-format
+msgid "Alarm set for %s from now"
+msgstr "Будильник через %s"
+
+#. Translators: This is used in the repeat toggle for Monday
+msgctxt "Alarm|Repeat-On|Monday"
+msgid "M"
+msgstr "Пн"
+
+#. Translators: This is used in the repeat toggle for Tuesday
+msgctxt "Alarm|Repeat-On|Tuesday"
+msgid "T"
+msgstr "Вт"
+
+#. Translators: This is used in the repeat toggle for Wednesday
+msgctxt "Alarm|Repeat-On|Wednesday"
+msgid "W"
+msgstr "Ср"
+
+#. Translators: This is used in the repeat toggle for Thursday
+msgctxt "Alarm|Repeat-On|Thursday"
+msgid "T"
+msgstr "Чт"
+
+#. Translators: This is used in the repeat toggle for Friday
+msgctxt "Alarm|Repeat-On|Friday"
+msgid "F"
+msgstr "Пт"
+
+#. Translators: This is used in the repeat toggle for Saturday
+msgctxt "Alarm|Repeat-On|Saturday"
+msgid "S"
+msgstr "Сб"
+
+#. Translators: This is used in the repeat toggle for Sunday
+msgctxt "Alarm|Repeat-On|Sunday"
+msgid "S"
+msgstr "Вс"
+
+#. a13: the toast after an alarm is set less than an hour ahead
+#, c-format
+msgid "Alarm set for %lu minute from now"
+msgid_plural "Alarm set for %lu minutes from now"
+msgstr[0] "Будильник через %lu минуту"
+msgstr[1] "Будильник через %lu минуты"
+msgstr[2] "Будильник через %lu минут"
+
+#. a13: the reason of the sleep inhibitor while a timer runs
+#. (clocks-a13-timer-holds-sleep.patch)
+msgid "Timer"
+msgstr "Таймер"

@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-chrome-zoom [PERCENT] [PROFILE_DIR]: set Chrome's default page zoom in
+# a profile (default 125 %, the GNOME text scaling; the window is 540 CSS px
+# at 100 %, so 125 % gives pages 432 px and 133 % gives 406 px). Run it as
+# the user, with Chrome closed. The Chrome wrapper runs it by itself when
+# "zoom=" in /etc/a13/chrome-flags.conf changes.
+# Chrome's zoom level is log base 1.2 of the factor; "x" is the default
+# storage partition. Chrome's own pages (chrome://settings, history,
+# downloads...) get a per-host zoom of 100 %: they are laid out for the
+# window's 540 CSS px and at 125 % chrome://settings ran off the screen
+# sideways (D4#9). A per-host zoom already there (the New Tab Page's of
+# a13-chrome-ntp-zoom, or one the person picked) is left as it is.
+import json, math, os, sys, subprocess, time
+a = sys.argv[1:]
+pct = 125.0
+if a and a[0].replace('.', '', 1).isdigit():
+    pct = float(a.pop(0))
+if not 25 <= pct <= 500:
+    sys.exit('zoom %g %% is out of range' % pct)
+p = a[0] if a else os.path.expanduser('~/.config/google-chrome/Default')
+if subprocess.run(['pgrep', '-u', str(os.getuid()), '-x', 'chrome'], capture_output=True).returncode == 0:
+    sys.exit('Chrome is running; close it first')
+f = os.path.join(p, 'Preferences')
+os.makedirs(p, mode=0o700, exist_ok=True)
+d = json.load(open(f)) if os.path.exists(f) else {}
+d.setdefault('partition', {}).setdefault('default_zoom_level', {})['x'] = math.log(pct / 100) / math.log(1.2)
+hosts = d['partition'].setdefault('per_host_zoom_levels', {}).setdefault('x', {})
+now = str(int((time.time() + 11644473600) * 1e6))
+for h in ('settings', 'history', 'downloads', 'bookmarks', 'extensions', 'password-manager',
+          'management', 'flags', 'help', 'new-tab-page', 'newtab'):
+    hosts.setdefault(h, {'last_modified': now, 'zoom_level': 0.0})
+t = f + '.a13tmp'
+with open(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as o:
+    json.dump(d, o, separators=(',', ':'))
+os.replace(t, f)
+print('default zoom %g %%' % pct)

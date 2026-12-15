@@ -1,0 +1,205 @@
+Description: Clocks for the SM-A137F: alarms ring with Clocks closed
+ Clocks 50 rings an alarm only while its window exists: the alarms are
+ loaded, ticked and rung by the window, and Clocks ends when its window is
+ closed. Two changes:
+ .
+  - the action app.background makes the window without showing it (an
+    existing window stays as it is). The phone's a13-alarm-wake (a user
+    service) activates it shortly before each alarm, so the alarm rings
+    (its notification with «Остановить»/«Отложить», the sound) though
+    nobody opened Clocks;
+  - closed while an alarm rings, is snoozed or is due within 3 minutes, or
+    while a timer or the stopwatch runs, the window is only hidden, and
+    Clocks keeps running for them; opening Clocks shows that window again.
+    A hidden window with nothing of that left goes away at the next clock
+    tick (each minute), and Clocks ends as before;
+  - a new time zone: an alarm rings at its hour and minute in it. Clocks
+    kept the instant worked out in the old zone (ring_time, with the old
+    offset), so a 7:00 alarm rang at 8:00 after a move one hour west; a
+    ready alarm whose ring_time is its own hour and minute in another
+    offset (not a snooze) is worked out again when Clocks reads its alarms
+    and when the zone changes while it runs.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-08
+
+diff -ruN gnome-clocks.base/src/alarm-face.vala gnome-clocks/src/alarm-face.vala
+--- gnome-clocks.base/src/alarm-face.vala	2026-12-08 15:30:57.713685030 +0000
++++ gnome-clocks/src/alarm-face.vala	2026-12-08 15:34:04.428749147 +0000
+@@ -107,6 +107,11 @@
+ 
+         reset_view ();
+ 
++        // a new time zone: the alarms ring at their hour in it
++        Utils.WallClock.get_default ().notify["timezone"].connect (() => {
++            alarms.foreach ((i) => ((Item) i).follow_zone ());
++        });
++
+         // Start ticking...
+         Utils.WallClock.get_default ().tick.connect (() => {
+             alarms.foreach ((i) => {
+@@ -124,6 +129,20 @@
+ 
+     internal signal void ring (Item item);
+ 
++    // An alarm rings, is snoozed or rings within BUSY_AHEAD minutes: Clocks
++    // must keep running for it (Window.keeps_running)
++    private const int BUSY_AHEAD = 3;
++
++    public bool busy () {
++        var soon = Utils.WallClock.get_default ().date_time.add_minutes (BUSY_AHEAD);
++        var found = alarms.find ((i) => {
++            var a = (Item) i;
++            return a.state == Item.State.RINGING || a.state == Item.State.SNOOZING ||
++                   (a.ring_time != null && ((!) a.ring_time).compare (soon) <= 0);
++        });
++        return found != null;
++    }
++
+     private void connect_item (Item item) {
+         item.notify["time"].connect (() => {
+             sorted_alarms.sorter.changed (DIFFERENT);
+@@ -133,7 +152,10 @@
+     private void load () {
+         alarms.deserialize (settings.get_value ("alarms"), Item.deserialize);
+ 
+-        alarms.foreach (item => connect_item ((Item) item));
++        alarms.foreach (item => {
++            connect_item ((Item) item);
++            ((Item) item).follow_zone ();
++        });
+     }
+ 
+     private void save () {
+diff -ruN gnome-clocks.base/src/alarm-item.vala gnome-clocks/src/alarm-item.vala
+--- gnome-clocks.base/src/alarm-item.vala	2026-03-11 19:57:07.000000000 +0000
++++ gnome-clocks/src/alarm-item.vala	2026-12-08 15:34:04.428869036 +0000
+@@ -208,9 +208,33 @@
+         state = State.READY;
+     }
+ 
++    /*
++     * A new time zone (a trip, the network's time): the alarm rings at its
++     * hour and minute in it, not at the instant worked out in the old one.
++     * ring_time keeps the old zone's offset (also in the settings): when
++     * that is not the offset of the zone now, the alarm is ready and
++     * ring_time is its own hour and minute there (not a snooze), the next
++     * ring is worked out again. Called when Clocks reads its alarms and
++     * when the zone changes while it runs.
++     */
++    public void follow_zone () {
++        if (ring_time == null || state != State.READY) {
++            return;
++        }
++        var rt = (!) ring_time;
++        var zone = Utils.WallClock.get_default ().timezone;
++        if (rt.get_utc_offset () == rt.to_timezone (zone).get_utc_offset () ||
++            rt.get_hour () != time.hour || rt.get_minute () != time.minute ||
++            rt.compare (new GLib.DateTime.now (zone)) <= 0) {
++            return;
++        }
++        ring_time = next_ring_time ();
++    }
++
+     private GLib.DateTime next_ring_time () {
+         var wallclock = Utils.WallClock.get_default ();
+-        var now = wallclock.date_time;
++        // (the date in the zone of now, also just after it changed)
++        var now = wallclock.date_time.to_timezone (wallclock.timezone);
+         var dt = new GLib.DateTime (wallclock.timezone,
+                                     now.get_year (),
+                                     now.get_month (),
+diff -ruN gnome-clocks.base/src/application.vala gnome-clocks/src/application.vala
+--- gnome-clocks.base/src/application.vala	2026-03-11 19:57:07.000000000 +0000
++++ gnome-clocks/src/application.vala	2026-12-08 15:32:07.371477870 +0000
+@@ -28,6 +28,7 @@
+         { "stop-alarm", null, "s" },
+         { "snooze-alarm", null, "s" },
+         { "quit", on_quit_activate },
++        { "background", on_background_activate },
+         { "add-location", on_add_location_activate, "v" }
+     };
+ 
+@@ -123,6 +124,27 @@
+         return -1;
+     }
+ 
++    /*
++     * Clocks in the background, without a window on screen. The alarms
++     * live in the window (it loads them, ticks them and rings them), so
++     * the window is made but not shown; an existing window stays as it
++     * is. The phone's a13-alarm-wake asks for this shortly before an
++     * alarm (gapplication action org.gnome.clocks background). The hidden
++     * window goes away by itself when nothing needs it any more
++     * (Window.keeps_running), and Clocks then ends.
++     */
++    void on_background_activate () {
++        ensure_window ();
++    }
++
++    // a window that went away (also the hidden one) is not shown again
++    public override void window_removed (Gtk.Window removed) {
++        if (removed == window) {
++            window = null;
++        }
++        base.window_removed (removed);
++    }
++
+     public void on_add_location_activate (GLib.SimpleAction action, GLib.Variant? parameter) {
+         if (parameter == null) {
+             return;
+diff -ruN gnome-clocks.base/src/window.vala gnome-clocks/src/window.vala
+--- gnome-clocks.base/src/window.vala	2026-03-11 19:57:07.000000000 +0000
++++ gnome-clocks/src/window.vala	2026-12-08 15:31:56.003807906 +0000
+@@ -117,6 +117,16 @@
+         // Immediately check if we need to notify the user about alarms
+         Utils.WallClock.get_default ().tick ();
+ 
++        // Hidden and not needed any more: Clocks ends (see keeps_running;
++        // connected after the first tick above, as a new window is not
++        // shown yet)
++        idle_check = Utils.WallClock.get_default ().tick.connect (() => {
++            if (!get_visible () && !keeps_running ()) {
++                stop_idle_check ();
++                destroy ();
++            }
++        });
++
+         stopwatch.notify["state"].connect ((w) => {
+             var stopwatch_stack_page = stack.get_page (stopwatch);
+             stopwatch_stack_page.needs_attention = (stopwatch.state == Stopwatch.Face.State.RUNNING);
+@@ -151,8 +161,34 @@
+         world.add_location (location);
+     }
+ 
++    /*
++     * Closed while an alarm rings, is snoozed or is due within minutes, or
++     * while a timer or the stopwatch runs, the window is only hidden: they
++     * all count in this window, and Clocks would end with it. Opening
++     * Clocks again shows the same window; hidden and with nothing of that
++     * left (checked at each clock tick), it goes away and Clocks ends.
++     */
++    public bool keeps_running () {
++        return alarm.busy () || timer.is_running ||
++               stopwatch.state == Stopwatch.Face.State.RUNNING;
++    }
++
++    private ulong idle_check = 0;
++
++    private void stop_idle_check () {
++        if (idle_check != 0) {
++            Utils.WallClock.get_default ().disconnect (idle_check);
++            idle_check = 0;
++        }
++    }
++
+     public override bool close_request () {
+         save_window_state ();
++        if (keeps_running ()) {
++            set_visible (false);
++            return true;
++        }
++        stop_idle_check ();
+         return base.close_request ();
+     }
+ 

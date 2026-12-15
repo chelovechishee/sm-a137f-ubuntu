@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# systemd-sleep hook ($1 = pre|post, $2 = suspend|...): a low battery in
+# sleep, when the fuel gauge's own low-voltage alert does not wake the phone.
+#
+# Normally the gauge driver arms a 3.40 V alert before each sleep; that
+# alert wakes the phone and the kernel powers it off once the battery is
+# empty. If the alert is not armed (not set up, the interrupt line was
+# turned off, or the voltage is already near it), this hook sets the RTC:
+# at 15 % or less on the battery a wake in 30 min, at 5 % or less in 10 min.
+# On that wake: at 3 % or less, still on the battery, an orderly power-off;
+# otherwise back to sleep after 5 s, through a timer (never from inside
+# this hook, which systemd-sleep waits for).
+#
+# Any other RTC alarm is kept: an earlier one is left as it is, a later one
+# is put back after this hook's wake.
+BAT=/sys/class/power_supply/sm5714-battery
+CHG=/sys/class/power_supply/sm5714-charger
+RTC=/sys/class/rtc/rtc0/wakealarm
+GAUGE=/sys/kernel/debug/3-0071/state
+STATE=/run/a13-battery-wake
+
+log() { logger -t a13-battery "$*"; }
+
+[ "$2" = suspend ] || exit 0
+[ -r "$BAT/capacity" ] && [ -w "$RTC" ] || exit 0
+
+on_battery() {
+	[ "$(cat "$CHG/online" 2>/dev/null)" != 1 ] &&
+		[ "$(cat "$BAT/status" 2>/dev/null)" = Discharging ]
+}
+
+case "$1" in
+pre)
+	rm -f "$STATE"
+	on_battery || exit 0
+	cap=$(cat "$BAT/capacity") || exit 0
+	if [ "$cap" -le 5 ]; then
+		delay=600
+	elif [ "$cap" -le 15 ]; then
+		delay=1800
+	else
+		exit 0
+	fi
+	# the gauge's alert is armed and its line on: it will wake the phone
+	if [ -r "$GAUGE" ] && grep -q 'armed: 1' "$GAUGE" &&
+		! grep -q 'off now' "$GAUGE"; then
+		exit 0
+	fi
+	now=$(date +%s)
+	at=$((now + delay))
+	old=$(cat "$RTC")
+	if [ -n "$old" ] && [ "$old" -le "$at" ]; then
+		exit 0
+	fi
+	echo 0 > "$RTC" && echo "$at" > "$RTC" || exit 0
+	echo "$at ${old:-0}" > "$STATE"
+	log "battery at $cap %, no low-voltage alert: a wake in $((delay / 60)) min"
+	;;
+post)
+	[ -r "$STATE" ] || exit 0
+	read -r at old < "$STATE"
+	rm -f "$STATE"
+	now=$(date +%s)
+	[ "$(cat "$RTC")" = "$at" ] && echo 0 > "$RTC"
+	[ "${old:-0}" -gt "$now" ] && echo "$old" > "$RTC"
+	# woken by something else (the power key, a call): nothing to do
+	[ "$now" -ge $((at - 2)) ] || exit 0
+	cap=$(cat "$BAT/capacity") || exit 0
+	if on_battery && [ "$cap" -le 3 ]; then
+		log "battery at $cap % after the wake: power-off"
+		systemctl --no-block poweroff
+	elif [ -n "$A13_SLEEPD" ]; then
+		# a13-sleepd ran this hook: it puts the phone back to sleep itself
+		log "battery at $cap % after the wake: back to sleep (a13-sleepd)"
+	else
+		log "battery at $cap % after the wake: back to sleep"
+		systemd-run --quiet --on-active=5s /usr/bin/systemctl suspend
+	fi
+	;;
+esac
+exit 0

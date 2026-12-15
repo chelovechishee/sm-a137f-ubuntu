@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Compass
+Name[ru]=Компас
+Comment=Which way the phone points
+Comment[ru]=Куда смотрит телефон: стороны света
+Exec=/usr/bin/python3 -I /usr/lib/a13-compass/compass-app.py
+Icon=org.a13.Compass
+Terminal=false
+Categories=Utility;
+Keywords=compass;north;heading;direction;
+Keywords[ru]=compass;north;heading;компас;север;направление;стороны света;
+StartupNotify=true

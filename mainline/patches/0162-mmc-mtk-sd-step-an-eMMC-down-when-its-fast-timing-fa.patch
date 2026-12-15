@@ -1,0 +1,251 @@
+From 899c7fce8e0f2884fe966a59234e41bdc7067b07 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 18:57:19 +0000
+Subject: [PATCH 162/174] mmc: mtk-sd: step an eMMC down when its fast timing
+ fails
+
+A board whose HS200 or HS400 does not hold now ends up slower instead of
+without its eMMC: a failed first tuning (at the card's initialisation, a
+reset or a resume), a first tuning whose passing window is under 8 delay
+cells, or a failed data strobe tuning takes the host one timing down,
+HS400 to HS200, HS200 to High Speed. The core tries the card again at
+its next identification frequency and comes up in the slower timing.
+Ten CRC errors or data timeouts of block reads and writes in HS200 or
+HS400 do the same at the card's next power-up (the core's recovery
+reset, a resume, a restart). Each such error is logged, and so is each
+first tuning's window, which the driver only showed in debug messages
+before.
+
+mtk_sd.max_timing=hs or =hs200 on the command line limits the timing
+from the start, whatever the device tree allows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mmc/host/mtk-sd.c | 143 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 142 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index 5b160fdad..49aa1deae 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -519,6 +519,9 @@ struct msdc_host {
+ 	bool internal_cd;	/* Use internal card-detect logic */
+ 	bool cqhci;		/* support eMMC hw cmdq */
+ 	bool hsq_en;		/* Host Software Queue is enabled */
++	u8 tune_window;		/* passing delay cells of the last tuning */
++	unsigned int bus_errors; /* in HS200/HS400, outside tuning */
++	bool step_down;		/* one timing slower at the next power-up */
+ 	struct msdc_save_para save_para; /* used when gate HCLK */
+ 	struct msdc_tune_para def_tune_para; /* default tune setting */
+ 	struct msdc_tune_para saved_tune_para; /* tune result of CMD21/CMD19 */
+@@ -732,6 +735,103 @@ static const struct of_device_id msdc_of_ids[] = {
+ };
+ MODULE_DEVICE_TABLE(of, msdc_of_ids);
+ 
++/*
++ * The fastest timing an eMMC may get, whatever the device tree allows:
++ * mtk_sd.max_timing=hs keeps it in High Speed (52 MHz), =hs200 allows
++ * HS200 but not HS400. Read when a host probes.
++ */
++static char max_timing[8];
++module_param_string(max_timing, max_timing, sizeof(max_timing), 0644);
++MODULE_PARM_DESC(max_timing, "fastest eMMC timing: hs or hs200 (default: the device tree's)");
++
++/*
++ * The narrowest window of passing delay cells a card's first tuning
++ * accepts, in HS200 and for HS400's data strobe: a narrower one leaves
++ * too little margin, and the card steps down as after a failed tuning.
++ */
++#define MSDC_MIN_WINDOW		8
++
++/* bus errors in HS200/HS400 after which the card steps down */
++#define MSDC_STEP_DOWN_ERRORS	10
++
++#define MSDC_CAPS2_HS400	(MMC_CAP2_HS400 | MMC_CAP2_HS400_ES)
++
++static void msdc_limit_timing(struct msdc_host *host)
++{
++	struct mmc_host *mmc = mmc_from_priv(host);
++	u32 caps2 = mmc->caps2;
++
++	if (sysfs_streq(max_timing, "hs")) {
++		mmc->caps2 &= ~(MSDC_CAPS2_HS400 | MMC_CAP2_HS200);
++		mmc->caps &= ~(MMC_CAP_1_8V_DDR | MMC_CAP_3_3V_DDR);
++	} else if (sysfs_streq(max_timing, "hs200")) {
++		mmc->caps2 &= ~MSDC_CAPS2_HS400;
++	}
++	if (mmc->caps2 != caps2)
++		dev_info(host->dev, "max_timing=%s\n", max_timing);
++}
++
++/*
++ * One timing slower for the eMMC: HS200 instead of HS400, High Speed
++ * instead of HS200. It takes effect at the card's next initialisation:
++ * after a failed one, the core's next attempt (it tries each of its
++ * identification frequencies in turn); otherwise a reset or a resume.
++ * Called with the host claimed.
++ */
++static void msdc_step_down(struct msdc_host *host, const char *why)
++{
++	struct mmc_host *mmc = mmc_from_priv(host);
++	struct mmc_card *card = mmc->card;
++
++	host->step_down = false;
++	host->bus_errors = 0;
++	if (mmc->caps2 & MSDC_CAPS2_HS400) {
++		mmc->caps2 &= ~MSDC_CAPS2_HS400;
++		host->hs400_mode = false;
++		if (card)
++			card->mmc_avail_type &= ~(EXT_CSD_CARD_TYPE_HS400 |
++						  EXT_CSD_CARD_TYPE_HS400ES);
++		dev_warn(host->dev, "%s: HS200 from now on\n", why);
++	} else if (mmc->caps2 & MMC_CAP2_HS200) {
++		mmc->caps2 &= ~MMC_CAP2_HS200;
++		mmc->caps &= ~(MMC_CAP_1_8V_DDR | MMC_CAP_3_3V_DDR);
++		if (card)
++			card->mmc_avail_type &= ~(EXT_CSD_CARD_TYPE_HS200 |
++						  EXT_CSD_CARD_TYPE_DDR_52);
++		dev_warn(host->dev, "%s: High Speed from now on\n", why);
++	}
++}
++
++/*
++ * A CRC error or a data timeout of a block read or write. A sound bus has
++ * none in HS200 or HS400; after MSDC_STEP_DOWN_ERRORS of them the card
++ * steps down at its next power-up (the core's recovery resets it after
++ * errors it could not mend; a resume or a restart does too). The status
++ * and switch commands of a timing change are left out: before the tuning
++ * that follows them, the core expects CRC errors now and then.
++ */
++static void msdc_bus_error(struct msdc_host *host, u32 opcode, int error)
++{
++	if (host->timing != MMC_TIMING_MMC_HS200 &&
++	    host->timing != MMC_TIMING_MMC_HS400)
++		return;
++	if (host->hs400_tuning ||
++	    (opcode != MMC_READ_SINGLE_BLOCK && opcode != MMC_READ_MULTIPLE_BLOCK &&
++	     opcode != MMC_WRITE_BLOCK && opcode != MMC_WRITE_MULTIPLE_BLOCK))
++		return;
++
++	host->bus_errors++;
++	dev_warn_ratelimited(host->dev, "CMD%u: %s in %s, %u so far\n", opcode,
++			     error == -EILSEQ ? "CRC error" : "timeout",
++			     host->timing == MMC_TIMING_MMC_HS400 ? "HS400" : "HS200",
++			     host->bus_errors);
++	if (host->bus_errors == MSDC_STEP_DOWN_ERRORS) {
++		host->step_down = true;
++		dev_warn(host->dev, "%u bus errors: one timing slower from the next power-up\n",
++			 host->bus_errors);
++	}
++}
++
+ static void sdr_set_bits(void __iomem *reg, u32 bs)
+ {
+ 	u32 val = readl(reg);
+@@ -1418,6 +1518,8 @@ static bool msdc_cmd_done(struct msdc_host *host, int events,
+ 				"%s: cmd=%d arg=%08X; rsp %08X; cmd_error=%d\n",
+ 				__func__, cmd->opcode, cmd->arg, rsp[0],
+ 				cmd->error);
++	if (cmd->error == -EILSEQ)
++		msdc_bus_error(host, cmd->opcode, cmd->error);
+ 
+ 	msdc_cmd_next(host, mrq, cmd);
+ 	return true;
+@@ -1626,6 +1728,8 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
+ 				data->error = -ETIMEDOUT;
+ 			else if (events & MSDC_INT_DATCRCERR)
+ 				data->error = -EILSEQ;
++			if (data->error)
++				msdc_bus_error(host, mrq->cmd->opcode, data->error);
+ 
+ 			dev_dbg(host->dev, "%s: cmd=%d; blocks=%d",
+ 				__func__, mrq->cmd->opcode, data->blocks);
+@@ -2148,6 +2252,8 @@ static void msdc_ops_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
+ 	/* Suspend/Resume will do power off/on */
+ 	switch (ios->power_mode) {
+ 	case MMC_POWER_UP:
++		if (host->step_down)
++			msdc_step_down(host, "bus errors");
+ 		if (!IS_ERR(mmc->supply.vmmc)) {
+ 			msdc_init_hw(host);
+ 			ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc,
+@@ -2560,12 +2666,13 @@ static int msdc_tune_together(struct mmc_host *mmc, u32 opcode)
+ 
+ 	msdc_set_cmd_delay(host, final_delay);
+ 	msdc_set_data_delay(host, final_delay);
++	host->tune_window = final_maxlen;
+ 
+ 	dev_dbg(host->dev, "Final pad delay: %x\n", final_delay);
+ 	return final_delay == 0xff ? -EIO : 0;
+ }
+ 
+-static int msdc_execute_tuning(struct mmc_host *mmc, u32 opcode)
++static int msdc_tune(struct mmc_host *mmc, u32 opcode)
+ {
+ 	struct msdc_host *host = mmc_priv(mmc);
+ 	int ret;
+@@ -2607,6 +2714,32 @@ static int msdc_execute_tuning(struct mmc_host *mmc, u32 opcode)
+ 	return ret;
+ }
+ 
++/*
++ * A card's first tuning (at its initialisation, a reset or a resume)
++ * must pass with a window of MSDC_MIN_WINDOW cells; when it does not,
++ * the card steps down. Later re-tunings keep the driver's own rule.
++ */
++static int msdc_execute_tuning(struct mmc_host *mmc, u32 opcode)
++{
++	struct msdc_host *host = mmc_priv(mmc);
++	int ret;
++
++	host->tune_window = U8_MAX;	/* not measured */
++	ret = msdc_tune(mmc, opcode);
++	if (!mmc->doing_init_tune)
++		return ret;
++
++	if (host->tune_window != U8_MAX)
++		dev_info(host->dev, "CMD%u tuning%s: %u of %u delay cells pass\n",
++			 opcode, host->hs400_mode ? " for HS400" : "",
++			 host->tune_window, host->tuning_step);
++	if (!ret && host->tune_window < MSDC_MIN_WINDOW)
++		ret = -EIO;
++	if (ret)
++		msdc_step_down(host, "tuning failed");
++	return ret;
++}
++
+ static int msdc_prepare_hs400_tuning(struct mmc_host *mmc, struct mmc_ios *ios)
+ {
+ 	struct msdc_host *host = mmc_priv(mmc);
+@@ -2674,6 +2807,12 @@ static int msdc_execute_hs400_tuning(struct mmc_host *mmc, struct mmc_card *card
+ 		dev_err(host->dev, "Failed to get DLY1 delay!\n");
+ 		goto fail;
+ 	}
++	if (mmc->doing_init_tune) {
++		dev_info(host->dev, "data strobe: %u of %u delay cells pass\n",
++			 dly1_delay.maxlen, PAD_DELAY_HALF);
++		if (dly1_delay.maxlen < MSDC_MIN_WINDOW)
++			goto fail;
++	}
+ 	if (host->top_base)
+ 		sdr_set_field(host->top_base + EMMC50_PAD_DS_TUNE,
+ 			      PAD_DS_DLY1, dly1_delay.final_phase);
+@@ -2692,6 +2831,7 @@ static int msdc_execute_hs400_tuning(struct mmc_host *mmc, struct mmc_card *card
+ 
+ fail:
+ 	dev_err(host->dev, "Failed to tuning DS pin delay!\n");
++	msdc_step_down(host, "data strobe tuning failed");
+ 	return -EIO;
+ }
+ 
+@@ -3072,6 +3212,7 @@ static int msdc_drv_probe(struct platform_device *pdev)
+ 	msdc_of_property_parse(pdev, host);
+ 
+ 	host->dev = &pdev->dev;
++	msdc_limit_timing(host);
+ 	host->src_clk_freq = clk_get_rate(host->src_clk);
+ 	/* Set host parameters to mmc */
+ 	mmc->ops = &mt_msdc_ops;
+-- 
+2.53.0
+

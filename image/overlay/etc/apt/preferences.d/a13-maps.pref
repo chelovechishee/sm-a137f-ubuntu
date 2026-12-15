@@ -1,0 +1,14 @@
+# Our build of GNOME Maps (pkg/gnome-maps, version suffix +a13.N) stays
+# installed: priority 1001 beats Ubuntu's versions, the installed one too.
+#  - while the first GPS fix is pending (minutes: GPS only, no network
+#    geolocation) the location button is dimmed and a tap on it says
+#    «Определяю местоположение…» (after a minute: «На улице быстрее…»);
+#    the map flies to the position when it comes;
+#  - toasts wrap at 540 px («Включите слу…» before);
+#  - in portrait the route panel opens under the map, without the keyboard.
+# A regex: apt 3.2 ignores the glob form (*+a13.*) of Pin: version.
+# Rebuild on a new Ubuntu version (UBUNTU_VER, SUMS); drop this file
+# (undo.sh) when Ubuntu's own Maps is wanted back.
+Package: gnome-maps
+Pin: version /\+a13\./
+Pin-Priority: 1001

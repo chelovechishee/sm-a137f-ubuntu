@@ -1,0 +1,476 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-mtp-notify: in the person's session, the notification "Computer
+# connected" with its button "Transfer photos" when the phone is on a
+# computer's USB port and unlocked; the button starts a13-mtp@USER.service
+# (the phone's photos, videos and downloads on the computer over MTP; polkit
+# rule 50-a13-mtp.rules lets the session do it), and while it runs the
+# notification "Photos are open on the computer" with "Turn off" stays, and the
+# screen does not go dark by itself (GNOME's idle inhibitor), so that a long
+# copy is not cut by the automatic lock. Locking the phone or pulling the
+# cable ends it (a13-mtp-guard@USER does that as root; this stops it too).
+#
+# A computer, not a charger, and once per plug:
+# - the cable: the charger's power supply (A13MTP_CHARGER, the SM5714's):
+#   online, and its usb_type not DCP (a wall charger); its uevents come over
+#   a kernel netlink socket;
+# - the computer: the UDC's state "configured", which only a USB host makes;
+#   since that state does not change when the cable comes out (MUSB with the
+#   forced VBUS sees only a bus suspend), it counts only when it changed
+#   (sysfs notifies a poll()) around the plug: within CONFIRM s before it or
+#   at any time after it, until the cable is out. A wall charger that calls
+#   itself SDP thus never gets the notification, even with the UDC left
+#   "configured" by the computer before.
+# - With the cable already in when the session starts (a boot on the PC's
+#   cable): "configured" is taken as it is.
+# Dismissed by the person, the offer stays away until the next plug; not
+# dismissed, it goes with each lock and comes again with the unlock.
+#
+#   a13-mtp-notify            (a13-mtp-notify.service, with the session)
+#   a13-mtp-notify --debug    the same, with each event on stderr
+import gettext
+import os
+import pwd
+import socket
+import sys
+import time
+
+USER = pwd.getpwuid(os.getuid()).pw_name
+UNIT = 'a13-mtp@%s.service' % USER
+CHARGER = os.environ.get('A13MTP_CHARGER', '/sys/class/power_supply/sm5714-charger')
+UDC_DIR = '/sys/class/udc'
+CONFIRM = 5.0       # s: a change of the UDC state this long before the plug counts
+DEBUG = '--debug' in sys.argv
+
+# the texts: English here, the other languages in the a13-phone domain
+# (image/locale/LANG/a13-phone.po); the language is the session's
+# (LANGUAGE, LC_ALL, LC_MESSAGES, LANG). A13_LOCALEDIR: elsewhere (tests).
+# The folders' names are a13-mtp's, which takes the same language.
+_tr = gettext.translation('a13-phone', os.environ.get('A13_LOCALEDIR') or '/usr/share/locale',
+                          fallback=True)
+_ = _tr.gettext
+
+APP = _('File transfer')
+ICON = 'phone-symbolic'
+TEXT = {
+    'offer': (_('Computer connected'),
+              _('Tap “Transfer photos” to open the phone’s photos and videos on the computer.'),
+              [('default', _('Transfer photos')), ('mtp', _('Transfer photos'))]),
+    'on': (_('Photos are open on the computer'),
+           _('The computer sees the folders “Photos”, “Videos” and “Downloads”. Access ends '
+             'when you lock the phone or pull out the cable.'),
+           [('off', _('Turn off'))]),
+    'error': (_('Could not open the photos on the computer'),
+              _('Pull out the cable and plug it in again.'), []),
+    # what the card says once it has nothing to offer (the phone's shell
+    # keeps a card the app closes, so it is updated instead)
+    'ended': (_('Access to the photos ended'),
+              _('The computer no longer sees the phone’s photos and videos.'), []),
+    'gone': (_('Computer disconnected'), '', []),
+}
+
+
+def debug(msg):
+    if DEBUG:
+        print('a13-mtp-notify: %s' % msg, file=sys.stderr, flush=True)
+
+
+class Policy:
+    """What to show and do, from the events; no I/O (tests/test_notify.py)."""
+
+    def __init__(self, now, cable, udc, locked, has_charger=True):
+        self.has_charger = has_charger
+        self.cable = cable              # VBUS from a non-DCP port
+        self.udc = udc                  # the UDC's state
+        self.locked = locked
+        self.mtp = 'off'                # off | starting | on
+        self.plug_t = None if cable else float('inf')
+        self.change_t = None            # last notified change of the UDC state
+        # the cable already in at the start: "configured" as it is
+        self.computer = cable and udc == 'configured'
+        self.dismissed = False
+        self.error = False
+
+    # events
+    def on_cable(self, now, cable):
+        if cable and not self.cable:
+            self.plug_t = now
+            self.computer = False
+            self.dismissed = self.error = False
+        elif not cable and self.cable:
+            self.plug_t = float('inf')
+            self.computer = False
+            self.dismissed = self.error = False
+        self.cable = cable
+        self._confirm()
+
+    def on_udc(self, now, state):
+        self.change_t = now
+        self.udc = state
+        self._confirm()
+
+    def on_lock(self, locked):
+        if locked and not self.locked:
+            self.error = False
+        self.locked = locked
+
+    def on_mtp(self, state):
+        self.mtp = state
+        if state != 'off':
+            self.error = False
+
+    def on_dismissed(self):
+        self.dismissed = True
+
+    def on_failed(self):
+        self.error = True
+
+    def _confirm(self):
+        if self.computer or not self.cable or self.udc != 'configured':
+            return
+        if not self.has_charger:
+            self.computer = True        # the UDC state alone
+        elif self.change_t is not None and self.plug_t is not None and \
+                self.change_t >= self.plug_t - CONFIRM:
+            self.computer = True
+
+    # results
+    def notification(self):
+        """None, 'offer', 'on' or 'error'."""
+        if self.locked:
+            return None
+        if self.mtp != 'off':
+            return 'on'
+        if not self.cable or not self.computer:
+            return None
+        if self.error:
+            return 'error'
+        if self.dismissed:
+            return None
+        return 'offer'
+
+    def wants_mtp_off(self):
+        """MTP on, but the phone locked or the cable out."""
+        return self.mtp != 'off' and (self.locked or not self.cable)
+
+    def inhibit(self):
+        return self.mtp != 'off' and not self.locked
+
+
+def read(path, default=''):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def cable_now():
+    if not os.path.exists(os.path.join(CHARGER, 'online')):
+        return True
+    if read(os.path.join(CHARGER, 'online')) != '1':
+        return False
+    return '[DCP]' not in read(os.path.join(CHARGER, 'usb_type'))
+
+
+def udc_path():
+    try:
+        names = sorted(os.listdir(UDC_DIR))
+    except OSError:
+        names = []
+    return os.path.join(UDC_DIR, names[0], 'state') if names else None
+
+
+class Agent:
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        try:
+            from gi.repository import GLibUnix
+            self.fd_add, self.signal_add = GLibUnix.fd_add_full, GLibUnix.signal_add
+        except ImportError:
+            self.fd_add, self.signal_add = GLib.unix_fd_add_full, GLib.unix_signal_add
+        self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        self.session = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.note_id = 0
+        self.note_kind = None
+        self.action_t = 0.0
+        self.inhibit_cookie = None
+        self.session_path = self._display_session()
+        now = time.monotonic()
+        state_file = udc_path()
+        self.udc_fd = os.open(state_file, os.O_RDONLY) if state_file else None
+        self.policy = Policy(now, cable_now(), self._udc_read(), self._locked(),
+                             os.path.exists(os.path.join(CHARGER, 'online')))
+        self.policy.on_mtp(self._unit_state())
+        debug('start: cable %s, udc %s, locked %s, mtp %s, computer %s' % (
+            self.policy.cable, self.policy.udc, self.policy.locked, self.policy.mtp,
+            self.policy.computer))
+        self._watch()
+        self.apply()
+
+    # the inputs
+    def _udc_read(self):
+        if self.udc_fd is None:
+            return ''
+        os.lseek(self.udc_fd, 0, os.SEEK_SET)
+        return os.read(self.udc_fd, 64).decode(errors='replace').strip()
+
+    def _call(self, bus, name, path, iface, method, args, rtype=None):
+        GLib = self.GLib
+        return bus.call_sync(name, path, iface, method, args,
+                             GLib.VariantType(rtype) if rtype else None,
+                             self.Gio.DBusCallFlags.NONE, 5000, None)
+
+    def _get(self, bus, name, path, iface, prop):
+        GLib = self.GLib
+        v = self._call(bus, name, path, 'org.freedesktop.DBus.Properties', 'Get',
+                       GLib.Variant('(ss)', (iface, prop)), '(v)')
+        return v.unpack()[0]
+
+    def _display_session(self):
+        GLib = self.GLib
+        user = self._call(self.system, 'org.freedesktop.login1', '/org/freedesktop/login1',
+                          'org.freedesktop.login1.Manager', 'GetUser',
+                          GLib.Variant('(u)', (os.getuid(),)), '(o)').unpack()[0]
+        sid, spath = self._get(self.system, 'org.freedesktop.login1', user,
+                               'org.freedesktop.login1.User', 'Display')
+        debug('display session %s' % sid)
+        return spath if sid else None
+
+    def _locked(self):
+        if not self.session_path:
+            return True
+        try:
+            locked = self._get(self.system, 'org.freedesktop.login1', self.session_path,
+                               'org.freedesktop.login1.Session', 'LockedHint')
+            active = self._get(self.system, 'org.freedesktop.login1', self.session_path,
+                               'org.freedesktop.login1.Session', 'Active')
+        except self.GLib.Error:
+            return True
+        return bool(locked) or not active
+
+    def _unit_state(self):
+        try:
+            s = self._get(self.system, 'org.freedesktop.systemd1', self.unit_path,
+                          'org.freedesktop.systemd1.Unit', 'ActiveState')
+        except (self.GLib.Error, AttributeError):
+            return 'off'
+        return {'active': 'on', 'activating': 'starting', 'reloading': 'on'}.get(s, 'off')
+
+    def _watch(self):
+        Gio, GLib = self.Gio, self.GLib
+        # the charger's uevents (the kernel's multicast group 1)
+        self.uevents = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)
+        self.uevents.bind((0, 1))
+        self.fd_add(GLib.PRIORITY_DEFAULT, self.uevents.fileno(),
+                              GLib.IOCondition.IN, self._on_uevent)
+        # the UDC state: sysfs_notify wakes poll() with POLLPRI
+        if self.udc_fd is not None:
+            self.fd_add(GLib.PRIORITY_DEFAULT, self.udc_fd,
+                                  GLib.IOCondition.PRI | GLib.IOCondition.ERR, self._on_udc)
+        if self.session_path:
+            self.system.signal_subscribe('org.freedesktop.login1',
+                                         'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                         self.session_path, None, Gio.DBusSignalFlags.NONE,
+                                         self._on_session)
+        self._call(self.system, 'org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+                   'org.freedesktop.systemd1.Manager', 'Subscribe', None)
+        self.system.signal_subscribe('org.freedesktop.systemd1',
+                                     'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                     self.unit_path, None, Gio.DBusSignalFlags.NONE,
+                                     self._on_unit)
+        self.system.signal_subscribe('org.freedesktop.systemd1',
+                                     'org.freedesktop.systemd1.Manager', 'JobRemoved',
+                                     '/org/freedesktop/systemd1', None,
+                                     Gio.DBusSignalFlags.NONE, self._on_job)
+        for sig, cb in (('ActionInvoked', self._on_action),
+                        ('NotificationClosed', self._on_closed)):
+            self.session.signal_subscribe(None, 'org.freedesktop.Notifications', sig,
+                                          '/org/freedesktop/Notifications', None,
+                                          Gio.DBusSignalFlags.NONE, cb)
+
+    @property
+    def unit_path(self):
+        if not hasattr(self, '_unit_path'):
+            self._unit_path = self._call(
+                self.system, 'org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+                'org.freedesktop.systemd1.Manager', 'LoadUnit',
+                self.GLib.Variant('(s)', (UNIT,)), '(o)').unpack()[0]
+        return self._unit_path
+
+    def _on_uevent(self, fd, cond):
+        data = self.uevents.recv(8192)
+        fields = data.split(b'\0')
+        if b'SUBSYSTEM=power_supply' in fields:
+            cable = cable_now()
+            if cable != self.policy.cable:
+                debug('cable %s' % cable)
+            self.policy.on_cable(time.monotonic(), cable)
+            self.apply()
+        return True
+
+    def _on_udc(self, fd, cond):
+        state = self._udc_read()
+        debug('udc %s' % state)
+        self.policy.on_udc(time.monotonic(), state)
+        self.apply()
+        return True
+
+    def _on_session(self, conn, sender, path, iface, signal, params):
+        changed = params.unpack()[1]
+        if 'LockedHint' in changed or 'Active' in changed:
+            locked = self._locked()
+            debug('locked %s' % locked)
+            self.policy.on_lock(locked)
+            self.apply()
+
+    def _on_unit(self, conn, sender, path, iface, signal, params):
+        if 'ActiveState' in params.unpack()[1]:
+            state = self._unit_state()
+            debug('mtp %s' % state)
+            self.policy.on_mtp(state)
+            self.apply()
+
+    def _on_job(self, conn, sender, path, iface, signal, params):
+        _id, _job, unit, result = params.unpack()
+        if unit == UNIT:
+            debug('job %s' % result)
+            if result in ('failed', 'dependency', 'timeout'):
+                self.policy.on_failed()
+            self.policy.on_mtp(self._unit_state())
+            self.apply()
+
+    def _on_action(self, conn, sender, path, iface, signal, params):
+        nid, action = params.unpack()
+        if nid != self.note_id:
+            return
+        debug('action %s' % action)
+        self.action_t = time.monotonic()
+        # a tap on the offer's banner itself (GNOME shows its buttons only
+        # when the banner is opened out: on a touch screen the tap is the way)
+        if action == 'mtp' or (action == 'default' and self.note_kind == 'offer'):
+            self._unit('StartUnit')
+        elif action == 'off':
+            self.policy.on_dismissed()          # turned off: no offer again for this plug
+            self._unit('StopUnit')
+
+    def _on_closed(self, conn, sender, path, iface, signal, params):
+        nid, reason = params.unpack()
+        if nid != self.note_id:
+            return
+        debug('closed %d (%s)' % (reason, self.note_kind))
+        self.note_id, kind, self.note_kind = 0, self.note_kind, None
+        # 2: the person dismissed it (an action closes it too: not that)
+        if reason == 2 and time.monotonic() - self.action_t > 2 and kind in ('offer', 'on'):
+            self.policy.on_dismissed()
+        self.apply()
+
+    # the outputs
+    def _unit(self, method):
+        def done(conn, res):
+            try:
+                conn.call_finish(res)
+            except self.GLib.Error as e:
+                debug('%s: %s' % (method, e.message))
+                if method == 'StartUnit':
+                    self.policy.on_failed()
+                    self.apply()
+        if method == 'StartUnit':
+            self.policy.on_mtp('starting')
+        self.system.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+                         'org.freedesktop.systemd1.Manager', method,
+                         self.GLib.Variant('(ss)', (UNIT, 'replace')), None,
+                         self.Gio.DBusCallFlags.NONE, 30000, None, done)
+        self.apply()
+
+    def _notify(self, kind):
+        """One card for the whole time: shown, then updated in place (the
+        phone's shell keeps a card that the app closes, with its buttons,
+        so a closed card would lie: "Photos are open" after the end)."""
+        GLib = self.GLib
+        if kind is None:
+            # nothing to offer: a card that offered something says so; while
+            # locked an offer may wait for the unlock as it is
+            if self.note_kind == 'on':
+                kind = 'ended'
+            elif self.note_kind in ('offer', 'error') and not self.policy.locked:
+                kind = 'gone'
+            else:
+                return
+        if kind == self.note_kind:
+            return
+        summary, body, actions = TEXT[kind]
+        flat = [x for a in actions for x in a]
+        hints = {'urgency': GLib.Variant('y', 1), 'resident': GLib.Variant('b', kind == 'on')}
+        nid = self.session.call_sync(
+            'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            'org.freedesktop.Notifications', 'Notify',
+            GLib.Variant('(susssasa{sv}i)', (APP, self.note_id, ICON, summary, body, flat, hints, 0)),
+            GLib.VariantType('(u)'), self.Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        self.note_id, self.note_kind = nid, kind
+        debug('shown %s (%d)' % (kind, nid))
+
+    def _inhibit(self, on):
+        GLib = self.GLib
+        if on and self.inhibit_cookie is None:
+            self.inhibit_cookie = self.session.call_sync(
+                'org.gnome.SessionManager', '/org/gnome/SessionManager',
+                'org.gnome.SessionManager', 'Inhibit',
+                GLib.Variant('(susu)', ('a13-mtp-notify', 0, _('Photos to a computer'), 8)),
+                GLib.VariantType('(u)'), self.Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+            debug('inhibit idle')
+        elif not on and self.inhibit_cookie is not None:
+            self.session.call_sync('org.gnome.SessionManager', '/org/gnome/SessionManager',
+                                   'org.gnome.SessionManager', 'Uninhibit',
+                                   GLib.Variant('(u)', (self.inhibit_cookie,)), None,
+                                   self.Gio.DBusCallFlags.NONE, 5000, None)
+            self.inhibit_cookie = None
+            debug('uninhibit')
+
+    def apply(self):
+        p = self.policy
+        for step in (lambda: self._notify(p.notification()),
+                     lambda: self._inhibit(p.inhibit())):
+            try:
+                step()
+            except self.GLib.Error as e:
+                print('a13-mtp-notify: %s' % e.message, file=sys.stderr, flush=True)
+        if p.wants_mtp_off() and p.mtp == 'on':
+            debug('locked or unplugged: stop')
+            p.on_mtp('stopping')
+            self._unit('StopUnit')
+
+    def run(self):
+        loop = self.GLib.MainLoop()
+
+        def stop():
+            # with this program go MTP (nobody would show it or end it but
+            # the guard), the inhibitor, and the card's offer (whose button
+            # nobody would hear)
+            GLib = self.GLib
+            try:
+                if self.policy.mtp != 'off':
+                    self.system.call_sync('org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+                                          'org.freedesktop.systemd1.Manager', 'StopUnit',
+                                          GLib.Variant('(ss)', (UNIT, 'replace')), None,
+                                          self.Gio.DBusCallFlags.NONE, 10000, None)
+                if self.note_kind in ('offer', 'on', 'error'):
+                    self._notify('ended' if self.note_kind == 'on' else 'gone')
+                self._inhibit(False)
+            except GLib.Error:
+                pass
+            loop.quit()
+            return False
+        import signal
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.signal_add(self.GLib.PRIORITY_HIGH, sig, stop)
+        loop.run()
+
+
+def main():
+    Agent().run()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,7 @@
+# System sleep on the battery is a13-sleepd's (a13-sleepd.service): it
+# puts the phone to sleep 15 s after the screen goes off and back to sleep
+# after a wake by the modem, without lighting the screen. GNOME's own idle
+# suspend goes through logind, after which gsd-power lights the screen at
+# every resume: off here. On the charger the phone stays awake, as before.
+[org.gnome.settings-daemon.plugins.power]
+sleep-inactive-battery-type='nothing'

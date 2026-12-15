@@ -1,0 +1,116 @@
+Description: --print-hardware: the CPU, GPUs and drives as text
+ Prints what the CPU, GPU and drive pages would show, then exits without
+ opening a window: for checking a system over ssh or in a build.
+Author: SM-T510 and SM-A137F ports
+Forwarded: no
+Last-Update: 2026-12-14
+---
+ src/gui.rs | 88 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/src/gui.rs b/src/gui.rs
+index 480d204..6d86c6a 100644
+--- a/src/gui.rs
++++ b/src/gui.rs
+@@ -58,6 +58,89 @@ pub struct Args {
+     /// "battery-$MANUFACTURER$-$MODEL_NAME$-$DEVICE_NAME$"
+     #[arg(short = 't', long)]
+     pub open_tab_id: Option<String>,
++
++    /// Print what Resources finds out about the CPU, the GPUs and the drives, then exit (no window)
++    #[arg(long, default_value_t = false)]
++    pub print_hardware: bool,
++}
++
++/// `--print-hardware`: the hardware as Resources' pages would show it, for checking a system without starting the GUI
++fn print_hardware() {
++    use crate::utils::{
++        cpu::{CpuInfo, get_temperature},
++        drive::Drive,
++        gpu::{Gpu, GpuData},
++        units::{convert_frequency, convert_storage, convert_temperature},
++    };
++
++    let or_na = |value: Option<String>| value.unwrap_or_else(|| "N/A".into());
++
++    match CpuInfo::get() {
++        Ok(cpu) => {
++            println!("CPU");
++            println!("  name: {}", or_na(cpu.model_name));
++            println!("  architecture: {}", or_na(cpu.architecture));
++            println!("  logical cpus: {}", or_na(cpu.logical_cpus.map(|n| n.to_string())));
++            println!("  physical cpus: {}", or_na(cpu.physical_cpus.map(|n| n.to_string())));
++            println!("  sockets: {}", or_na(cpu.sockets.map(|n| n.to_string())));
++            println!("  max speed: {}", or_na(cpu.max_speed.map(convert_frequency)));
++            println!(
++                "  temperature: {}",
++                or_na(get_temperature().ok().map(|t| convert_temperature(f64::from(t))))
++            );
++        }
++        Err(e) => println!("CPU: {e}"),
++    }
++
++    match Gpu::get_gpus() {
++        Ok(gpus) => {
++            for gpu in gpus {
++                let data = GpuData::new(&gpu);
++                println!("GPU {}", gpu.gpu_identifier());
++                println!("  name: {}", or_na(gpu.name().ok()));
++                println!("  vendor: {}", or_na(gpu.vendor_name()));
++                println!("  driver: {}", gpu.driver());
++                println!(
++                    "  usage: {}",
++                    or_na(data.usage_fraction.map(|f| format!("{:.1} %", f * 100.0)))
++                );
++                println!(
++                    "  clock: {} / {}",
++                    or_na(data.clock_speed.map(convert_frequency)),
++                    or_na(data.max_clock_speed.map(convert_frequency))
++                );
++                println!(
++                    "  video memory: {} / {}",
++                    or_na(data.used_vram.map(|b| convert_storage(b as f64, false))),
++                    or_na(data.total_vram.map(|b| convert_storage(b as f64, false)))
++                );
++                println!(
++                    "  temperature: {}",
++                    or_na(data.temperature.map(convert_temperature))
++                );
++                println!("  media engine: {}", gpu.has_media_engine());
++            }
++        }
++        Err(e) => println!("GPUs: {e}"),
++    }
++
++    match Drive::get_sysfs_paths() {
++        Ok(paths) => {
++            let mut drives: Vec<Drive> = paths.into_iter().map(Drive::from_sysfs).collect();
++            drives.sort_by(|a, b| a.block_device.cmp(&b.block_device));
++            for drive in drives.iter().filter(|drive| !drive.is_virtual()) {
++                println!("Drive {}", drive.block_device);
++                println!("  name: {}", drive.display_name());
++                println!("  type: {}", drive.drive_type);
++                println!("  model: {}", or_na(drive.model.clone()));
++                println!(
++                    "  capacity: {}",
++                    or_na(drive.capacity().ok().map(|b| convert_storage(b as f64, false)))
++                );
++            }
++        }
++        Err(e) => println!("Drives: {e}"),
++    }
+ }
+ 
+ pub fn main() {
+@@ -88,6 +171,11 @@ pub fn main() {
+     gettextrs::bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR).expect("Unable to bind the text domain");
+     gettextrs::textdomain(GETTEXT_PACKAGE).expect("Unable to switch to the text domain");
+ 
++    if ARGS.print_hardware {
++        print_hardware();
++        return;
++    }
++
+     glib::set_application_name(&gettext("Resources"));
+ 
+     let res = gio::Resource::load(RESOURCES_FILE).expect("Could not load gresource file");

@@ -1,0 +1,142 @@
+From f189cb590be2f515d38f325a9fb041c5d4ff769c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:26:16 +0000
+Subject: [PATCH 86/86] nvmem: mtk-lk-devinfo: log LK's boot information once
+
+LK's DTB says how and why it booted: /chosen/atag,boot (its boot mode,
+such as 8 for a charger boot, and the boot device's type), /bootprof
+(the preloader's and LK's time in ms) and a few keys of its command line
+(androidboot.mode, androidboot.bootreason, Samsung's
+sec_debug.reset_reason and reset_rwc). The kernel never sees them: the
+A13's boot wrapper starts it with its own DTB. This driver already
+parses the copy of LK's DTB the wrapper keeps; log those once at probe,
+at info level, so that a charger boot, or a watchdog reset while LK ran
+(LK twice, a long lk_t), shows in the kernel log. Only these keys: LK's
+command line also holds the phone's serial numbers.
+
+What it logs for a dump of the A13's LK DTB (a reboot):
+  LK: mode=0 type=1 pl_t=1400ms lk_t=13445ms lk_logo_t=0ms
+      sec_debug.reset_reason=7 sec_debug.reset_rwc=3
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/nvmem/mtk-lk-devinfo.c | 82 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/nvmem/mtk-lk-devinfo.c b/drivers/nvmem/mtk-lk-devinfo.c
+index cab0456ee..ab1c96cda 100644
+--- a/drivers/nvmem/mtk-lk-devinfo.c
++++ b/drivers/nvmem/mtk-lk-devinfo.c
+@@ -5,7 +5,8 @@
+  * the words, little-endian. Where the efuse itself cannot be read from
+  * Linux, a copy of LK's DTB left in reserved memory by the boot wrapper is
+  * the only source: this exposes its table as an NVMEM device, word i at
+- * offset 4 * i (as MediaTek's own kernels number it).
++ * offset 4 * i (as MediaTek's own kernels number it). It also logs what
++ * LK's DTB says of the boot: how and why LK booted, and how long it took.
+  */
+ 
+ #include <linux/io.h>
+@@ -16,6 +17,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ 
+ /* MediaTek's kernels warn above this many words */
+ #define LK_DEVINFO_MAX_WORDS	300
+@@ -71,6 +73,82 @@ static int lk_devinfo_parse(struct device *dev, struct lk_devinfo *di,
+ 	return 0;
+ }
+ 
++/* the keys of LK's command line that tell how and why it booted */
++static const char * const lk_boot_keys[] = {
++	"androidboot.mode",		/* "charger": LK's charger boot */
++	"androidboot.bootreason",	/* MediaTek's reboot reason */
++	"sec_debug.reset_reason",	/* Samsung's RR_*: 7 reboot, 4 panic */
++	"sec_debug.reset_rwc",
++};
++
++/* the value of the last key=value in the command line, or NULL */
++static const char *lk_bootarg(const char *args, int len, const char *key,
++			      int *vlen)
++{
++	const char *p = args, *end = args + strnlen(args, len), *val = NULL;
++	size_t klen = strlen(key);
++
++	while (p < end) {
++		const char *e;
++
++		while (p < end && *p == ' ')
++			p++;
++		e = memchr(p, ' ', end - p) ?: end;
++		if ((size_t)(e - p) > klen && !memcmp(p, key, klen) && p[klen] == '=') {
++			val = p + klen + 1;
++			*vlen = e - val;
++		}
++		p = e;
++	}
++
++	return val;
++}
++
++/*
++ * Log once what LK says of this boot: its boot mode and the boot device's
++ * type (/chosen/atag,boot: size, tag, mode, type, little-endian), the
++ * preloader's and its own time in ms (/bootprof) and the keys above from
++ * its command line. A charger boot shows in its mode, a watchdog reset
++ * while LK ran (LK starting once more) in its time.
++ */
++static void lk_devinfo_log_boot(struct device *dev, const void *blob)
++{
++	static const char * const times[] = { "pl_t", "lk_t", "lk_logo_t" };
++	const __le32 *tag;
++	const fdt32_t *t;
++	const char *args;
++	char buf[384];
++	int node, len, vlen, i;
++	size_t n = 0;
++
++	buf[0] = '\0';
++	node = fdt_path_offset(blob, "/chosen");
++	tag = node < 0 ? NULL : fdt_getprop(blob, node, "atag,boot", &len);
++	if (tag && len >= 4 * (int)sizeof(*tag))
++		n += scnprintf(buf + n, sizeof(buf) - n, " mode=%u type=%u",
++			       le32_to_cpu(tag[2]), le32_to_cpu(tag[3]));
++
++	node = fdt_path_offset(blob, "/bootprof");
++	for (i = 0; node >= 0 && i < ARRAY_SIZE(times); i++) {
++		t = fdt_getprop(blob, node, times[i], &len);
++		if (t && len == sizeof(*t))
++			n += scnprintf(buf + n, sizeof(buf) - n, " %s=%ums",
++				       times[i], fdt32_to_cpu(*t));
++	}
++
++	node = fdt_path_offset(blob, "/chosen");
++	args = node < 0 ? NULL : fdt_getprop(blob, node, "bootargs", &len);
++	for (i = 0; args && i < ARRAY_SIZE(lk_boot_keys); i++) {
++		const char *v = lk_bootarg(args, len, lk_boot_keys[i], &vlen);
++
++		if (v)
++			n += scnprintf(buf + n, sizeof(buf) - n, " %s=%.*s",
++				       lk_boot_keys[i], min(vlen, 32), v);
++	}
++
++	dev_info(dev, "LK:%s\n", n ? buf : " no boot information");
++}
++
+ static int lk_devinfo_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -93,6 +171,8 @@ static int lk_devinfo_probe(struct platform_device *pdev)
+ 	if (!blob)
+ 		return -ENOMEM;
+ 	ret = lk_devinfo_parse(dev, di, blob, resource_size(&res));
++	if (!ret)
++		lk_devinfo_log_boot(dev, blob);
+ 	memunmap(blob);
+ 	if (ret)
+ 		return ret;
+-- 
+2.53.0
+

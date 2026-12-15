@@ -1,0 +1,70 @@
+From 88ec5aa22aa1dee83f56cbac7cf02d7843930d5c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 19:41:50 +0000
+Subject: [PATCH 161/174] media: i2c: s5kjn1: allow a shorter frame than the
+ mode's default
+
+The vertical blanking control's minimum was the mode's default, so the
+frame rate could only go down. With the 26 MHz clock's HTS of 5600 the
+4080x3072 mode runs at 23 fps (VTS 4288); a VTS of 3327 gives 30 fps
+within the same CSI-2 line timing. Each mode now has a shortest VTS
+(3327 for 4080x3072, the default for 8160x6144); the default VTS and
+exposure stay as they were, so nothing changes unless user space sets
+V4L2_CID_VBLANK.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5kjn1.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/s5kjn1.c b/drivers/media/i2c/s5kjn1.c
+index 53eb3b0fe..ce08009cb 100644
+--- a/drivers/media/i2c/s5kjn1.c
++++ b/drivers/media/i2c/s5kjn1.c
+@@ -158,6 +158,7 @@ struct s5kjn1_mode {
+ 	u32 height;			/* Frame height in pixels */
+ 	u32 hts;			/* Horizontal timing size */
+ 	u32 vts;			/* Default vertical timing size */
++	u32 vts_min;			/* Shortest vertical timing size */
+ 	u32 exposure;			/* Default exposure value */
+ 	u32 exposure_margin;		/* Exposure margin */
+ 
+@@ -805,6 +806,8 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
+ 		.height = 3072,
+ 		.hts = 4352,
+ 		.vts = 4288,
++		/* 30 fps with the 26 MHz clock's HTS of 5600 (559 MP/s) */
++		.vts_min = 3327,
+ 		.exposure = 3840,
+ 		.exposure_margin = 22,
+ 		.reg_list = {
+@@ -817,6 +820,7 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
+ 		.height = 6144,
+ 		.hts = 8688,
+ 		.vts = 6400,
++		.vts_min = 6400,
+ 		.exposure = 6144,
+ 		.exposure_margin = 44,
+ 		.reg_list = {
+@@ -929,7 +933,8 @@ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
+ 
+ 	vblank = mode->vts - mode->height;
+ 	s5kjn1->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &s5kjn1_ctrl_ops,
+-					   V4L2_CID_VBLANK, vblank,
++					   V4L2_CID_VBLANK,
++					   mode->vts_min - mode->height,
+ 					   S5KJN1_VTS_MAX - mode->height, 1,
+ 					   vblank);
+ 
+@@ -1141,7 +1146,7 @@ static int s5kjn1_set_pad_format(struct v4l2_subdev *sd,
+ 	__v4l2_ctrl_modify_range(s5kjn1->hblank, hblank, hblank, 1, hblank);
+ 
+ 	vblank = mode->vts - mode->height;
+-	__v4l2_ctrl_modify_range(s5kjn1->vblank, vblank,
++	__v4l2_ctrl_modify_range(s5kjn1->vblank, mode->vts_min - mode->height,
+ 				 S5KJN1_VTS_MAX - mode->height, 1, vblank);
+ 	__v4l2_ctrl_s_ctrl(s5kjn1->vblank, vblank);
+ 
+-- 
+2.53.0
+

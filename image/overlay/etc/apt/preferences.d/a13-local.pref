@@ -1,0 +1,75 @@
+# Our builds of Ubuntu packages (out/local-debs, version suffix +a13.N)
+# (the version as a regular expression: apt 3.2 matches no glob such as
+# *+a13.* in a version pin, and the pin was silently void)
+# stay installed: apt prefers them to any Ubuntu version (priority 1001
+# matches the installed version too) and holds back a gnome-shell that
+# needs a newer mutter. Drop a stanza once Ubuntu's own package has the fix.
+#
+# libmutter-18-0 and gir1.2-mutter-18 (= the same version), built by
+# pkg/mutter/build-libmutter.sh:
+#  - the touch grab crash of gnome-shell, LP: #2169630, fixed upstream in
+#    13ed6caed458 (+a13.1);
+#  - popups that fit nowhere are slid onto the screen instead of being
+#    dismissed (Chrome's submenus on the narrow screen; ours, +a13.2);
+#  - no arrow left by a hidden pointer on a touch screen (ours, +a13.4).
+# Drop the stanza only when Ubuntu's mutter has all three.
+Package: libmutter-18-0 gir1.2-mutter-18
+Pin: version /\+a13\./
+Pin-Priority: 1001
+
+# gnome-calls, chatty, gnome-clocks, nautilus (+ libnautilus-extension4,
+# nautilus-data, same version), built by pkg/<source>/build-<source>.sh
+# (+a13.N, into out/local-debs):
+#  - Calls (+a13.2): numbers grouped, call buttons at the bottom,
+#    «Нет SIM-карты», favourite contacts at the top of «Контакты»;
+#  - Chatty (+a13.2): dates without ISO, «Выберите разговор», «25 минут»,
+#    delete a message (long press) or a chat (long press in the list);
+#  - Clocks: «Пн…Вс» chips, «на 1 минуту», no toast while ringing,
+#    «Новый будильник» (own text domain gnome-clocks-a13); no sleep while
+#    a timer runs; alarms ring with Clocks closed (app.background for
+#    a13-alarm-wake, the window hides while something counts), an alarm
+#    keeps its hour in a new time zone;
+#  - Nautilus: the file chooser's «Отмена» and title in portrait.
+# Like libmutter's, this holds back Ubuntu's updates of these packages
+# (security updates of nautilus included): rebuild on a new Ubuntu version
+# with the same scripts (UBUNTU_VER, SUMS). Drop a package when Ubuntu's
+# version has the change.
+Package: gnome-calls chatty gnome-clocks nautilus libnautilus-extension4 nautilus-data
+Pin: version /\+a13\./
+Pin-Priority: 1001
+
+# gnome-snapshot («Камера»), built by pkg/gnome-snapshot (+a13.N, into
+# out/local-debs): IMG_/VID_ file names; «Удалить» to the Trash with
+# «Отменить»; the thumbnail opens Shotwell's library on the photo (needs
+# shotwell +a13.3, see a13-shotwell.pref); «Фото / Видео» as words above
+# the shutter. Rebuild on a new Ubuntu version (UBUNTU_VER, SUMS).
+Package: gnome-snapshot
+Pin: version /\+a13\./
+Pin-Priority: 1001
+
+# resources («Ресурсы»), built by pkg/resources (+a13.N, into
+# out/local-debs): the CPU's two clusters, the Mali GPU by name with its
+# clock and the apps' GPU memory, no display controller as a GPU, the eMMC
+# by name. Rebuild on a new Ubuntu version (UBUNTU_VER, SUMS).
+Package: resources
+Pin: version /\+a13\./
+Pin-Priority: 1001
+
+# gnome-control-center and gnome-control-center-data (the same version),
+# built by pkg/gnome-control-center (+a13.N, into out/local-debs): the
+# panels «Лицо и разблокировка» and «Батарея» in Settings. Rebuild on a
+# new Ubuntu version (UBUNTU_VER, SUMS): Ubuntu's security updates of
+# Settings wait for that.
+Package: gnome-control-center gnome-control-center-data
+Pin: version /\+a13\./
+Pin-Priority: 1001
+
+# vte2.91 (the terminal widget of Ptyxis, «Терминал»), built by
+# pkg/vte2.91/build-vte2.91.sh (+a13.N, into out/local-debs): a finger
+# drag scrolls the terminal (and the wheel of full-screen programs: less,
+# htop, vim), a flick decelerates, a long press selects. libvte-2.91-0 and
+# libvte-2.91-common go with it (both libraries need the common files at
+# = version). Rebuild on a new Ubuntu version (UBUNTU_VER, SUMS).
+Package: libvte-2.91-gtk4-0 libvte-2.91-common libvte-2.91-0
+Pin: version /\+a13\./
+Pin-Priority: 1001

@@ -1,0 +1,365 @@
+Description: Calls for the SM-A137F: grouped numbers, controls at the bottom,
+ a "no SIM card" banner
+ - libcall-ui: cui_call_format_number() groups a Russian number for reading
+   (+79991234567 -> "+7 999 123-45-67", 8999... -> "8 999 123-45-67");
+   the call screen, the history labels (CallsBestMatch's primary and
+   secondary info) and the missed-call notification show it. The raw
+   number is kept for dialing and matching.
+ - The call screen's content fills the height: the caller's information
+   stays centred in the free space above, the call buttons and the
+   answer/hang-up row sit at the bottom edge (they were centred with the
+   rest). The minimum height does not change.
+ - The main window's banner says «Нет SIM-карты» when every ModemManager
+   modem failed with "SIM missing" (such a modem keeps its voice interface,
+   so Calls offered calls that could not work). Watched with a plain GIO
+   object manager on ModemManager's D-Bus name, no new dependency.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-11-30
+
+diff -ruN gnome-calls.orig/src/calls-best-match.c gnome-calls/src/calls-best-match.c
+--- a/src/calls-best-match.c	2025-10-14 14:07:54.000000000 +0000
++++ b/src/calls-best-match.c	2026-11-30 12:16:51.998825278 +0000
+@@ -28,6 +28,7 @@
+ #include "calls-vala.h"
+ #include "calls-util.h"
+ 
++#include <cui-call.h>
+ #include <glib/gi18n.h>
+ 
+ 
+@@ -37,6 +38,7 @@
+   FolksSearchView *view;
+   FolksIndividual *matched_individual;
+   char            *phone_number;
++  char            *phone_number_pretty; /* grouped for the labels */
+   char            *country_code;
+   char            *name_sip;
+   gboolean         had_country_code_last_time;
+@@ -229,6 +231,7 @@
+ 
+   g_clear_object (&self->view);
+   g_clear_pointer (&self->phone_number, g_free);
++  g_clear_pointer (&self->phone_number_pretty, g_free);
+   g_clear_pointer (&self->country_code, g_free);
+   g_clear_pointer (&self->name_sip, g_free);
+ 
+@@ -388,10 +391,13 @@
+   g_return_if_fail (CALLS_IS_BEST_MATCH (self));
+ 
+   g_clear_pointer (&self->phone_number, g_free);
++  g_clear_pointer (&self->phone_number_pretty, g_free);
+ 
+   // Consider empty string phone numbers as NULL
+-  if (!STR_IS_NULL_OR_EMPTY (phone_number))
++  if (!STR_IS_NULL_OR_EMPTY (phone_number)) {
+     self->phone_number = g_strdup (phone_number);
++    self->phone_number_pretty = cui_call_format_number (phone_number);
++  }
+ 
+   if (self->view)
+     g_signal_handlers_disconnect_by_data (self->view, self);
+@@ -499,7 +505,7 @@
+     return name;
+ 
+   if (self->phone_number)
+-    return self->phone_number;
++    return self->phone_number_pretty;
+ 
+   return _("Anonymous caller");
+ }
+@@ -517,7 +523,7 @@
+   g_return_val_if_fail (CALLS_IS_BEST_MATCH (self), NULL);
+ 
+   if (self->matched_individual)
+-    return self->phone_number;
++    return self->phone_number_pretty;
+   else if (self->name_sip)
+     return self->phone_number; /* XXX despite the misnomer, this is actually a SIP address */
+ 
+diff -ruN gnome-calls.orig/src/calls-main-window.c gnome-calls/src/calls-main-window.c
+--- a/src/calls-main-window.c	2025-10-14 14:07:54.000000000 +0000
++++ b/src/calls-main-window.c	2026-11-30 12:17:21.730684150 +0000
+@@ -54,6 +54,9 @@
+   AdwViewStack           *main_stack;
+ 
+   AdwBanner              *permanent_error_banner;
++  /* ModemManager's objects, to tell "no SIM card" in the banner */
++  GDBusObjectManager     *mm;
++  GCancellable           *mm_cancel;
+ 
+   CallsAccountOverview   *account_overview;
+   CallsNewCallBox        *new_call;
+@@ -307,6 +310,48 @@
+ }
+ 
+ 
++/* TRUE when ModemManager has modems and every one of them failed with
++ * "SIM missing" (State -1 = MM_MODEM_STATE_FAILED, StateFailedReason 2 =
++ * MM_MODEM_STATE_FAILED_REASON_SIM_MISSING). Such a modem still offers its
++ * voice interface, so the manager's flags do not show it. */
++static gboolean
++modems_lack_sim (GDBusObjectManager *mm)
++{
++  GList *objects;
++  gboolean any = FALSE;
++  gboolean all_missing = TRUE;
++
++  if (!mm)
++    return FALSE;
++
++  objects = g_dbus_object_manager_get_objects (mm);
++  for (GList *node = objects; node; node = node->next) {
++    g_autoptr (GDBusInterface) modem = NULL;
++    g_autoptr (GVariant) state = NULL;
++    g_autoptr (GVariant) reason = NULL;
++
++    modem = g_dbus_object_get_interface (node->data,
++                                         "org.freedesktop.ModemManager1.Modem");
++    if (!modem)
++      continue;
++
++    any = TRUE;
++    state = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (modem), "State");
++    reason = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (modem),
++                                               "StateFailedReason");
++    if (!state || !reason ||
++        !g_variant_is_of_type (state, G_VARIANT_TYPE_INT32) ||
++        !g_variant_is_of_type (reason, G_VARIANT_TYPE_UINT32) ||
++        g_variant_get_int32 (state) != -1 ||
++        g_variant_get_uint32 (reason) != 2)
++      all_missing = FALSE;
++  }
++  g_list_free_full (objects, g_object_unref);
++
++  return any && all_missing;
++}
++
++
+ static void
+ state_changed_cb (CallsMainWindow *self,
+                   GParamSpec      *pspec,
+@@ -320,6 +365,8 @@
+     error = _("Can't place calls: No modem or VoIP account available");
+   else if (state_flags & CALLS_MANAGER_FLAGS_UNKNOWN)
+     error = _("Can't place calls: No plugin loaded");
++  else if (modems_lack_sim (self->mm))
++    error = _("No SIM card");
+ 
+   if (error)
+     adw_banner_set_title (self->permanent_error_banner, error);
+@@ -329,6 +376,45 @@
+ 
+ 
+ static void
++mm_changed_cb (CallsMainWindow *self)
++{
++  state_changed_cb (self, NULL, calls_manager_get_default ());
++}
++
++
++static void
++mm_ready_cb (GObject      *source,
++             GAsyncResult *res,
++             gpointer      user_data)
++{
++  CallsMainWindow *self;
++  g_autoptr (GError) error = NULL;
++  GDBusObjectManager *mm;
++
++  mm = g_dbus_object_manager_client_new_for_bus_finish (res, &error);
++  if (!mm) {
++    if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++      g_warning ("Can't watch ModemManager for the SIM card: %s", error->message);
++    return;
++  }
++
++  self = CALLS_MAIN_WINDOW (user_data);
++  self->mm = mm;
++  g_signal_connect_object (mm, "object-added",
++                           G_CALLBACK (mm_changed_cb), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (mm, "object-removed",
++                           G_CALLBACK (mm_changed_cb), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (mm, "interface-added",
++                           G_CALLBACK (mm_changed_cb), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (mm, "interface-removed",
++                           G_CALLBACK (mm_changed_cb), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (mm, "interface-proxy-properties-changed",
++                           G_CALLBACK (mm_changed_cb), self, G_CONNECT_SWAPPED);
++  mm_changed_cb (self);
++}
++
++
++static void
+ constructed (GObject *object)
+ {
+   CallsMainWindow *self = CALLS_MAIN_WINDOW (object);
+@@ -400,6 +486,17 @@
+ 
+   state_changed_cb (self, NULL, calls_manager_get_default ());
+ 
++  /* The cancellable keeps the callback away from a disposed window */
++  self->mm_cancel = g_cancellable_new ();
++  g_dbus_object_manager_client_new_for_bus (G_BUS_TYPE_SYSTEM,
++                                            G_DBUS_OBJECT_MANAGER_CLIENT_FLAGS_DO_NOT_AUTO_START,
++                                            "org.freedesktop.ModemManager1",
++                                            "/org/freedesktop/ModemManager1",
++                                            NULL, NULL, NULL,
++                                            self->mm_cancel,
++                                            mm_ready_cb,
++                                            self);
++
+   G_OBJECT_CLASS (calls_main_window_parent_class)->constructed (object);
+ }
+ 
+@@ -411,6 +508,9 @@
+   CallsMainWindow *self = CALLS_MAIN_WINDOW (object);
+ 
+   g_clear_object (&self->record_store);
++  g_cancellable_cancel (self->mm_cancel);
++  g_clear_object (&self->mm_cancel);
++  g_clear_object (&self->mm);
+   if (self->account_overview) {
+     gtk_window_destroy (GTK_WINDOW (self->account_overview));
+     self->account_overview = NULL;
+diff -ruN gnome-calls.orig/src/calls-notifier.c gnome-calls/src/calls-notifier.c
+--- a/src/calls-notifier.c	2025-10-14 14:07:54.000000000 +0000
++++ b/src/calls-notifier.c	2026-11-30 12:23:30.454198543 +0000
+@@ -56,6 +56,7 @@
+   g_autofree gchar *label_callback = NULL;
+   const char *name;
+   const char *id;
++  g_autofree char *pretty_id = NULL;
+   gboolean got_id;
+   gboolean got_contact;
+ 
+@@ -73,9 +74,12 @@
+   if (got_contact)
+     /* %s is a name here */
+     msg = g_strdup_printf (_("Missed call from <b>%s</b>"), name);
+-  else if (got_id)
++  else if (got_id) {
++    /* a13: the number grouped, "+7 999 123-45-67" */
++    pretty_id = cui_call_format_number (id);
+     /* %s is a id here */
+-    msg = g_strdup_printf (_("Missed call from %s"), id);
++    msg = g_strdup_printf (_("Missed call from %s"), pretty_id);
++  }
+   else
+     msg = g_strdup (_("Missed call from unknown caller"));
+ 
+diff -ruN gnome-calls.orig/subprojects/libcall-ui/src/cui-call.c gnome-calls/subprojects/libcall-ui/src/cui-call.c
+--- a/subprojects/libcall-ui/src/cui-call.c	2024-09-14 16:56:00.000000000 +0000
++++ b/subprojects/libcall-ui/src/cui-call.c	2026-11-30 12:16:41.519312143 +0000
+@@ -9,6 +9,8 @@
+ #include "cui-config.h"
+ 
+ #include "cui-call.h"
++
++#include <string.h>
+ #include "cui-enums.h"
+ 
+ #include <gio/gio.h>
+@@ -351,3 +353,44 @@
+ #undef HOUR
+ #undef MINUTE
+ }
++
++/**
++ * cui_call_format_number:
++ * @number: (nullable): A phone number as the network or the user gave it
++ *
++ * Groups a Russian number for reading: +79991234567 becomes
++ * "+7 999 123-45-67" and 89991234567 "8 999 123-45-67". Spaces, dashes and
++ * brackets in the input are ignored; any other number (short codes, other
++ * countries, SIP addresses) comes back unchanged.
++ *
++ * Returns: (transfer full) (nullable): The number for display
++ */
++char *
++cui_call_format_number (const char *number)
++{
++  char digits[11];
++  guint n = 0;
++  gboolean plus;
++  const char *p;
++
++  if (number == NULL)
++    return NULL;
++
++  plus = number[0] == '+';
++  for (p = number + (plus ? 1 : 0); *p; p++) {
++    if (g_ascii_isdigit (*p)) {
++      if (n == G_N_ELEMENTS (digits))
++        return g_strdup (number);
++      digits[n++] = *p;
++    } else if (!strchr (" -()", *p)) {
++      return g_strdup (number);
++    }
++  }
++
++  if (n != G_N_ELEMENTS (digits) || digits[0] != (plus ? '7' : '8'))
++    return g_strdup (number);
++
++  return g_strdup_printf ("%s%c %.3s %.3s-%.2s-%.2s", plus ? "+" : "",
++                          digits[0], digits + 1, digits + 4, digits + 7,
++                          digits + 9);
++}
+diff -ruN gnome-calls.orig/subprojects/libcall-ui/src/cui-call-display.c gnome-calls/subprojects/libcall-ui/src/cui-call-display.c
+--- a/subprojects/libcall-ui/src/cui-call-display.c	2024-09-14 16:56:00.000000000 +0000
++++ b/subprojects/libcall-ui/src/cui-call-display.c	2026-11-30 12:16:41.519657322 +0000
+@@ -276,6 +276,7 @@
+   const char *number;
+   const char *display_name;
+   gboolean show_initials;
++  g_autofree char *pretty = NULL;
+ 
+   g_assert (CUI_IS_CALL_DISPLAY (self));
+   g_assert (CUI_IS_CALL (self->call));
+@@ -285,16 +286,17 @@
+     number = _("Unknown");
+ 
+   display_name = cui_call_get_display_name (self->call);
++  pretty = cui_call_format_number (number);
+   if (IS_NULL_OR_EMPTY (display_name) == FALSE &&
+       g_strcmp0 (number, display_name) != 0) {
+     show_initials = TRUE;
+ 
+     gtk_label_set_label (self->primary_contact_info, display_name);
+-    gtk_label_set_label (self->secondary_contact_info, number);
++    gtk_label_set_label (self->secondary_contact_info, pretty);
+   } else {
+     show_initials = FALSE;
+ 
+-    gtk_label_set_label (self->primary_contact_info, number);
++    gtk_label_set_label (self->primary_contact_info, pretty);
+     gtk_label_set_label (self->secondary_contact_info, "");
+   }
+ 
+diff -ruN gnome-calls.orig/subprojects/libcall-ui/src/cui-call-display.ui gnome-calls/subprojects/libcall-ui/src/cui-call-display.ui
+--- a/subprojects/libcall-ui/src/cui-call-display.ui	2024-09-14 16:56:00.000000000 +0000
++++ b/subprojects/libcall-ui/src/cui-call-display.ui	2026-11-30 12:16:41.519733282 +0000
+@@ -18,12 +18,14 @@
+             <property name="margin-top">24</property>
+             <property name="margin-bottom">24</property>
+             <property name="vexpand">True</property>
+-            <property name="valign">center</property>
++            <property name="valign">fill</property>
+             <property name="orientation">vertical</property>
+             <property name="spacing">24</property>
+             <child>
+               <object class="GtkBox" id="call_info">
+                 <property name="hexpand">True</property>
++                <property name="vexpand">True</property>
++                <property name="valign">center</property>
+                 <property name="orientation">vertical</property>
+                 <property name="spacing">12</property>
+                 <child>
+diff -ruN gnome-calls.orig/subprojects/libcall-ui/src/cui-call.h gnome-calls/subprojects/libcall-ui/src/cui-call.h
+--- a/subprojects/libcall-ui/src/cui-call.h	2024-09-14 16:56:00.000000000 +0000
++++ b/subprojects/libcall-ui/src/cui-call.h	2026-11-30 12:16:41.519134314 +0000
+@@ -78,3 +78,4 @@
+ 
+ const char   *cui_call_state_to_string  (CuiCallState state);
+ char         *cui_call_format_duration  (double duration);
++char         *cui_call_format_number    (const char *number);

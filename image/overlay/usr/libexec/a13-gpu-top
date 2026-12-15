@@ -1,0 +1,392 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-gpu-top: the GPU's load and its clients for the top bar's panel
+# (a13-phone@a13, topBar.js), while that panel is open.
+#
+# Two things only root can do here:
+#   - Panfrost counts the GPU's busy time per DRM client (fdinfo's
+#     drm-engine-fragment / drm-engine-vertex-tiler, ns) only while its
+#     profiling is on: the "profiling" file of the GPU's platform device
+#     (root, 0644; panfrost_drv.c profiling_store). The GPU is the device
+#     bound to Panfrost (/sys/bus/platform/drivers/panfrost/: the phone's
+#     13040000.gpu, the tablet's 11500000.gpu), found once at start: the
+#     kernel's binding is the one place that names it. Profiling adds a cycle
+#     counter and two time stamps to every GPU job, so it is on only while a
+#     client asks: the first Sample() turns it on, and it goes off again when
+#     the last client calls Release(), leaves the bus, or has not asked for
+#     PROFILE_HOLD_S. Profiling found on when this starts (set at boot, by
+#     hand) is left on.
+#   - The other accounts' processes (Waydroid's apps, gdm) have their
+#     /proc/PID/fd and fdinfo readable by root only.
+# D-Bus (system bus), started by D-Bus on the first call
+# (org.a13.GpuTop.service -> a13-gpu-top.service), gone again after
+# EXIT_IDLE_S without a client:
+#   org.a13.GpuTop1.Sample() -> s   a JSON object:
+#       {"profiling": bool, "load": 0..1 or null, "clients": [
+#          {"name": comm, "pid": N, "busy": 0..1 or null, "memory": bytes}]}
+#     load: the busiest engine's share of the time since this caller's last
+#     Sample() (null on the first one, or without profiling); the clients
+#     with the most busy time first, then the most memory, at most
+#     MAX_CLIENTS; memory is the client's GPU buffers (drm-resident-memory,
+#     else drm-total-memory, all its DRM files of the GPU's driver).
+#   org.a13.GpuTop1.Release()        the caller's panel closed
+# Who may call: the person at the phone (polkit org.a13.gputop.read:
+# the active session of the seat), checked once per caller's connection.
+# Nothing is written but the profiling switch; nothing is kept on disk.
+#
+# Tests: tools/test-a13-gpu-top.py (the scanner on a fake tree);
+#   a13-gpu-top --root DIR --once      one sample of a fake tree, printed
+#   a13-gpu-top --root DIR --session   the service on the session bus (no
+#                                      polkit), for the twin
+
+import argparse
+import json
+import os
+import sys
+import time
+
+DRIVER = 'panfrost'
+BUS_NAME = 'org.a13.GpuTop'
+OBJ = '/org/a13/GpuTop'
+IFACE = 'org.a13.GpuTop1'
+ACTION = 'org.a13.gputop.read'
+RESCAN_S = 5.0          # new processes are looked for this often
+PROFILE_HOLD_S = 5.0    # a client that has not asked for this long is gone
+EXIT_IDLE_S = 30.0
+MAX_CLIENTS = 5
+MAX_CALLERS = 8
+MIN_GAP_S = 0.25        # a caller's samples closer than this: the last one again
+
+XML = f'''<node>
+  <interface name="{IFACE}">
+    <method name="Sample"><arg type="s" direction="out"/></method>
+    <method name="Release"/>
+  </interface>
+</node>'''
+
+UNITS = {'': 1, 'KiB': 1024, 'MiB': 1024 ** 2, 'GiB': 1024 ** 3}
+
+
+def log(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def parse_fdinfo(text):
+    """{driver, client, engines: {name: ns}, memory: bytes or None}: the
+    same reading as topBarStats.js parseFdinfo()"""
+    out = {'driver': None, 'client': None, 'engines': {}, 'memory': None}
+    resident = total = None
+    for line in text.splitlines():
+        key, sep, value = line.partition(':')
+        if not sep or not key.startswith('drm-'):
+            continue
+        value = value.strip()
+        if key == 'drm-driver':
+            out['driver'] = value
+        elif key == 'drm-client-id':
+            out['client'] = value
+        elif key.startswith('drm-engine-'):
+            num, _, unit = value.partition(' ')
+            if num.isdigit() and unit.strip() == 'ns':
+                out['engines'][key[11:]] = int(num)
+        elif key.startswith(('drm-resident-', 'drm-total-')):
+            num, _, unit = value.partition(' ')
+            unit = unit.strip()
+            if num.isdigit() and unit in UNITS:
+                b = int(num) * UNITS[unit]
+                if key.startswith('drm-resident-'):
+                    resident = (resident or 0) + b
+                else:
+                    total = (total or 0) + b
+    out['memory'] = resident if resident is not None else total
+    return out
+
+
+class Scanner:
+    """The GPU's DRM files of every process: found by a walk of /proc
+    every RESCAN_S, their fdinfo read at every sample."""
+
+    def __init__(self, root=''):
+        self.root = root
+        self.proc = os.path.join(root or '/', 'proc')
+        self.fds = []           # [(pid, fd)]
+        self.scanned = None
+
+    def rescan(self):
+        fds = []
+        for pid in os.listdir(self.proc):
+            if not pid.isdigit():
+                continue
+            d = os.path.join(self.proc, pid, 'fd')
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for fd in names:
+                try:
+                    target = os.readlink(os.path.join(d, fd))
+                except OSError:
+                    continue
+                if target.startswith('/dev/dri/'):
+                    fds.append((pid, fd))
+        self.fds = fds
+
+    def read(self, now):
+        """{pid: {'name', 'clients': {id: parsed}}} of the GPU driver's files"""
+        if self.scanned is None or now - self.scanned >= RESCAN_S:
+            self.rescan()
+            self.scanned = now
+        procs = {}
+        alive = []
+        for pid, fd in self.fds:
+            try:
+                with open(os.path.join(self.proc, pid, 'fdinfo', fd)) as f:
+                    info = parse_fdinfo(f.read())
+            except OSError:
+                continue
+            alive.append((pid, fd))
+            if info['driver'] != DRIVER or info['client'] is None:
+                continue
+            p = procs.get(pid)
+            if p is None:
+                try:
+                    with open(os.path.join(self.proc, pid, 'comm')) as f:
+                        name = f.read().strip()
+                except OSError:
+                    name = pid
+                p = procs[pid] = {'name': name, 'clients': {}}
+            p['clients'][info['client']] = info
+        self.fds = alive
+        return procs
+
+
+def engine_totals(procs):
+    """{client id: {engine: ns}} over all processes"""
+    out = {}
+    for p in procs.values():
+        for cid, info in p['clients'].items():
+            out[cid] = info['engines']
+    return out
+
+
+def summarise(procs, before, dt):
+    """(load, clients) from this reading and the previous engine totals
+    (None: no previous reading); dt in seconds"""
+    now = engine_totals(procs)
+    load = None
+    busy_by_client = {}
+    if before is not None and dt > 0:
+        per_engine = {}
+        for cid, engines in now.items():
+            # a client not in the last reading (new, or found by this
+            # rescan) has its busy time since it began: counted from the
+            # next reading on
+            if cid not in before:
+                continue
+            prev = before[cid]
+            worst = 0
+            for name, ns in engines.items():
+                d = min(max(ns - prev.get(name, ns), 0), dt * 1e9)
+                per_engine[name] = per_engine.get(name, 0) + d
+                worst = max(worst, d)
+            if engines:
+                busy_by_client[cid] = worst / (dt * 1e9)
+        if per_engine:
+            load = min(1.0, max(per_engine.values()) / (dt * 1e9))
+    clients = []
+    for pid, p in procs.items():
+        mem = sum(i['memory'] or 0 for i in p['clients'].values())
+        shares = [busy_by_client[c] for c in p['clients'] if c in busy_by_client]
+        clients.append({'name': p['name'], 'pid': int(pid),
+                        'busy': min(1.0, sum(shares)) if shares else None,
+                        'memory': mem})
+    clients.sort(key=lambda c: (-(c['busy'] or 0), -c['memory'], c['name']))
+    return load, clients[:MAX_CLIENTS], now
+
+
+def find_gpu(root=''):
+    """the GPU's platform device (sys/bus/platform/devices/NAME under root):
+    the first device bound to DRIVER that has a profiling switch, or None"""
+    base = os.path.join(root or '/', 'sys/bus/platform')
+    try:
+        names = sorted(os.listdir(os.path.join(base, 'drivers', DRIVER)))
+    except OSError:
+        return None
+    for name in names:
+        dev = os.path.join(base, 'devices', name)
+        if os.path.isfile(os.path.join(dev, 'profiling')):
+            return dev
+    return None
+
+
+class Profiling:
+    def __init__(self, root=''):
+        gpu = find_gpu(root)
+        self.path = os.path.join(gpu, 'profiling') if gpu else None
+        self.was_on = self.get()
+        self.ours = False
+        self.on_at = 0.0        # when it was turned on (monotonic s)
+        self.failed = False     # said once in the journal, not at every sample
+
+    def get(self):
+        if self.path is None:
+            return False
+        try:
+            with open(self.path) as f:
+                return f.read().strip() == '1'
+        except OSError:
+            return False
+
+    def set(self, on, now=None):
+        if self.was_on:
+            return
+        if on == self.ours:
+            return
+        if self.path is None:
+            if not self.failed:
+                log(f'profiling: no {DRIVER} GPU')
+            self.failed = True
+            return
+        try:
+            with open(self.path, 'w') as f:
+                f.write('1' if on else '0')
+            self.ours = on
+            if on:
+                self.on_at = time.monotonic() if now is None else now
+            self.failed = False
+        except OSError as e:
+            if not self.failed:
+                log(f'profiling: {e}')
+            self.failed = True
+
+
+class Service:
+    def __init__(self, root, bus, test):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.scanner = Scanner(root)
+        self.profiling = Profiling(root)
+        self.bus = bus
+        self.test = test
+        self.callers = {}       # sender -> {'seen', 'prev', 't', 'last', 'watch'}
+        self.allowed = set()
+        self.loop = GLib.MainLoop()
+        self.idle_since = time.monotonic()
+        node = Gio.DBusNodeInfo.new_for_xml(XML)
+        register = getattr(bus, 'register_object_with_closures2', None) or bus.register_object
+        register(OBJ, node.interfaces[0], self.on_call, None, None)
+        GLib.timeout_add_seconds(1, self.housekeeping)
+
+    def run(self):
+        self.loop.run()
+        self.profiling.set(False)
+
+    def on_call(self, conn, sender, path, iface, method, params, inv):
+        if method == 'Release':
+            self.drop(sender)
+            inv.return_value(None)
+            return
+        if method != 'Sample':
+            inv.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', method)
+            return
+        if sender in self.allowed or self.test:
+            self.sample(sender, inv)
+            return
+        self.check(sender, lambda ok: self.sample(sender, inv) if ok else
+                   inv.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
+                                         'only the person at the phone'))
+
+    def check(self, sender, done):
+        GLib, Gio = self.GLib, self.Gio
+        subject = ('system-bus-name', {'name': GLib.Variant('s', sender)})
+        args = GLib.Variant('((sa{sv})sa{ss}us)', (subject, ACTION, {}, 0, ''))
+
+        def answered(bus, result):
+            try:
+                ok = bool(bus.call_finish(result).unpack()[0][0])
+            except GLib.Error as e:
+                log(f'polkit: {e.message}')
+                ok = False
+            if ok:
+                self.allowed.add(sender)
+            done(ok)
+        self.bus.call('org.freedesktop.PolicyKit1', '/org/freedesktop/PolicyKit1/Authority',
+                      'org.freedesktop.PolicyKit1.Authority', 'CheckAuthorization', args,
+                      GLib.VariantType('((bba{ss}))'), Gio.DBusCallFlags.NONE, 5000, None,
+                      answered)
+
+    def sample(self, sender, inv):
+        GLib = self.GLib
+        now = time.monotonic()
+        c = self.callers.get(sender)
+        if c is None:
+            if len(self.callers) >= MAX_CALLERS:
+                inv.return_dbus_error('org.freedesktop.DBus.Error.LimitsExceeded', 'too many')
+                return
+            c = self.callers[sender] = {'prev': None, 't': None, 'last': None}
+            c['watch'] = self.Gio.bus_watch_name_on_connection(
+                self.bus, sender, self.Gio.BusNameWatcherFlags.NONE, None,
+                lambda *_a: self.drop(sender))
+        c['seen'] = now
+        if c['last'] is not None and now - c['t'] < MIN_GAP_S:
+            inv.return_value(GLib.Variant('(s)', (c['last'],)))
+            return
+        self.profiling.set(True, now)
+        procs = self.scanner.read(now)
+        # (a reading from before profiling was on counts nothing: the
+        # engines' time only adds up since then)
+        if c['t'] is not None and c['t'] < self.profiling.on_at:
+            c['prev'] = None
+        dt = now - c['t'] if c['prev'] is not None else 0
+        load, clients, totals = summarise(procs, c['prev'], dt)
+        on = self.profiling.get()
+        c['prev'], c['t'] = totals, now
+        c['last'] = json.dumps({'profiling': on, 'load': load if on else None,
+                                'clients': clients})
+        inv.return_value(GLib.Variant('(s)', (c['last'],)))
+
+    def drop(self, sender):
+        c = self.callers.pop(sender, None)
+        if c is not None and c.get('watch'):
+            self.Gio.bus_unwatch_name(c['watch'])
+        self.allowed.discard(sender)
+        if not self.callers:
+            self.profiling.set(False)
+            self.idle_since = time.monotonic()
+
+    def housekeeping(self):
+        now = time.monotonic()
+        for sender, c in list(self.callers.items()):
+            if now - c['seen'] > PROFILE_HOLD_S:
+                self.drop(sender)
+        if not self.callers and now - self.idle_since > EXIT_IDLE_S:
+            self.loop.quit()
+            return False
+        return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description='the GPU load and clients for the top bar')
+    ap.add_argument('--root', default='', help='a fake tree (tests)')
+    ap.add_argument('--once', action='store_true', help='one sample, printed')
+    ap.add_argument('--session', action='store_true', help='on the session bus, no polkit (tests)')
+    a = ap.parse_args()
+    if a.once:
+        s = Scanner(a.root)
+        procs = s.read(time.monotonic())
+        load, clients, _ = summarise(procs, None, 0)
+        print(json.dumps({'clients': clients}, indent=1))
+        return 0
+    import gi
+    gi.require_version('Gio', '2.0')
+    from gi.repository import Gio
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION if a.session else Gio.BusType.SYSTEM, None)
+    service = Service(a.root, bus, a.session)
+    Gio.bus_own_name_on_connection(bus, BUS_NAME, Gio.BusNameOwnerFlags.NONE, None,
+                                   lambda *_a: service.loop.quit())
+    service.run()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

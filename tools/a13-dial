@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-dial: a voice call through a13-ril. The number is read from the
+# terminal (without echo when it is one) and goes only to a13-ril's
+# command FIFO: not to the command line, the shell's history or any log.
+# From the PC, in the user's own terminal: out/a13ssh /run/a13-dial
+#   a13-dial          ask for the number, dial
+#   a13-dial hangup | answer | speaker | earpiece
+set -eu
+CMD=/run/a13-ril.cmd
+[ -p $CMD ] || { echo "a13-dial: a13-ril is not running ($CMD)" >&2; exit 1; }
+case "${1:-}" in
+hangup|answer|speaker|earpiece)
+	printf '%s\n' "$1" > $CMD
+	exit 0 ;;
+"") ;;
+*)
+	echo "a13-dial: no number on the command line; run it without arguments" >&2
+	exit 2 ;;
+esac
+# on a terminal the number is not echoed; through plain ssh (no -t) the
+# typing is echoed only by the caller's own terminal
+if [ -t 0 ]; then
+	printf 'Number (not shown): ' >&2
+	stty -echo
+	trap 'stty echo' EXIT INT TERM
+	IFS= read -r n
+	stty echo
+	echo >&2
+else
+	printf 'Number, then Enter: ' >&2
+	IFS= read -r n
+fi
+n=$(printf '%s' "$n" | tr -d ' ()-')
+case "$n" in
+''|*[!0-9+*#]*) echo "a13-dial: not a number" >&2; exit 2 ;;
+esac
+printf 'dial %s\n' "$n" > $CMD
+unset n
+echo "a13-dial: dialling; hang up with: a13-dial hangup" >&2

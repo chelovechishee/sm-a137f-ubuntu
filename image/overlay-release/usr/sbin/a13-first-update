@@ -1,0 +1,134 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-first-update: the updates of a freshly installed phone, once, the
+# first time it is online. The usual updates (unattended-upgrades through
+# apt-daily-upgrade.timer) run only on the charger; a phone that is not
+# charged on Wi-Fi in its first days would stay with the image's packages
+# and miss the fixes published since the release.
+#
+# Run by a13-first-update.service: at boot and when a network comes up
+# (NetworkManager's dispatcher, 61-a13-first-update). It goes on only when
+#   - it has not succeeded before (/var/lib/a13-first-update/done), and no
+#     run of unattended-upgrades has (its stamp in /var/lib/apt/periodic:
+#     then the charging-only updates got there first, and this is done);
+#   - apt-daily-upgrade.service is not running (that one goes on alone);
+#   - the phone is online, not over a metered connection (a phone's
+#     hotspot, mobile data);
+#   - on the charger, or the battery at MIN_BATTERY per cent or more.
+# A language package waiting for the network goes first (a13-lang-pack:
+# the person is setting the phone up in that language; up to 15 minutes).
+# An install that stopped half way (dpkg interrupted) is finished first
+# (dpkg --configure -a, dpkg-state.sh). Then, as apt-daily-upgrade does:
+# the snapshot a13-updates goes back to (a13-update-snapshot), the package
+# lists, and unattended-upgrades with the phone's own settings
+# (52a13-unattended-upgrades: Ubuntu's security updates, ours, never a
+# restart), except that it may run on the battery and waits for the
+# package database while another program (Settings installing an extra,
+# a13-lang-pack) uses it (APT_CONFIG: /usr/lib/a13-first-update/apt.conf;
+# the log says who it waits for). A success is recorded and the service
+# turns itself off; anything else waits for the next network or boot.
+#
+#   a13-first-update            the above (root)
+#   a13-first-update status     done, or what it waits for
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE=/var/lib/a13-first-update
+STAMP=/var/lib/apt/periodic/unattended-upgrades-stamp
+MIN_BATTERY=50
+LANG_WAIT=900
+APT_WAIT=1800
+say() { echo "a13-first-update: $*"; }
+. /usr/lib/a13-first-update/dpkg-state.sh
+
+battery() {	# the charge in per cent, empty without a battery
+	for b in /sys/class/power_supply/*; do
+		[ "$(cat "$b/type" 2>/dev/null)" = Battery ] || continue
+		cat "$b/capacity" 2>/dev/null && return
+	done
+}
+
+# NetworkManager's view of the default connection: 1 yes, 3 guessed yes
+# (an Android hotspot says so), as GLib's network monitor reads it
+metered() {
+	m=$(busctl get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
+		org.freedesktop.NetworkManager Metered 2>/dev/null)
+	case $m in "u 1"|"u 3") return 0 ;; esac
+	return 1
+}
+
+# what stops it now, or nothing
+waiting() {
+	if [ "$(nmcli -t -f STATE general 2>/dev/null)" != connected ]; then
+		echo "offline"; return
+	fi
+	if metered; then echo "a metered connection"; return; fi
+	if ! on_ac_power >/dev/null 2>&1; then
+		c=$(battery)
+		if [ -n "$c" ] && [ "$c" -lt "$MIN_BATTERY" ]; then
+			echo "the charger or $MIN_BATTERY % battery (now $c %)"; return
+		fi
+	fi
+}
+
+done_now() {
+	mkdir -p "$STATE"
+	date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/done"
+	# off for good: the package keeps a unit the system turned off off
+	systemctl disable a13-first-update.service >/dev/null 2>&1 || true
+}
+
+if [ -e "$STATE/done" ]; then
+	[ "${1:-}" = status ] && echo "done $(cat "$STATE/done")"
+	exit 0
+fi
+if [ -e "$STAMP" ]; then
+	[ "${1:-}" = status ] && { echo "done (unattended-upgrades ran)"; exit 0; }
+	say "unattended-upgrades has run already: nothing to do"
+	done_now
+	exit 0
+fi
+w=$(waiting)
+if [ "${1:-}" = status ]; then
+	echo "pending${w:+: waiting for $w}"
+	exit 0
+fi
+[ "$(id -u)" = 0 ] || { say "run it as root"; exit 1; }
+if systemctl -q is-active apt-daily-upgrade.service; then
+	say "the usual updates are running: they go on alone"
+	exit 0
+fi
+[ -z "$w" ] || { say "waiting for $w"; exit 0; }
+
+# the language package first: a13-lang-pack lists what waits in
+# /run/a13-lang-pack/pending (empty: nothing); starting its service joins
+# a run already going and returns when it ends
+lang=$(grep -v '^$' /run/a13-lang-pack/pending 2>/dev/null | tr '\n' ' ')
+if [ -n "$lang" ]; then
+	say "the language package first: ${lang% }"
+	timeout "$LANG_WAIT" systemctl start a13-lang-pack.service ||
+		say "the language package is not in yet (a13-lang-pack): the updates go on"
+fi
+
+dpkg_repair || { say "tried again at the next network"; exit 1; }
+say "the first updates"
+/usr/sbin/a13-update-snapshot || say "no snapshot of the package versions (a13-updates cannot go back over this run)"
+apt_wait_free || { say "tried again at the next network"; exit 1; }
+if ! apt-get -q -o DPkg::Lock::Timeout="$APT_WAIT" -o Acquire::Retries=3 update >/dev/null 2>&1; then
+	say "the package lists did not come: tried again at the next network"
+	exit 1
+fi
+# the network may have changed while the lists came
+w=$(waiting)
+[ -z "$w" ] || { say "waiting for $w"; exit 0; }
+# unattended-upgrades waits for the database itself (DPkg::Lock::Timeout
+# in last.conf); this says who it waits for
+apt_wait_free || { say "tried again at the next network"; exit 1; }
+if APT_CONFIG=/usr/lib/a13-first-update/apt.conf unattended-upgrade; then
+	say "done"
+	logger -t a13-first-update "the first updates are installed"
+	done_now
+	exit 0
+fi
+h=$(apt_lock_holder)
+say "unattended-upgrades stopped or failed${h:+ ($h is using the package database)} (its log: /var/log/unattended-upgrades): tried again at the next network"
+exit 1

@@ -1,0 +1,208 @@
+From f1c206fa7f781b3796175a6d4ad5aa9935f1e94f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:39 +0000
+Subject: [PATCH 81/84] arm64: dts: mediatek: mt6768: CONNSYS; Wi-Fi and
+ Bluetooth on the A13
+
+CONNSYS: the AP's window into the block, BTIF, the MCU's reset (TOPRGU),
+the CONN power domain in a child node, the Wi-Fi MAC and the Bluetooth
+controller. On the A13 its DRAM region where Samsung's kernel put it,
+the MT6631's VCN18/28/33 supplies, its pins (GPIOs while off) and the
+PMIC's 26 MHz clock (co-clock, as Samsung's WMT_SOC.cfg has it).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/mt6768.dts
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/a13ve_eur_open_w00_r00.dts
+Data-Source: this phone's stock /vendor/firmware/WMT_SOC.cfg (co_clock_flag)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 83 +++++++++++++++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 44 ++++++++++
+ 2 files changed, 127 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 0564c8996..41deaa737 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -341,6 +341,16 @@ md_lk_tags: modem-tags@9fff0000 {
+ 			no-map;
+ 		};
+ 
++		/*
++		 * CONNSYS's region: the ROM patches and firmware of its MCU,
++		 * Wi-Fi and Bluetooth, its logs. Where Samsung's kernel put it
++		 * (16 MiB aligned, outside the memory above).
++		 */
++		connsys_emi: connsys@bf000000 {
++			reg = <0x0 0xbf000000 0x0 0x00440000>;
++			no-map;
++		};
++
+ 		reserved@bfff0000 {
+ 			reg = <0x0 0xbfff0000 0x0 0x00001000>;
+ 			no-map;
+@@ -623,6 +633,29 @@ mt6358_vsram_gpu_reg: ldo_vsram_gpu {
+ 				regulator-coupled-with = <&mt6358_vgpu_reg>;
+ 				regulator-coupled-max-spread = <100000>;
+ 			};
++
++			/* the MT6631's, off until CONNSYS is used */
++			mt6358_vcn18_reg: ldo_vcn18 {
++				regulator-name = "vcn18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <270>;
++			};
++
++			mt6358_vcn28_reg: ldo_vcn28 {
++				regulator-name = "vcn28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++			};
++
++			/* 3.3 V, as MediaTek's driver sets it */
++			mt6358_vcn33_reg: ldo_vcn33 {
++				regulator-name = "vcn33";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <270>;
++			};
+ 		};
+ 
+ 		keys {
+@@ -642,6 +675,22 @@ home {
+ 	};
+ };
+ 
++/*
++ * CONNSYS with its MT6631. The MT6631 runs on the PMIC's 26 MHz clock
++ * ("co-clock", co_clock_flag=1 in Samsung's WMT_SOC.cfg).
++ */
++&connsys {
++	pinctrl-names = "default", "active";
++	pinctrl-0 = <&connsys_pins_off>;
++	pinctrl-1 = <&connsys_pins_on>;
++	memory-region = <&connsys_emi>;
++	vcn18-supply = <&mt6358_vcn18_reg>;
++	vcn28-supply = <&mt6358_vcn28_reg>;
++	vcn33-supply = <&mt6358_vcn33_reg>;
++	mediatek,co-clock;
++	status = "okay";
++};
++
+ &mfg {
+ 	domain-supply = <&mt6358_vgpu_reg>;
+ };
+@@ -670,6 +719,40 @@ &mmc0 {
+ };
+ 
+ &pio {
++	/* the pins to the MT6631: GPIOs while CONNSYS is off, as Samsung's kernel leaves them */
++	connsys_pins_off: connsys-off-pins {
++		pins-conn {
++			pinmux = <PINMUX_GPIO113__FUNC_GPIO113>,
++				 <PINMUX_GPIO114__FUNC_GPIO114>,
++				 <PINMUX_GPIO115__FUNC_GPIO115>,
++				 <PINMUX_GPIO116__FUNC_GPIO116>,
++				 <PINMUX_GPIO117__FUNC_GPIO117>,
++				 <PINMUX_GPIO118__FUNC_GPIO118>,
++				 <PINMUX_GPIO119__FUNC_GPIO119>,
++				 <PINMUX_GPIO120__FUNC_GPIO120>,
++				 <PINMUX_GPIO121__FUNC_GPIO121>;
++		};
++	};
++
++	connsys_pins_on: connsys-on-pins {
++		/* the clock and data lines: driving 1 (4 mA), as MediaTek's driver sets */
++		pins-bus {
++			pinmux = <PINMUX_GPIO113__FUNC_CONN_TOP_CLK>,
++				 <PINMUX_GPIO114__FUNC_CONN_TOP_DATA>,
++				 <PINMUX_GPIO115__FUNC_CONN_BT_CLK>,
++				 <PINMUX_GPIO116__FUNC_CONN_BT_DATA>;
++			drive-strength = <1>;
++		};
++
++		pins-ctrl {
++			pinmux = <PINMUX_GPIO117__FUNC_CONN_WF_CTRL0>,
++				 <PINMUX_GPIO118__FUNC_CONN_WF_CTRL1>,
++				 <PINMUX_GPIO119__FUNC_CONN_WF_CTRL2>,
++				 <PINMUX_GPIO120__FUNC_CONN_WB_PTA>,
++				 <PINMUX_GPIO121__FUNC_CONN_HRST_B>;
++		};
++	};
++
+ 	i2c0_pins: i2c0-pins {
+ 		pins-bus {
+ 			pinmux = <PINMUX_GPIO82__FUNC_SDA0>,
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 7bddf2040..407ddfd0e 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -564,6 +564,12 @@ spm: power-controller {
+ 				#power-domain-cells = <1>;
+ 				access-controllers = <&infracfg_ao>;
+ 
++				/* Wi-Fi, Bluetooth, GPS and FM */
++				power-domain@MT6768_POWER_DOMAIN_CONN {
++					reg = <MT6768_POWER_DOMAIN_CONN>;
++					#power-domain-cells = <0>;
++				};
++
+ 				/* the multimedia subsystem: display, MDP, SMI */
+ 				power-domain@MT6768_POWER_DOMAIN_DIS {
+ 					reg = <MT6768_POWER_DOMAIN_DIS>;
+@@ -611,6 +617,7 @@ power-domain@MT6768_POWER_DOMAIN_MFG_CORE1 {
+ 		watchdog: watchdog@10007000 {
+ 			compatible = "mediatek,mt6768-wdt", "mediatek,mt6589-wdt";
+ 			reg = <0 0x10007000 0 0x1000>;
++			#reset-cells = <1>;
+ 		};
+ 
+ 		/* LK has set the wrapper and the PMIC up; the kernel only talks */
+@@ -1080,6 +1087,43 @@ dsi0: dsi@14014000 {
+ 			#size-cells = <0>;
+ 			status = "disabled";
+ 		};
++
++		/* Wi-Fi, Bluetooth, GPS and FM: the AP's window into the block */
++		connsys: connsys@18000000 {
++			compatible = "mediatek,mt6768-connsys";
++			/* the window, and BTIF: the AP's byte link to the MCU */
++			reg = <0 0x18000000 0 0x100000>,
++			      <0 0x1100c000 0 0x1000>;
++			interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_BTIF>;
++			clock-names = "btif";
++			resets = <&watchdog MT6768_TOPRGU_CONN_MCU_SW_RST>;
++			mediatek,infracfg = <&infracfg_ao>;
++			status = "disabled";
++
++			/*
++			 * The block's power domain, in a node of its own: on the
++			 * block's node the driver core would power the domain up
++			 * before the driver can hold the MCU in reset.
++			 */
++			power {
++				power-domains = <&spm MT6768_POWER_DOMAIN_CONN>;
++			};
++
++			/* the Wi-Fi MAC: a device on request only, for now */
++			wifi {
++				compatible = "mediatek,mt6768-wmac";
++				interrupts = <GIC_SPI 285 IRQ_TYPE_LEVEL_LOW>;
++			};
++
++			/*
++			 * the Bluetooth controller, on BTIF's STP channel 0: a
++			 * device on request only, for now
++			 */
++			bluetooth {
++				compatible = "mediatek,mt6768-bluetooth";
++			};
++		};
+ 	};
+ 
+ 	/*
+-- 
+2.53.0
+

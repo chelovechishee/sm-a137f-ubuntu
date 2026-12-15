@@ -1,0 +1,16 @@
+# Once per boot, before the Shell starts: the phone's interface (a GNOME
+# Shell extension) on again if GNOME's safe mode left it off
+# (/usr/bin/a13-phone-ui-guard). Started with each session of a user
+# (systemctl --global enable), not for system users (the GDM greeter).
+[Unit]
+Description=The phone's interface on again after GNOME's safe mode
+Before=org.gnome.Shell@wayland.service org.gnome.Shell@x11.service
+ConditionUser=!@system
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/a13-phone-ui-guard boot
+SyslogIdentifier=a13-phone-ui-guard
+
+[Install]
+WantedBy=graphical-session-pre.target

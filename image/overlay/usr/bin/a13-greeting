@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-greeting: a few lines at the top of a terminal: what this is, where
+# it comes from, and how the phone is doing (battery, memory, storage).
+# Off unless the person turns it on, for their own account:
+#
+#   a13-greeting on        from now on in each new terminal (a line in ~/.bashrc)
+#   a13-greeting off       no more (the line taken out)
+#   a13-greeting           the greeting now
+#   a13-greeting --shell   what ~/.bashrc runs: the greeting only on a
+#                          terminal, not under sudo, not with ~/.hushlogin
+#
+# English, and the session's language through the text domain a13-greeting
+# (image/locale/LANG/a13-greeting.po).
+REPO=https://github.com/chelovechishee/sm-a137f-ubuntu
+BAT=/sys/class/power_supply/sm5714-battery
+MARK='# a13-greeting'
+LINE="if [ -x /usr/bin/a13-greeting ]; then /usr/bin/a13-greeting --shell; fi  $MARK"
+RC=$HOME/.bashrc
+export TEXTDOMAIN=a13-greeting TEXTDOMAINDIR=${A13_LOCALEDIR:-/usr/share/locale}
+# shellcheck source=/dev/null
+. gettext.sh 2>/dev/null || { gettext() { printf '%s' "$1"; }; eval_gettext() { eval "printf '%s' \"$1\""; }; }
+
+case ${1:-} in
+on)
+	if grep -qF "$MARK" "$RC" 2>/dev/null; then
+		gettext "The greeting is on already."; echo
+	else
+		printf '\n%s\n' "$LINE" >> "$RC"
+		gettext "The greeting is on: it shows in each new terminal. a13-greeting off turns it off."; echo
+	fi
+	exit 0 ;;
+off)
+	if [ -f "$RC" ] && grep -qF "$MARK" "$RC"; then
+		# the line and the empty line before it out; the rest as it was
+		tmp=$(mktemp "$RC.XXXXXX") || exit 1
+		awk -v m="$MARK" 'index($0, m) { if (held) held = 0; next }
+			held { print ""; held = 0 }
+			$0 == "" { held = 1; next } { print }
+			END { if (held) print "" }' "$RC" > "$tmp" && cat "$tmp" > "$RC"
+		rm -f "$tmp"
+	fi
+	gettext "The greeting is off."; echo
+	exit 0 ;;
+status)
+	if grep -qF "$MARK" "$RC" 2>/dev/null; then echo on; else echo off; fi
+	exit 0 ;;
+--shell)
+	[ -t 1 ] && [ -z "${SUDO_USER:-}" ] && [ ! -e "$HOME/.hushlogin" ] || exit 0 ;;
+'') ;;
+*)
+	sed -n '3,/^# English/p' "$0" | sed '$d; s/^# \{0,1\}//'
+	exit 2 ;;
+esac
+
+if [ -t 1 ] && [ "$(tput colors 2>/dev/null || echo 0)" -ge 8 ]; then
+	B=$'\e[1m' D=$'\e[2m' N=$'\e[0m'
+else
+	B= D= N=
+fi
+
+# Ubuntu's name, our version, the kernel
+os=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")
+os=${os:-Ubuntu}
+ver=$(dpkg-query -W -f '${Version}' a13-support 2>/dev/null)
+kernel=$(uname -r)
+model="Samsung Galaxy A13"
+printf '%s%s%s %s\n' "$B" "$(eval_gettext '$os on the $model')" "$N" \
+	"${D}a13-support ${ver:-?}, $(eval_gettext 'kernel $kernel')$N"
+
+# up since, the battery
+read -r up _ < /proc/uptime
+up=${up%.*}
+h=$((up / 3600)) m=$(printf %02d $((up % 3600 / 60)))
+line=$(eval_gettext 'Up $h h $m min')
+if [ -r "$BAT/capacity" ]; then
+	pct=$(cat "$BAT/capacity")
+	line="$line · $(eval_gettext 'battery $pct %')"
+	case $(cat "$BAT/status" 2>/dev/null) in
+	Charging) line="$line ($(gettext 'charging'))" ;;
+	Full) line="$line ($(gettext 'full'))" ;;
+	esac
+	t=$(cat "$BAT/temp" 2>/dev/null) && [ -n "$t" ] && line="$line · $((t / 10)) °C"
+fi
+echo "$line"
+
+# memory and storage
+read -r used total < <(awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2}
+	END {printf "%.1f %.1f\n", (t - a) / 1048576, t / 1048576}' /proc/meminfo)
+read -r free size < <(df -Pk / | awk 'NR == 2 {printf "%.1f %.1f\n", $4 / 1048576, $2 / 1048576}')
+echo "$(eval_gettext 'Memory: $used of $total GB in use') · $(eval_gettext 'storage: $free GB free of $size GB')"
+printf '%s%s%s\n' "$D" "$REPO · $(gettext 'a13-greeting off: no greeting')" "$N"

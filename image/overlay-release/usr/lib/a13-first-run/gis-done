@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-first-run.service, before the window: the first login has one welcome,
+# ours. Ubuntu's gnome-initial-setup has a second flow for an account's
+# first login ("Welcome to Ubuntu": colours, the App Center;
+# gnome-initial-setup-first-login.service) and one after each Ubuntu
+# release (gnome-initial-setup-upgrade-login.service). They opened at the
+# same time as ours, over it. Both start only without their marks in
+# ~/.config; this writes them, as gnome-initial-setup does when it is
+# done, before either starts (the unit's Before=). Ubuntu's copy of the
+# settings chosen in the first setup (gnome-initial-setup-copy-worker)
+# has run already (the unit's After=).
+set -u
+c=${XDG_CONFIG_HOME:-$HOME/.config}
+v=$(. /etc/os-release && echo "${VERSION_ID:-}")
+mkdir -p "$c/gnome-initial-setup" || exit 0
+[ -e "$c/gnome-initial-setup-done" ] || printf yes > "$c/gnome-initial-setup-done"
+[ -z "$v" ] || : >> "$c/gnome-initial-setup/upgrade-$v-done"
+exit 0

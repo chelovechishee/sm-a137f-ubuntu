@@ -1,0 +1,12 @@
+# Software Updater (update-manager) cannot be laid out on the portrait
+# screen: its window is 1465 points wide and cannot be resized (12-11,
+# the portrait check of every app). Updates are installed by themselves on the
+# charger (unattended-upgrades, etc/apt/apt.conf.d/52a13-unattended-upgrades),
+# so update-notifier neither announces available updates (the notification
+# «Доступно N обновлений» opened that window) nor starts Software Updater
+# by itself every 7 days. Security updates never started it here: they are
+# the unattended run's. update-notifier no longer starts with the session at
+# all (build-rootfs.sh: its autostart Hidden); these keys hold if it is run.
+[com.ubuntu.update-notifier]
+no-show-notifications=true
+regular-auto-launch-interval=36500

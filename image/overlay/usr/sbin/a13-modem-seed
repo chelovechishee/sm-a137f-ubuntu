@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The modem's working copy of its NVRAM (calibration, IMEI, network
+# settings), made once from the phone's own partitions: nvdata/md and
+# md_cmn, protect1 and protect2 (protect_f, protect_s), nvcfg. The modem
+# writes to its NVRAM at every boot; the partitions stay as they were, so
+# a broken copy can always be made again (rm -r /var/lib/a13-md, reboot).
+set -eu
+B=/var/lib/a13-md
+[ -e $B/.seeded ] && exit 0
+T=$B.new
+rm -rf $T
+mkdir -p $T/nvdata $T/data/mdlpm $T/data/vendor_de_md $T/data/log
+cp -a /nvdata/md /nvdata/md_cmn $T/nvdata/
+M=$(mktemp -d)
+for p in protect1:protect_f protect2:protect_s nvcfg:nvcfg; do
+  mount -o ro,nodev,nosuid,noexec,noload /dev/disk/by-partlabel/${p%%:*} $M
+  if [ ${p%%:*} = nvcfg ]; then
+    cp -a $M $T/nvcfg && rm -rf $T/nvcfg/lost+found
+  else
+    cp -a $M/md $T/${p##*:}
+  fi
+  umount $M
+done
+rmdir $M
+# Android's owners (system, radio) are not ours: uid 1000 is the first
+# user here. a13-mdinit runs as root, the copy is root's alone
+chown -R 0:0 $T
+chmod 700 $T
+touch $T/.seeded
+rm -rf $B && mv $T $B
+echo "a13-modem-seed: $B from the partitions"

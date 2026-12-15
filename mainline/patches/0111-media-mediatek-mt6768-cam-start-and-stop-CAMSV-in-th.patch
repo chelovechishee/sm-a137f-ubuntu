@@ -1,0 +1,363 @@
+From e1a33866de41f8468260b01936017581cf6ad2f9 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 19:00:00 +0000
+Subject: [PATCH 111/131] media: mediatek: mt6768-cam: start and stop CAMSV in
+ the vendor's order
+
+With the packer's mode matching the line size (0110), changing the
+format on a running CAMSV (TG off, new values, TG on) left the TG all
+but stopped: about one frame start a second, the DMA's FIFO full, no
+frame end. The vendor's camera stack never changes CAMSV that way. Its
+configuration step (the TG, the top, the frame buffer control, the
+DMA; then the start) does, in this order:
+
+- TG: SEN_MODE's sensor input off, subsampling off, SUB_PERIOD 0, bit 16
+  on, one pixel a clock (bits 1 and 13 off), continuous (VF_CON bit 1
+  off), the grab window. TG_PATH_CFG is not written for a raw input.
+- top: the reset (SW_RST pulse, then the IMGO reset), MODULE_EN's TG and
+  double buffering (DB_EN) on, FMT_SEL, INT_EN, subsampling off, the
+  packer on (bit 3 off), PAK's mode and pixel mode, frame headers off,
+  bit 31 of 0x474 off, 0x488 all ones, SPECIAL_FUN_EN |= 0x61000000.
+- DMA: XSIZE, YSIZE, STRIDE (bits 23 and 21:20 off, bus size 1 and its
+  enable), CROP, CON, CON2, CON3.
+- FBC: CTL1 0, then its mode bit.
+- enables: the TG's input (CMOS_EN), the FBC (enable, bit 22), the DMA
+  (MODULE_EN IMGO), then at the start the data path's clocks (CLK_EN
+  bits 0, 2, 15) and the view finder last.
+
+Registers it changes field by field (SEN_MODE, VF_CON, MODULE_EN, PAK,
+STRIDE, 0x218, 0x474, CLK_EN) keep their other bits. Its stop: the view
+finder off, a wait for the TG to go idle (INTER_ST 13:8 = 1), the reset,
+DB_EN off before MODULE_EN, FMT_SEL, INT_EN and the FBC are cleared,
+DB_EN back on, a second reset, the data path's clocks off.
+
+Do the same. The driver had no 0x218/0x474/0x488 settings, wrote
+TG_PATH_CFG 0x1000, wrote SEN_MODE, MODULE_EN and CLK_EN whole, and
+cleared MODULE_EN while double buffering was on. Frame headers stay
+off (they need an address of their own). At the first stream start the
+registers the start leaves alone are logged at their power-up values,
+and the register dump gets 0x474 and 0x574. debugfs says "start
+sequence: vendor" so that scripts can tell this driver from the last.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 175 ++++++++++++++----
+ 1 file changed, 138 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index af193b724..2f5a4303a 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -32,6 +32,12 @@
+  * An error interrupt is masked when it fires and armed again at the next
+  * frame start, and the interrupt rate has a budget: a DMA overrun stays
+  * asserted while the DMA's FIFO is full, and would fire at the pixel rate.
++ *
++ * CAMSV is started and stopped in the order of the vendor's camera stack,
++ * register by register: a reset, then double buffering on before the
++ * format is set, and the view finder last. The vendor's stop clears
++ * DB_EN before it clears the rest, which says (inferred) that a write
++ * made while DB_EN is set takes effect only at the next frame start.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -112,10 +118,14 @@
+ #define CAMSV_MODULE_EN			0x0010
+ #define CAMSV_TG_EN			BIT(0)
+ #define CAMSV_PAK_EN			BIT(2)
++#define CAMSV_PAK_SEL			BIT(3)	/* the vendor clears it */
+ #define CAMSV_IMGO_EN			BIT(4)
++#define CAMSV_SUB_EN			BIT(5)	/* frame subsampling */
++#define CAMSV_SUB_NUM			GENMASK(13, 8)
+ #define CAMSV_DB_EN			BIT(30)
+ #define CAMSV_FMT_SEL			0x0014
+ #define CAMSV_FMT_TG			GENMASK(2, 0)	/* the input's format */
++#define CAMSV_FMT_SWAP			GENMASK(5, 4)	/* YUV's order: 0 */
+ #define CAMSV_FMT_TG_RAW8		0
+ #define CAMSV_FMT_TG_RAW10		1
+ #define CAMSV_FMT_TG_RAW12		2
+@@ -155,6 +165,7 @@
+ #define CAMSV_PAK_10BIT			1
+ #define CAMSV_PAK_12BIT			2
+ #define CAMSV_PAK_14BIT			3
++#define CAMSV_PAK_PIX_MODE		GENMASK(5, 4)	/* 0: a pixel a clock */
+ 
+ /*
+  * IMGO's frame buffer control: the mode bit is set at configuration, the
+@@ -166,17 +177,34 @@
+ #define CAMSV_FBC_EN			BIT(15)
+ #define CAMSV_FBC_MODE			BIT(16)
+ #define CAMSV_FBC_BIT22			BIT(22)
++#define CAMSV_FBC_SUB_NUM		GENMASK(31, 24)	/* subsampling: 0 */
+ #define CAMSV_FBC_IMGO_CTL2		0x0114
+ #define CAMSV_FBC_DROP_CNT		GENMASK(31, 24)
+ #define CAMSV_FBC_IMGO_ENQ_ADDR		0x0118
+ #define CAMSV_FBC_IMGO_CUR_ADDR		0x011c
+ 
++/*
++ * Three DMA settings the vendor writes at every configuration, meanings
++ * not documented: SPECIAL_FUN_EN bits 24, 29 and 30 set; bit 31 of 0x474
++ * cleared (the vendor's userspace calls 0x474 DMA_RSV1 and 0x488 DMA_RSV6;
++ * its kernel header calls them DMA_RSV2 and DMA_DEBUG_SEL), and 0x488 all
++ * ones.
++ */
++#define CAMSV_SPECIAL_FUN_EN		0x0218
++#define CAMSV_SPECIAL_FUN_VAL		0x61000000
++#define CAMSV_DMA_RSV1			0x0474
++#define CAMSV_DMA_RSV1_BIT31		BIT(31)
++#define CAMSV_DMA_RSV6			0x0488
++#define CAMSV_DMA_RSV6_VAL		0xffffffff
++
+ #define CAMSV_IMGO_BASE_ADDR		0x0220
+ #define CAMSV_IMGO_OFST_ADDR		0x0228
+ #define CAMSV_IMGO_XSIZE		0x0230
+ #define CAMSV_IMGO_YSIZE		0x0234
+ #define CAMSV_IMGO_STRIDE		0x0238
+ #define CAMSV_STRIDE_BUS_SIZE		GENMASK(19, 16)
++#define CAMSV_STRIDE_BITS_21_20		GENMASK(21, 20)	/* the vendor: 0 */
++#define CAMSV_STRIDE_BIT23		BIT(23)		/* the vendor: 0 */
+ #define CAMSV_STRIDE_BUS_SIZE_EN	BIT(24)
+ #define CAMSV_IMGO_CON			0x023c
+ #define CAMSV_IMGO_CON_VAL		0x80000080	/* burst 8, FIFO 0x80 */
+@@ -190,18 +218,24 @@
+ #define CAMSV_DMA_FRAME_HEADER_EN	0x0e00	/* bit 0: a header per frame */
+ #define CAMSV_TG_SEN_MODE		0x0500
+ #define CAMSV_TG_CMOS_EN		BIT(0)
++#define CAMSV_TG_PIX_MODE		(BIT(1) | BIT(13))	/* 0: one pixel */
+ #define CAMSV_TG_BIT16			BIT(16)	/* the vendor sets it always */
++#define CAMSV_TG_SUB_EN			GENMASK(18, 17)	/* subsampling */
+ #define CAMSV_TG_VF_CON			0x0504
+ #define CAMSV_TG_VFDATA_EN		BIT(0)
++#define CAMSV_TG_SINGLE_MODE		BIT(1)	/* clear: continuous */
+ #define CAMSV_TG_GRAB_PXL		0x0508
+ #define CAMSV_TG_GRAB_LIN		0x050c
+ #define CAMSV_TG_GRAB_END		GENMASK(29, 16)
++/* the vendor never writes it for a raw input: left at its reset value */
+ #define CAMSV_TG_PATH_CFG		0x0510
+-#define CAMSV_TG_PATH_CFG_VAL		0x1000
+ #define CAMSV_TG_SOF_CNT		0x0520
+ #define CAMSV_TG_ERR_CTL		0x052c
+ #define CAMSV_TG_FRMSIZE_ST		0x0538
+ #define CAMSV_TG_INTER_ST		0x053c
++#define CAMSV_TG_STATE			GENMASK(13, 8)
++#define CAMSV_TG_STATE_IDLE		1
++#define CAMSV_TG_SUB_PERIOD		0x0574
+ 
+ /*
+  * SMI larb 3: a port uses physical addresses with its MMU_EN bit clear.
+@@ -651,6 +685,15 @@ static void mtk_camsv_program(struct mtk_cam *cam, dma_addr_t addr)
+ 		writel(lower_32_bits(addr), cam->camsv + CAMSV_IMGO_BASE_ADDR);
+ }
+ 
++/*
++ * The vendor's order (its configuration step, then its start): the TG,
++ * the top (after the reset: the TG and double buffering on, the format,
++ * the interrupts, the packer, three DMA settings), the DMA, the frame
++ * buffer control; then the TG's sensor input, the FBC, the DMA, the data
++ * path clocks, and the view finder last. A register the vendor changes
++ * field by field is changed field by field here too: its other bits keep
++ * their reset values. Called after mtk_camsv_reset().
++ */
+ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ {
+ 	const struct mtk_cam_format *cf = cam->cfmt;
+@@ -660,65 +703,108 @@ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ 	/* what the packer makes of a line; the stride may be longer */
+ 	u32 line = cam->fmt.width * cf->bpp / 8;
+ 
+-	mtk_cam_wr(cam, c, CAMSV_MODULE_EN, 0);
+-	mtk_cam_wr(cam, c, CAMSV_INT_EN, 0);
+-	mtk_cam_rd(cam, c, CAMSV_INT_STATUS);
+-
+-	mtk_cam_wr(cam, c, CAMSV_FMT_SEL, FIELD_PREP(CAMSV_FMT_TG, cf->tg_fmt));
+-	mtk_cam_wr(cam, c, CAMSV_PAK, FIELD_PREP(CAMSV_PAK_MODE, cf->pak_mode));
+-	mtk_cam_wr(cam, c, CAMSV_CLK_EN,
+-		   CAMSV_CLK_TG_DP | CAMSV_CLK_PAK_DP | CAMSV_CLK_DMA_DP);
+-
+-	/* the TG grabs the whole frame, one pixel per clock, from (0, 0) */
+-	mtk_cam_wr(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_CMOS_EN | CAMSV_TG_BIT16);
+-	mtk_cam_wr(cam, c, CAMSV_TG_VF_CON, 0);
+-	mtk_cam_wr(cam, c, CAMSV_TG_PATH_CFG, CAMSV_TG_PATH_CFG_VAL);
++	/* the TG: one pixel a clock, every frame, continuous, from (0, 0) */
++	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_CMOS_EN, 0);
++	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_SUB_EN, 0);
++	mtk_cam_wr(cam, c, CAMSV_TG_SUB_PERIOD, 0);
++	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, 0, CAMSV_TG_BIT16);
++	mtk_cam_mask(cam, c, CAMSV_TG_VF_CON,
++		     CAMSV_TG_VFDATA_EN | CAMSV_TG_SINGLE_MODE, 0);
++	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_PIX_MODE, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_TG_GRAB_PXL,
+ 		   FIELD_PREP(CAMSV_TG_GRAB_END, cam->fmt.width));
+ 	mtk_cam_wr(cam, c, CAMSV_TG_GRAB_LIN, FIELD_PREP(CAMSV_TG_GRAB_END, h));
+ 
++	/* the top: the format and the packer, double buffered from here on */
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, 0, CAMSV_TG_EN);
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, 0, CAMSV_DB_EN);
++	mtk_cam_wr(cam, c, CAMSV_FMT_SEL, FIELD_PREP(CAMSV_FMT_TG, cf->tg_fmt) |
++		   FIELD_PREP(CAMSV_FMT_SWAP, 0));
++	mtk_cam_rd(cam, c, CAMSV_INT_STATUS);
++	cam->int_en_all = CAMSV_INT_SOF | CAMSV_INT_PASS1_DON |
++			  CAMSV_INT_SW_PASS1_DON | CAMSV_INT_ERRORS;
++	cam->int_en = cam->int_en_all;
++	mtk_cam_wr(cam, c, CAMSV_INT_EN, cam->int_en);
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, CAMSV_SUB_EN | CAMSV_SUB_NUM, 0);
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, 0, CAMSV_PAK_EN);
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, CAMSV_PAK_SEL, 0);
++	mtk_cam_mask(cam, c, CAMSV_PAK, CAMSV_PAK_MODE,
++		     FIELD_PREP(CAMSV_PAK_MODE, cf->pak_mode));
++	mtk_cam_mask(cam, c, CAMSV_PAK, CAMSV_PAK_PIX_MODE, 0);
++	/* no frame headers: they would need an address of their own */
++	mtk_cam_wr(cam, c, CAMSV_DMA_FRAME_HEADER_EN, 0);
++	mtk_cam_mask(cam, c, CAMSV_DMA_RSV1, CAMSV_DMA_RSV1_BIT31, 0);
++	mtk_cam_wr(cam, c, CAMSV_DMA_RSV6, CAMSV_DMA_RSV6_VAL);
++	mtk_cam_mask(cam, c, CAMSV_SPECIAL_FUN_EN, 0, CAMSV_SPECIAL_FUN_VAL);
++
+ 	/* the image DMA (IMGO): the vendor writes the address at 0x220 */
+-	mtk_cam_wr(cam, c, CAMSV_IMGO_OFST_ADDR, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_XSIZE, line - 1);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_YSIZE, h - 1);
+-	mtk_cam_wr(cam, c, CAMSV_IMGO_STRIDE, bpl | CAMSV_STRIDE_BUS_SIZE_EN |
+-		   FIELD_PREP(CAMSV_STRIDE_BUS_SIZE, 1));
++	mtk_cam_wr(cam, c, CAMSV_IMGO_STRIDE, bpl);
++	mtk_cam_mask(cam, c, CAMSV_IMGO_STRIDE,
++		     CAMSV_STRIDE_BIT23 | CAMSV_STRIDE_BITS_21_20, 0);
++	mtk_cam_mask(cam, c, CAMSV_IMGO_STRIDE, 0, CAMSV_STRIDE_BUS_SIZE_EN |
++		     FIELD_PREP(CAMSV_STRIDE_BUS_SIZE, 1));
++	mtk_cam_wr(cam, c, CAMSV_IMGO_CROP, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_CON, CAMSV_IMGO_CON_VAL);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_CON2, CAMSV_IMGO_CON2_VAL);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_CON3, CAMSV_IMGO_CON3_VAL);
+-	mtk_cam_wr(cam, c, CAMSV_IMGO_CROP, 0);
+-	/* no frame headers: they would go to an address of their own */
+-	mtk_cam_wr(cam, c, CAMSV_DMA_FRAME_HEADER_EN, 0);
++	mtk_cam_wr(cam, c, CAMSV_IMGO_OFST_ADDR, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_BASE_ADDR, lower_32_bits(first));
+ 
+-	/* the frame buffer control: configured, enabled, the first buffer */
++	/* the frame buffer control configured */
+ 	mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, 0);
++	if (cam->fbc)
++		mtk_cam_mask(cam, c, CAMSV_FBC_IMGO_CTL1, 0, CAMSV_FBC_MODE);
++
++	/* the enables: the TG's input, the FBC and its first buffer, the DMA */
++	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, 0, CAMSV_TG_CMOS_EN);
+ 	if (cam->fbc) {
+-		mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_MODE);
+-		mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_MODE |
+-			   CAMSV_FBC_EN | CAMSV_FBC_BIT22);
++		mtk_cam_mask(cam, c, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_SUB_NUM, 0);
++		mtk_cam_mask(cam, c, CAMSV_FBC_IMGO_CTL1, 0, CAMSV_FBC_EN);
++		mtk_cam_mask(cam, c, CAMSV_FBC_IMGO_CTL1, 0, CAMSV_FBC_BIT22);
+ 		mtk_camsv_fbc_push(cam, first);
+ 	}
+ 	cam->drop_cnt = FIELD_GET(CAMSV_FBC_DROP_CNT,
+ 				  mtk_cam_rd(cam, c, CAMSV_FBC_IMGO_CTL2));
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, 0, CAMSV_IMGO_EN);
+ 
+-	cam->int_en_all = CAMSV_INT_SOF | CAMSV_INT_PASS1_DON |
+-			  CAMSV_INT_SW_PASS1_DON | CAMSV_INT_ERRORS;
+-	cam->int_en = cam->int_en_all;
+-	mtk_cam_wr(cam, c, CAMSV_INT_EN, cam->int_en);
+-	mtk_cam_wr(cam, c, CAMSV_MODULE_EN, CAMSV_TG_EN | CAMSV_PAK_EN |
+-		   CAMSV_IMGO_EN | CAMSV_DB_EN);
+-	mtk_cam_wr(cam, c, CAMSV_TG_VF_CON, CAMSV_TG_VFDATA_EN);
++	/* the start: the data path's clocks, then the view finder */
++	mtk_cam_mask(cam, c, CAMSV_CLK_EN, 0, CAMSV_CLK_TG_DP);
++	mtk_cam_mask(cam, c, CAMSV_CLK_EN, 0, CAMSV_CLK_PAK_DP);
++	mtk_cam_mask(cam, c, CAMSV_CLK_EN, 0, CAMSV_CLK_DMA_DP);
++	mtk_cam_mask(cam, c, CAMSV_TG_VF_CON, 0, CAMSV_TG_VFDATA_EN);
+ }
+ 
++/*
++ * The vendor's stop: the view finder off, the TG back to idle (it waits up
++ * to eight frames; the generator is already off here, so not long), a
++ * reset, then the enables cleared with double buffering off so that the
++ * clears take effect at once, double buffering back on, a second reset,
++ * and the data path's clocks off.
++ */
+ static void mtk_camsv_stop(struct mtk_cam *cam)
+ {
+-	mtk_cam_wr(cam, cam->camsv, CAMSV_TG_VF_CON, 0);
+-	mtk_cam_wr(cam, cam->camsv, CAMSV_INT_EN, 0);
+-	mtk_cam_wr(cam, cam->camsv, CAMSV_MODULE_EN, 0);
++	void __iomem *c = cam->camsv;
++	u32 st;
++
++	mtk_cam_mask(cam, c, CAMSV_TG_VF_CON, CAMSV_TG_VFDATA_EN, 0);
++	mtk_cam_wr(cam, c, CAMSV_INT_EN, 0);
++	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_CMOS_EN, 0);
++	if (readl_poll_timeout(c + CAMSV_TG_INTER_ST, st,
++			       FIELD_GET(CAMSV_TG_STATE, st) ==
++			       CAMSV_TG_STATE_IDLE, 100, 50000))
++		dev_dbg(cam->dev, "TG not idle at stop: 0x%08x\n", st);
++	mtk_camsv_reset(cam);
++	mtk_cam_mask(cam, c, CAMSV_MODULE_EN, CAMSV_DB_EN, 0);
++	mtk_cam_wr(cam, c, CAMSV_MODULE_EN, 0);
++	mtk_cam_wr(cam, c, CAMSV_FMT_SEL, 0);
+ 	/* no queued address may outlive the stream's buffers */
+-	mtk_cam_wr(cam, cam->camsv, CAMSV_FBC_IMGO_CTL1, 0);
++	mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, 0);
++	mtk_cam_wr(cam, c, CAMSV_MODULE_EN, CAMSV_DB_EN);
+ 	mtk_camsv_reset(cam);
++	mtk_cam_mask(cam, c, CAMSV_CLK_EN, CAMSV_CLK_TG_DP | CAMSV_CLK_PAK_DP |
++		     CAMSV_CLK_DMA_DP, 0);
+ }
+ 
+ /* the next buffer to write, or the scratch buffer if userspace has none */
+@@ -1140,6 +1226,18 @@ static void mtk_cam_identify(struct mtk_cam *cam)
+ 		 mtk_cam_rd(cam, cam->seninf, SENINF_TOP_MUX_CTRL),
+ 		 mtk_cam_rd(cam, cam->seninf, SENINF_TOP_CAM_MUX_CTRL),
+ 		 mtk_cam_rd(cam, cam->larb, SMI_LARB_NONSEC_CON(0)));
++	/* what the start leaves alone or changes field by field */
++	dev_info(cam->dev,
++		 "CAMSV at power-up: module 0x%08x pak 0x%08x clk 0x%08x special 0x%08x 0x474 0x%08x 0x488 0x%08x; TG mode 0x%08x vf 0x%08x path 0x%08x\n",
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_MODULE_EN),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_PAK),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_CLK_EN),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_SPECIAL_FUN_EN),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_DMA_RSV1),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_DMA_RSV6),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_TG_SEN_MODE),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_TG_VF_CON),
++		 mtk_cam_rd(cam, cam->camsv, CAMSV_TG_PATH_CFG));
+ }
+ 
+ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -1289,7 +1387,7 @@ static const struct {
+ 	{ "CAMSV_DMA_SOFT_RSTSTAT", MTK_CAM_BLOCK_CAMSV, 0x0200 },
+ 	{ "CAMSV_DMA_SOFT_RESET", MTK_CAM_BLOCK_CAMSV, 0x0210 },
+ 	{ "CAMSV_LAST_ULTRA_EN", MTK_CAM_BLOCK_CAMSV, 0x0214 },
+-	{ "CAMSV_SPECIAL_FUN_EN", MTK_CAM_BLOCK_CAMSV, 0x0218 },
++	{ "CAMSV_SPECIAL_FUN_EN", MTK_CAM_BLOCK_CAMSV, CAMSV_SPECIAL_FUN_EN },
+ 	{ "CAMSV_IMGO_BASE_ADDR", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_BASE_ADDR },
+ 	{ "CAMSV_IMGO_OFST_ADDR", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_OFST_ADDR },
+ 	{ "CAMSV_IMGO_XSIZE", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_XSIZE },
+@@ -1301,7 +1399,8 @@ static const struct {
+ 	{ "CAMSV_DMA_ERR_CTRL", MTK_CAM_BLOCK_CAMSV, 0x0440 },
+ 	{ "CAMSV_IMGO_ERR_STAT", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_ERR_STAT },
+ 	{ "CAMSV_DMA_DEBUG_ADDR", MTK_CAM_BLOCK_CAMSV, 0x046c },
+-	{ "CAMSV_DMA_DEBUG_SEL", MTK_CAM_BLOCK_CAMSV, 0x0488 },
++	{ "CAMSV_DMA_RSV1", MTK_CAM_BLOCK_CAMSV, CAMSV_DMA_RSV1 },
++	{ "CAMSV_DMA_RSV6", MTK_CAM_BLOCK_CAMSV, CAMSV_DMA_RSV6 },
+ 	{ "CAMSV_DMA_BW_SELF_TEST", MTK_CAM_BLOCK_CAMSV, 0x048c },
+ 	{ "CAMSV_FRAME_HEADER_EN", MTK_CAM_BLOCK_CAMSV, CAMSV_DMA_FRAME_HEADER_EN },
+ 	{ "CAMSV_IMGO_FH_BASE_ADDR", MTK_CAM_BLOCK_CAMSV, 0x0e04 },
+@@ -1319,6 +1418,7 @@ static const struct {
+ 	{ "CAMSV_TG_FRMSIZE_ST", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_FRMSIZE_ST },
+ 	{ "CAMSV_TG_INTER_ST", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_INTER_ST },
+ 	{ "CAMSV_TG_TIME_STAMP", MTK_CAM_BLOCK_CAMSV, 0x0570 },
++	{ "CAMSV_TG_SUB_PERIOD", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_SUB_PERIOD },
+ 	{ "LARB3_STAT", MTK_CAM_BLOCK_LARB, SMI_LARB_STAT },
+ 	{ "LARB3_CON", MTK_CAM_BLOCK_LARB, 0x0010 },
+ 	{ "LARB3_CMD_THRT_CON", MTK_CAM_BLOCK_LARB, SMI_LARB_CMD_THRT_CON },
+@@ -1371,6 +1471,7 @@ static int mtk_cam_regs_show(struct seq_file *m, void *unused)
+ 	seq_printf(m, "last status 0x%08x, last error 0x%08x, armed 0x%08x, last DMA address 0x%08x\n",
+ 		   stats.last_status, stats.last_error, int_en,
+ 		   stats.last_cur_addr);
++	seq_puts(m, "start sequence: vendor\n");
+ 
+ 	if (pm_runtime_get_if_active(cam->dev) <= 0) {
+ 		seq_puts(m, "powered off: no registers\n");
+-- 
+2.53.0
+

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-accessibility
+X-A13-RAM: 120
+X-A13-Background: no
+X-A13-Estimate: 20 92
+Description: Screen reader and braille (optional feature)
+ Orca reads the screen aloud (Speech Dispatcher with the eSpeak NG voice);
+ BRLTTY shows it on a braille display.
+ Turn the screen reader on in Settings, Accessibility.

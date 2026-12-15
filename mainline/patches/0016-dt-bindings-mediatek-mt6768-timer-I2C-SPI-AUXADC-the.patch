@@ -1,0 +1,107 @@
+From ba78af6a5c57ab925c3804fff703a554a3177e0c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:32 +0000
+Subject: [PATCH 16/84] dt-bindings: mediatek: mt6768: timer, I2C, SPI, AUXADC,
+ thermal and GPU
+
+MT6768 blocks that are those of other MediaTek SoCs: the system timer,
+SPI and the AUXADC as the MT6765's, the I2C controllers as the MT8186's
+(version 2 registers, 36-bit DMA), the Mali-G52 MC2 as the MT8186's. The
+thermal controller gets a compatible of its own: three controllers with a
+bank each, eight sensors, a fourth calibration word.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml  | 5 +++++
+ Documentation/devicetree/bindings/i2c/i2c-mt65xx.yaml        | 4 ++++
+ .../devicetree/bindings/iio/adc/mediatek,mt2701-auxadc.yaml  | 4 ++++
+ .../devicetree/bindings/spi/mediatek,spi-mt65xx.yaml         | 1 +
+ .../devicetree/bindings/thermal/mediatek,thermal.yaml        | 1 +
+ Documentation/devicetree/bindings/timer/mediatek,timer.yaml  | 1 +
+ 6 files changed, 16 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml b/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
+index 9db9f84ad..61c7db3c0 100644
+--- a/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
++++ b/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
+@@ -35,6 +35,11 @@ properties:
+               - rockchip,rk3568-mali
+               - rockchip,rk3576-mali
+           - const: arm,mali-bifrost # Mali Bifrost GPU model/revision is fully discoverable
++      - items:
++          - enum:
++              - mediatek,mt6768-mali
++          - const: mediatek,mt8186-mali
++          - const: arm,mali-bifrost # Mali Bifrost GPU model/revision is fully discoverable
+       - items:
+           - enum:
+               - mediatek,mt8195-mali
+diff --git a/Documentation/devicetree/bindings/i2c/i2c-mt65xx.yaml b/Documentation/devicetree/bindings/i2c/i2c-mt65xx.yaml
+index ecd5783f0..3fe871264 100644
+--- a/Documentation/devicetree/bindings/i2c/i2c-mt65xx.yaml
++++ b/Documentation/devicetree/bindings/i2c/i2c-mt65xx.yaml
+@@ -50,6 +50,10 @@ properties:
+           - enum:
+               - mediatek,mt6795-i2c
+           - const: mediatek,mt8173-i2c
++      - items:
++          - enum:
++              - mediatek,mt6768-i2c
++          - const: mediatek,mt8186-i2c
+       - items:
+           - enum:
+               - mediatek,mt6878-i2c
+diff --git a/Documentation/devicetree/bindings/iio/adc/mediatek,mt2701-auxadc.yaml b/Documentation/devicetree/bindings/iio/adc/mediatek,mt2701-auxadc.yaml
+index d9e825e50..dd865122d 100644
+--- a/Documentation/devicetree/bindings/iio/adc/mediatek,mt2701-auxadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/mediatek,mt2701-auxadc.yaml
+@@ -32,6 +32,10 @@ properties:
+           - enum:
+               - mediatek,mt7623-auxadc
+           - const: mediatek,mt2701-auxadc
++      - items:
++          - enum:
++              - mediatek,mt6768-auxadc
++          - const: mediatek,mt6765-auxadc
+       - items:
+           - enum:
+               - mediatek,mt7981-auxadc
+diff --git a/Documentation/devicetree/bindings/spi/mediatek,spi-mt65xx.yaml b/Documentation/devicetree/bindings/spi/mediatek,spi-mt65xx.yaml
+index 3bf3eb1f8..c51a8034b 100644
+--- a/Documentation/devicetree/bindings/spi/mediatek,spi-mt65xx.yaml
++++ b/Documentation/devicetree/bindings/spi/mediatek,spi-mt65xx.yaml
+@@ -26,6 +26,7 @@ properties:
+           - const: mediatek,mt2712-spi
+       - items:
+           - enum:
++              - mediatek,mt6768-spi
+               - mediatek,mt6779-spi
+               - mediatek,mt8186-spi
+               - mediatek,mt8192-spi
+diff --git a/Documentation/devicetree/bindings/thermal/mediatek,thermal.yaml b/Documentation/devicetree/bindings/thermal/mediatek,thermal.yaml
+index 7bd0955e6..0fa02ee6e 100644
+--- a/Documentation/devicetree/bindings/thermal/mediatek,thermal.yaml
++++ b/Documentation/devicetree/bindings/thermal/mediatek,thermal.yaml
+@@ -24,6 +24,7 @@ properties:
+       - enum:
+           - mediatek,mt2701-thermal
+           - mediatek,mt2712-thermal
++          - mediatek,mt6768-thermal
+           - mediatek,mt7622-thermal
+           - mediatek,mt7986-thermal
+           - mediatek,mt8173-thermal
+diff --git a/Documentation/devicetree/bindings/timer/mediatek,timer.yaml b/Documentation/devicetree/bindings/timer/mediatek,timer.yaml
+index 337580dc7..6abb62145 100644
+--- a/Documentation/devicetree/bindings/timer/mediatek,timer.yaml
++++ b/Documentation/devicetree/bindings/timer/mediatek,timer.yaml
+@@ -40,6 +40,7 @@ properties:
+       # SYST Timers
+       - items:
+           - enum:
++              - mediatek,mt6768-timer
+               - mediatek,mt7629-timer
+               - mediatek,mt8183-timer
+               - mediatek,mt8186-timer
+-- 
+2.53.0
+

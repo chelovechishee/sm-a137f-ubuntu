@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Face unlock: the PIN was just accepted. Run by pam_exec in the auth stack
+# of gdm-password (the login screen and the lock screen), right after
+# common-auth: a wrong PIN never gets here (pam_deny is requisite there).
+# Writes the uptime of now into /run/a13-face/pin/<user> (a13-faced: face
+# unlock only after a PIN since the boot, for HOURS after it, and the failed
+# tries counted from it). Always succeeds: it must never stand in a PIN's way.
+[ "$PAM_TYPE" = auth ] || exit 0
+case "$PAM_USER" in ''|*/*|.*) exit 0 ;; esac
+d=/run/a13-face/pin
+mkdir -p -m 700 /run/a13-face "$d" 2>/dev/null || exit 0
+read -r up _ < /proc/uptime || exit 0
+umask 077
+printf '%s\n' "$up" > "$d/.$PAM_USER.new" && mv -f "$d/.$PAM_USER.new" "$d/$PAM_USER"
+exit 0

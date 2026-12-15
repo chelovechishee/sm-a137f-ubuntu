@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-cjk
+X-A13-RAM: 0
+X-A13-Background: no
+X-A13-Estimate: 61 89
+Description: Chinese, Japanese and Korean fonts (optional feature)
+ Noto Sans and Serif CJK: Chinese, Japanese and Korean text in web pages,
+ messages and documents, in clear type. Without them these characters
+ show in a plainer fallback font.

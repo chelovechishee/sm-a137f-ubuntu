@@ -1,0 +1,10 @@
+[Unit]
+Description=The power key as on a phone: screen off and suspend, screen on
+After=systemd-logind.service
+
+[Service]
+ExecStart=/usr/bin/a13-powerkey
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,61 @@
+From 9fac65f46c0215a62fc4c689f23b7571b0b3bc36 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 17:21:54 +0000
+Subject: [PATCH 146/151] soc: mediatek: mtk-connsys-gps: the co-clock, efuse
+ and LNA pin ioctls
+
+MediaTek's daemon asks three more things on open; answer as the
+phone's Android driver did:
+- 11, the co-clock flag: 1. The GNSS core shares the 26 MHz crystal
+  (WMT_SOC.cfg co_clock_flag=1; the CONSYS build of the vendor driver
+  returns WMT's flag). With 0 the daemon sets up a TCXO instead.
+- 9, the efuse: 0, none on this SoC.
+- 16, the LNA pin: 0 copied out (wmt_gps_lna_pin=0; the LNA is our
+  GPIO, driven on open).
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0), vendor/mediatek/kernel_modules/connectivity/gps/
+Data-Source: this phone's stock /vendor/firmware/WMT_SOC.cfg (co_clock_flag)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-connsys-gps.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mtk-connsys-gps.c b/drivers/soc/mediatek/mtk-connsys-gps.c
+index ed669a769..86e82ccb1 100644
+--- a/drivers/soc/mediatek/mtk-connsys-gps.c
++++ b/drivers/soc/mediatek/mtk-connsys-gps.c
+@@ -58,11 +58,13 @@
+  */
+ #define STPGPS_IOC_HW_VERSION		7	/* u32: the MCU's hw version */
+ #define STPGPS_IOC_FW_VERSION		8	/* u32: its ROM's version */
++#define STPGPS_IOC_EFUSE		9	/* none on this SoC: 0 */
+ #define STPGPS_IOC_RTC_FLAG		10	/* the RTC lost power: no */
+-#define STPGPS_IOC_CO_CLOCK_FLAG	11	/* 0, as Android's build */
++#define STPGPS_IOC_CO_CLOCK_FLAG	11	/* 1: the modem's crystal (WMT_SOC.cfg) */
+ #define STPGPS_IOC_STATUS		13	/* 0, or a reset (below) */
+ #define STPGPS_IOC_TAKE_WAKELOCK	14
+ #define STPGPS_IOC_GIVE_WAKELOCK	15
++#define STPGPS_IOC_LNA_PIN		16	/* u32: the WMT config's LNA pin, 0 */
+ #define STPGPS_IOC_LISTEN_RESET		20	/* waits for a session's end */
+ #define STPGPS_IOC_BOOT_TIME		28	/* struct mtk_gps_boot_time */
+ 
+@@ -319,8 +321,16 @@ static long mtk_gps_ioctl(struct file *file, unsigned int cmd,
+ 				     (u32 __user *)uarg))
+ 			ret = -EFAULT;
+ 		break;
++	case STPGPS_IOC_EFUSE:
+ 	case STPGPS_IOC_RTC_FLAG:
++		break;
+ 	case STPGPS_IOC_CO_CLOCK_FLAG:
++		/* the GNSS core runs from the 26 MHz crystal of the modem */
++		ret = 1;
++		break;
++	case STPGPS_IOC_LNA_PIN:
++		if (put_user(0, (u32 __user *)uarg))
++			ret = -EFAULT;
+ 		break;
+ 	case STPGPS_IOC_STATUS:
+ 		if (READ_ONCE(gps->lost) || READ_ONCE(gps->gone))
+-- 
+2.53.0
+

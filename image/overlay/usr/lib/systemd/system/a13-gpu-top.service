@@ -1,0 +1,33 @@
+# The GPU's load and clients for the top bar's panel (a13-phone@a13,
+# topBar.js): /usr/libexec/a13-gpu-top. Started by D-Bus while the panel is
+# open (org.a13.GpuTop), gone 30 s after it closed. It writes Panfrost's
+# profiling switch (sysfs, root) and reads every process's DRM fdinfo
+# (/proc/PID/fd and fdinfo: CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH); nothing
+# else.
+[Unit]
+Description=The GPU's load and clients for the top bar (a13-gpu-top)
+
+[Service]
+Type=dbus
+BusName=org.a13.GpuTop
+ExecStart=/usr/libexec/a13-gpu-top
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# (/sys stays writable for the profiling switch: no ProtectKernelTunables)
+Nice=5

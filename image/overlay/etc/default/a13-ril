@@ -1,0 +1,6 @@
+# a13-ril (a13-ril.service): when it holds off system sleep.
+#   radio  while the radio is on: for a kernel whose modem cannot wake the
+#          phone from s2idle (a sleeping phone would miss calls)
+#   call   only during a call and for 15 s after an SMS (the default): the
+#          modem wakes the phone for calls and SMS (a13-sleepd sleeps it)
+A13_RIL_HOLD=call

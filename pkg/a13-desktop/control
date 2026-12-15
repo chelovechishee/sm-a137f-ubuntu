@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-desktop (pkg/a13-desktop/build.sh packs it; --refresh remakes this
+# file from the archive's ubuntu-desktop-minimal, arm64).
+# From: ubuntu-desktop-minimal 1.570.4
+Package: a13-desktop
+Version: 1.570.4+a13.3
+Architecture: all
+Section: metapackages
+Depends: alsa-base, alsa-utils, anacron, at-spi2-core, bc, ca-certificates, dmz-cursor-theme, feedbackd, fontconfig, fonts-dejavu-core, foomatic-db-compressed-ppds, gdm3, ghostscript, gnome-control-center, gnome-menus, gnome-session-canberra, gnome-settings-daemon, gnome-shell, gnome-shell-ubuntu-extensions, gstreamer1.0-alsa, gstreamer1.0-packagekit, gstreamer1.0-plugins-base-apps, inputattach, iw, language-selector-common, language-selector-gnome, libatk-adaptor, libnotify-bin, libsasl2-modules, nautilus, openprinting-ppds, pipewire-pulse, printer-driver-pnm2ppa, rfkill, software-properties-common, spice-vdagent, ubuntu-drivers-common, ubuntu-release-upgrader-gtk, ubuntu-session, ubuntu-settings, unzip, update-manager, update-notifier, wireplumber, wpasupplicant, xdg-terminal-exec, xdg-user-dirs, xdg-user-dirs-gtk, xkb-data, yelp, zenity, zip
+Recommends: apport-gtk, appstream, apt-config-icons-hidpi, avahi-daemon, baobab, bluez, bluez-cups, cups, cups-bsd, cups-client, cups-filters, dirmngr, fonts-liberation, fonts-noto-color-emoji, fonts-noto-core, fonts-ubuntu, gamemode, gir1.2-gmenu-3.0, gnome-bluetooth-sendto, gnome-calculator, gnome-characters, gnome-clocks, gnome-disk-utility, gnome-font-viewer, gnome-initial-setup, gnome-keyring, gnome-logs, gnome-text-editor, gpg-agent, gsettings-ubuntu-schemas, gst-audio-thumbnailer, gst-video-thumbnailer, gvfs-fuse, ibus, ibus-gtk, ibus-gtk3, ibus-table, im-config, laptop-detect, libglib2.0-bin, libnss-mdns, libpam-fprintd, libpam-gnome-keyring, libpam-sss, libspa-0.2-bluetooth, libwmf-0.2-7-gtk, loupe, nautilus-sendto, network-manager, network-manager-openvpn-gnome, network-manager-pptp-gnome, packagekit, papers, pcmciautils, plymouth-theme-spinner, policykit-desktop-privileges, printer-driver-brlaser, printer-driver-c2esp, printer-driver-foo2zjs, printer-driver-m2300w, printer-driver-min12xxw, printer-driver-ptouch, printer-driver-pxljr, printer-driver-sag-gdi, printer-driver-splix, ptyxis, resources, seahorse, systemd-oomd, ubuntu-docs, ubuntu-insights, ubuntu-report, ubuntu-wallpapers, whoopsie, wsdd, xcursor-themes, xdg-desktop-portal-gnome, xdg-utils, yaru-theme-gnome-shell, yaru-theme-gtk, yaru-theme-icon, yaru-theme-sound
+Description: the desktop of the Samsung Galaxy A13 (SM-A137F) port
+ Ubuntu's minimal desktop as the release image installs it: the
+ dependencies of ubuntu-desktop-minimal, and its recommends without the
+ packages of the optional features, so that removing a feature in
+ Settings frees their space (with ubuntu-desktop-minimal installed, apt
+ would keep them, recommended by it).

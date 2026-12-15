@@ -1,0 +1,14 @@
+# /etc/default/a13-wifi-watchdog: settings of a13-wifi-watchdog (all optional)
+# seconds between rounds
+#PERIOD=30
+# failed rounds in a row before a step: group frames, unicast
+#GROUP_FAIL_ROUNDS=4
+#UNICAST_FAIL_ROUNDS=3
+# no judgement for this long after a connection, a wake or a step (s)
+#GRACE=90
+# steps: 1 the connection made again, 2 Wi-Fi off and on, 3 the Wi-Fi device
+# made again (a13-wifi-mainline); at most MAX_PER_HOUR steps an hour
+#MAX_LEVEL=2
+#MAX_PER_HOUR=4
+# 1: log and take snapshots, but take no step
+DRY_RUN=0

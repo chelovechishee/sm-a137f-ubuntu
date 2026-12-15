@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The first updates of a new install, once, the first time the phone is
+# online (a13-first-update): at boot and when a network comes up
+# (/usr/lib/NetworkManager/dispatcher.d/61-a13-first-update). Turns itself
+# off after a success; the usual updates stay apt-daily-upgrade's (on the
+# charger).
+[Unit]
+Description=The first updates after the install
+ConditionPathExists=!/var/lib/a13-first-update/done
+After=NetworkManager.service network-online.target apt-daily.service apt-daily-upgrade.service
+
+[Service]
+Type=oneshot
+# the phone does not sleep while they install (as apt-daily-upgrade)
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block --who=a13-first-update "--why=The first updates" /usr/sbin/a13-first-update
+Nice=10
+IOSchedulingClass=idle
+# the language package (15 min), the package database while another
+# program installs (up to 30 min, twice), then the updates
+TimeoutStartSec=180min
+KillMode=process
+TimeoutStopSec=15min
+
+[Install]
+WantedBy=multi-user.target

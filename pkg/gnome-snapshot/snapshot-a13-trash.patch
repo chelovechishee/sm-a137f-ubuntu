@@ -1,0 +1,208 @@
+Description: «Удалить» moves a shot to the Trash, the toast offers Undo
+ Snapshot's gallery deleted the file for good (g_file_delete), with no
+ question and no undo: one mis-tap in a two-item menu lost a photo. Now the
+ file goes to the Trash (g_file_trash, as Files does; Shotwell and Files show
+ it there) and the toast «Снимок перемещён в корзину» has «Отменить» for 7
+ s, which moves the newest trashed copy of that path back (trash:// of gvfs,
+ as Files restores) and puts it back into the gallery in date order (and on
+ the camera's thumbnail if it is the newest). If the Trash fails, the file
+ and the gallery item stay and a toast says so.
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+diff --git a/src/utils.rs b/src/utils.rs
+index 35d5fdf..300bfa2 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -152,3 +152,4 @@ pub fn gallery_item_menu(is_picture: bool) -> gio::Menu {
+ 
+     menu
+ }
++
+diff --git a/src/widgets/gallery.rs b/src/widgets/gallery.rs
+index d046335..befd3bb 100644
+--- a/src/widgets/gallery.rs
++++ b/src/widgets/gallery.rs
+@@ -441,34 +441,148 @@ impl Gallery {
+         }
+     }
+ 
++    // a13: "Delete" moves the file to the Trash and the toast offers Undo,
++    // which brings it back to where it was (Snapshot deleted for good, with no
++    // question and no undo)
+     async fn delete(&self) -> anyhow::Result<()> {
+         let imp = self.imp();
+ 
+-        if let Some(item) = imp.sliding_view.current_page() {
+-            let is_last = imp
+-                .sliding_view
+-                .pages()
+-                .first()
+-                .is_some_and(|page| page == &item);
++        let Some(item) = imp.sliding_view.current_page() else {
++            anyhow::bail!("Sliding view does not currently have a page");
++        };
++        let file = item.file();
++        let is_picture = item.is_picture();
++        let window = self.root().and_downcast::<crate::Window>().unwrap();
+ 
+-            imp.sliding_view.remove(&item);
++        // into the Trash first: if that fails, the item stays where it is
++        if let Err(err) = file.trash_future(glib::Priority::default()).await {
++            window.send_toast(&gettext("Could not move to the Trash"));
++            return Err(err.into());
++        }
+ 
+-            let file = item.file();
+-            file.delete_future(glib::Priority::default()).await?;
++        let is_last = imp
++            .sliding_view
++            .pages()
++            .first()
++            .is_some_and(|page| page == &item);
++        imp.sliding_view.remove(&item);
++        self.load_neighbor_pages();
++        self.emit_item_removed(is_last);
++
++        let title = if is_picture {
++            gettext("Picture moved to the Trash")
++        } else {
++            gettext("Video moved to the Trash")
++        };
++        let toast = adw::Toast::builder()
++            .title(title)
++            .button_label(gettext("_Undo"))
++            .timeout(7)
++            .build();
++        toast.connect_button_clicked(glib::clone!(
++            #[weak(rename_to = obj)]
++            self,
++            move |_| {
++                let file = file.clone();
++                log::info!("Undo: restoring {}", file.uri());
++                glib::spawn_future_local(async move {
++                    if let Err(err) = obj.restore(&file, is_picture).await {
++                        log::error!("Could not restore {}: {err}", file.uri());
++                        let window = obj.root().and_downcast::<crate::Window>().unwrap();
++                        window.send_toast(&gettext("Could not restore it, see the Trash"));
++                    }
++                });
++            }
++        ));
++        window.add_toast(toast);
+ 
+-            let window = self.root().and_downcast::<crate::Window>().unwrap();
+-            if item.is_picture() {
+-                window.send_toast(&gettext("Picture deleted"));
+-            } else {
+-                window.send_toast(&gettext("Video deleted"));
++        Ok(())
++    }
++
++    // Moves the newest trashed copy of `original` back (the trash:// of gvfs,
++    // as Files restores) and puts it back into the gallery in date order.
++    async fn restore(&self, original: &gio::File, is_picture: bool) -> anyhow::Result<()> {
++        let Some(original_path) = original.path() else {
++            anyhow::bail!("not a local file");
++        };
++        let trash = gio::File::for_uri("trash:///");
++        let enumerator = trash
++            .enumerate_children_future(
++                "standard::name,trash::orig-path,trash::deletion-date",
++                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
++                glib::Priority::default(),
++            )
++            .await?;
++
++        let mut newest: Option<(gio::File, i64)> = None;
++        loop {
++            let infos = enumerator
++                .next_files_future(50, glib::Priority::default())
++                .await?;
++            if infos.is_empty() {
++                break;
++            }
++            for info in infos {
++                let orig = info.attribute_byte_string("trash::orig-path");
++                if orig.as_deref().map(std::path::Path::new) != Some(original_path.as_path()) {
++                    continue;
++                }
++                let when = info.deletion_date().map(|d| d.to_unix()).unwrap_or(0);
++                if newest.as_ref().is_none_or(|(_, t)| when >= *t) {
++                    newest = Some((trash.child(info.name()), when));
++                }
+             }
+-            self.load_neighbor_pages();
++        }
++        let Some((trashed, _)) = newest else {
++            anyhow::bail!("not in the Trash");
++        };
+ 
+-            self.emit_item_removed(is_last);
++        let (moved, _progress) = trashed.move_future(
++            original,
++            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
++            glib::Priority::default(),
++        );
++        moved.await?;
++        log::info!("Restored {}", original.uri());
+ 
+-            Ok(())
++        self.insert_restored(original, is_picture).await;
++
++        Ok(())
++    }
++
++    async fn insert_restored(&self, file: &gio::File, is_picture: bool) {
++        let imp = self.imp();
++        let stamp = |file: &gio::File| -> u64 {
++            file.query_info(
++                &ATTRIBUTES,
++                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
++                gio::Cancellable::NONE,
++            )
++            .ok()
++            .and_then(|info| info.creation_date_time().or(info.modification_date_time()))
++            .map(|d| d.to_unix() as u64 * 1_000_000 + d.microsecond() as u64)
++            .unwrap_or_default()
++        };
++
++        // pages run from the newest (0) to the oldest
++        let restored = stamp(file);
++        let pages = imp.sliding_view.pages();
++        let pos = pages
++            .iter()
++            .position(|page| stamp(&page.file()) < restored)
++            .unwrap_or(pages.len());
++
++        let item: crate::GalleryItem = if is_picture {
++            crate::GalleryPicture::new(file, true).upcast()
+         } else {
+-            anyhow::bail!("Sliding view does not currently have a page");
++            crate::GalleryVideo::new(file, true).upcast()
++        };
++        imp.sliding_view.insert(&item, pos);
++        imp.sliding_view.scroll_to(&item);
++        self.load_neighbor_pages();
++        if pos == 0 {
++            // the newest again: the camera's thumbnail shows it
++            self.emit_item_added(&item);
+         }
+     }
+ }
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index 2596f15..c8824b5 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -453,6 +453,10 @@ impl Window {
+         self.imp().toast_overlay.add_toast(toast);
+     }
+ 
++    pub fn add_toast(&self, toast: adw::Toast) {
++        self.imp().toast_overlay.add_toast(toast);
++    }
++
+     pub fn set_shutter_enabled(&self, enabled: bool) {
+         self.action_set_enabled("win.take-picture", enabled);
+     }

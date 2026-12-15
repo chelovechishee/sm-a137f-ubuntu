@@ -1,0 +1,12 @@
+// The photos to a computer over USB: a user's session on the phone's screen
+// may start and stop its own a13-mtp@USER.service (a13-mtp-notify's
+// «Передать фото» and «Выключить») without a password. a13-mtp prepare
+// checks again, as root, that the session is unlocked and a computer is on
+// the cable.
+polkit.addRule(function(action, subject) {
+	if (action.id == "org.freedesktop.systemd1.manage-units" &&
+	    action.lookup("unit") == "a13-mtp@" + subject.user + ".service" &&
+	    (action.lookup("verb") == "start" || action.lookup("verb") == "stop") &&
+	    subject.local && subject.active)
+		return polkit.Result.YES;
+});

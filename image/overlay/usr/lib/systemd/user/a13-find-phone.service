@@ -1,0 +1,18 @@
+# "Find my phone" by SMS (a13-find-phone): the secret word from a trusted
+# number rings the phone loudly and answers with an SMS. Its settings are
+# the user's (~/.config/a13/find-phone.conf, a13-find-phone word/add); with
+# none it only waits. Started with the session (systemctl --global enable),
+# not for system users (the GDM greeter).
+[Unit]
+Description=Find my phone by SMS (a13-find-phone)
+PartOf=gnome-session.target
+After=gnome-session.target
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/bin/a13-find-phone run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=gnome-session.target

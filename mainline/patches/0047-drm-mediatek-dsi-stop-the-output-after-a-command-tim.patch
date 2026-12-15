@@ -1,0 +1,159 @@
+From 1400bdc2d79274c6d7e61a09f8c5aca392ad6893 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 47/84] drm/mediatek: dsi: stop the output after a command
+ timed out
+
+A DSI command that never completes leaves the engine busy, and
+everything after it ran into that:
+
+- the interrupt handler waited for the engine without a bound, holding
+  its CPU in the interrupt for good: now 1000 tries, then a warning;
+- the video started into the busy engine ran the pipeline into a stuck
+  output: a command that timed out since power-on now leaves the video
+  off, transfers fail (-EIO, -ENODEV while powered off), and power-off
+  does not wait for a frame's end;
+- with no frame ending, no vblank came, and every later commit, the one
+  at shutdown too, waited out its timeout: the bridge marks the crtc
+  state no_vblank, and the crtc then leaves the event to the helpers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_crtc.c |  3 +-
+ drivers/gpu/drm/mediatek/mtk_dsi.c  | 52 +++++++++++++++++++++++++++--
+ 2 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+index 97e3ff412..4cf9cbc55 100644
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -856,7 +856,8 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	if (mtk_crtc->event && mtk_crtc_state->base.event)
+ 		drm_err(dev, "new event while there is still a pending event\n");
+ 
+-	if (mtk_crtc_state->base.event) {
++	/* no vblank will come (a dead output): the helpers fake its event */
++	if (mtk_crtc_state->base.event && !crtc_state->no_vblank) {
+ 		mtk_crtc_state->base.event->pipe = drm_crtc_index(crtc);
+ 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+ 
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 989e732ac..6c4a0f60a 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -221,6 +221,7 @@ struct mtk_dsi {
+ 	int refcount;
+ 	bool enabled;
+ 	bool lanes_ready;
++	bool cmd_failed;	/* since power-on, a command timed out */
+ 	u32 irq_data;
+ 	wait_queue_head_t irq_wait_queue;
+ 	const struct mtk_dsi_driver_data *driver_data;
+@@ -631,6 +632,8 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
+ 					       dsi->irq_data & irq_flag,
+ 					       jiffies);
+ 	if (ret == 0) {
++		dsi->cmd_failed = true;
++
+ 		drm_warn(drm, "Wait DSI IRQ(0x%08x) Timeout\n", irq_flag);
+ 
+ 		mtk_dsi_enable(dsi);
+@@ -649,10 +652,19 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
+ 	status = readl(dsi->regs + DSI_INTSTA) & flag;
+ 
+ 	if (status) {
++		int i = 0;
++
++		/*
++		 * A bounded wait: an engine stuck busy (a command it never
++		 * finished) would otherwise hold this CPU in the interrupt
++		 * for good, and everything served by it with it.
++		 */
+ 		do {
+ 			mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+ 			tmp = readl(dsi->regs + DSI_INTSTA);
+-		} while (tmp & DSI_BUSY);
++		} while ((tmp & DSI_BUSY) && ++i < 1000);
++		if (tmp & DSI_BUSY)
++			dev_warn_ratelimited(dsi->host.dev, "engine stays busy: %08x\n", tmp);
+ 
+ 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+ 		mtk_dsi_irq_data_set(dsi, status);
+@@ -730,6 +742,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 		goto err_disable_engine_clk;
+ 	}
+ 
++	dsi->cmd_failed = false;
++
+ 	mtk_dsi_enable(dsi);
+ 
+ 	/*
+@@ -794,7 +808,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 	 * after dsi is fully set.
+ 	 */
+ 	/* the end of a frame comes only while video runs */
+-if (readl(dsi->regs + DSI_MODE_CTRL) & MODE) {
++	if ((readl(dsi->regs + DSI_MODE_CTRL) & MODE) && !dsi->cmd_failed) {
+ 		mtk_dsi_stop(dsi);
+ 		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 	} else {
+@@ -822,6 +836,15 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
+ 	if (dsi->enabled)
+ 		return;
+ 
++	/*
++	 * A command that never finished leaves the engine busy: video
++	 * started into it would only run the pipeline into a stuck output.
++	 */
++	if (dsi->cmd_failed) {
++		dev_err(dsi->host.dev, "a command failed: video not started\n");
++		return;
++	}
++
+ 	mtk_dsi_set_mode(dsi);
+ 	mtk_dsi_start(dsi);
+ 
+@@ -916,8 +939,27 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
+ 	return MODE_OK;
+ }
+ 
++/*
++ * With the video never started (a command failed), no frame ends and no
++ * vblank comes: let the helpers fake them, or every later commit, the
++ * one at shutdown too, waits out its timeout.
++ */
++static int mtk_dsi_bridge_atomic_check(struct drm_bridge *bridge,
++				       struct drm_bridge_state *bridge_state,
++				       struct drm_crtc_state *crtc_state,
++				       struct drm_connector_state *conn_state)
++{
++	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
++
++	if (dsi->cmd_failed)
++		crtc_state->no_vblank = true;
++
++	return 0;
++}
++
+ static const struct drm_bridge_funcs mtk_dsi_bridge_funcs = {
+ 	.attach = mtk_dsi_bridge_attach,
++	.atomic_check = mtk_dsi_bridge_atomic_check,
+ 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+ 	.atomic_disable = mtk_dsi_bridge_atomic_disable,
+ 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+@@ -1161,6 +1203,12 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	u32 dsi_mode;
+ 	int ret, i;
+ 
++	/* powered off (its clocks gated), or stuck on an earlier command */
++	if (!dsi->refcount)
++		return -ENODEV;
++	if (dsi->cmd_failed)
++		return -EIO;
++
+ 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+ 	if (dsi_mode & MODE) {
+ 		mtk_dsi_stop(dsi);
+-- 
+2.53.0
+

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Started by a13-login-setup.path, and at every start before GDM (the
+# account may have been made while the path unit did not run)
+[Unit]
+Description=The session and the automatic login of the phone's account
+Before=display-manager.service
+After=dbus.service
+# no start limit: making the account writes /etc/passwd and /etc/shadow
+# several times within a second (useradd, the groups, the password), each
+# a start through the path unit; after five, systemd's default limit failed
+# the service and with it the path unit, before the password was set
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-login-setup
+
+[Install]
+WantedBy=graphical.target

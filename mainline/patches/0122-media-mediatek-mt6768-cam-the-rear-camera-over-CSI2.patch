@@ -1,0 +1,867 @@
+From a4c00a59b23f61cbabc66165da580ef0030655a8 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 122/131] media: mediatek: mt6768-cam: the rear camera over
+ CSI2
+
+A camera on each of two CSI-2 ports: port 0, CSI1 into SENINF3 (the
+front camera, as before), port 1, CSI2 into SENINF5. The vendor's
+sensor-interface library sets both up the same way but for the
+registers' places: the SENINF top's PHY control (0x20, 0x24), the D-PHY
+halves (CSI1A/B at 0x11c12000, CSI2A/B at 0x11c14000), the SENINF input
+and its number in the top mux (3 -> 2, 5 -> 4). Those make a port
+table; the PHY, receiver and mux code takes a port.
+
+The video node's inputs: 0 the test pattern, 1 the camera on CSI1, 2
+the camera on CSI2, named after the port and the sensor ("CSI2: s5kjn1
+4-002d"); an input whose camera is not bound is listed and refused. The
+lowest-numbered camera bound is the default input until userspace picks
+one. SENINF has a sink pad for each port (the second after the source,
+so the old pad numbers stay). A sensor's subdev node is made when it
+binds, not when all have bound: a camera that fails to probe no longer
+takes the other's controls away.
+
+debugfs dumps SENINF5's registers too, and the MIPI block's only for
+the halves whose gates are open (CSI0A and the streaming port's); its
+writes likewise.
+
+sensor_pad_lines is now 0 by default: with the front camera the TG
+finished every frame with no lines below its window (the sensor's
+vertical blanking is enough).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 419 +++++++++++++-----
+ 1 file changed, 298 insertions(+), 121 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 0839620be..36aae5c68 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -3,17 +3,20 @@
+  * MediaTek MT6768 camera: the sensor interface (SENINF) and one CAMSV DMA
+  * engine, which writes raw Bayer frames to memory without the ISP.
+  *
+- * The video node has two inputs. Input 0, the test pattern: SENINF1's
++ * The video node has three inputs. Input 0, the test pattern: SENINF1's
+  * generator -> SENINF mux 1 -> CAMSV1 (0x1a050000) -> memory, which proves
+  * the mux, CAMSV's timing generator (TG), its packer, its DMA, its interrupt
+- * and the buffer handling without a sensor. Input 1, the camera (the
+- * default once its sensor is bound): the sensor's 4-lane CSI-2 link -> the
+- * CSI1 D-PHY (CSI1A and CSI1B, 0x11c12000) -> SENINF3's CSI-2 receiver ->
+- * mux 1 -> CAMSV1. On this board CSI1 is shared through an analog switch
+- * (GPIO 91, high for the front camera), which the board's DT sets.
++ * and the buffer handling without a sensor. Inputs 1 and 2, the cameras on
++ * the node's ports 0 and 1: a sensor's 4-lane CSI-2 link -> the CSI1 D-PHY
++ * (CSI1A and CSI1B, 0x11c12000) -> SENINF3's CSI-2 receiver, or the CSI2
++ * D-PHY (CSI2A and CSI2B, 0x11c14000) -> SENINF5's, -> mux 1 -> CAMSV1. The
++ * first camera bound becomes the default input; one camera streams at a
++ * time. On the Galaxy A13 CSI1 is shared through an analog switch (GPIO 91,
++ * high for the front camera), which the board's DT sets.
+  *
+  * The CSI-2 setup follows the vendor's camera stack (its sensor-interface
+- * library) register by register: CSI1 is SENINF3's port, its four data lanes
++ * library) register by register, the same for both ports but for the
++ * registers' places: CSIn is its SENINF input's port, its four data lanes
+  * are CSIxA lanes 0-1 and CSIxB lanes 0-1 with the clock on CSIxA lane 2,
+  * the receiver's settle count is fixed (0x15) and the PHY calibrates itself
+  * after its bandgap starts. The vendor also trims the PHY's termination
+@@ -23,9 +26,14 @@
+  * the node's list, the gates of CSI0A, CSI1A and CSI1B are opened here, and
+  * the analog registers are touched only while they are open.
+  *
+- * The TG must see lines after its window in every frame (see below), so
+- * the camera's image is the sensor's frame less a few lines at the bottom
+- * (sensor_pad_lines): the TG's window ends before the sensor's frame does.
++ * Both ports run a pixel a clock into CAMSV's TG, whose clock (546 MHz) is
++ * then the most a link may carry at its peak: a sensor's link must stay
++ * below that (CSI-2 at 4 lanes: 1365 Mbit/s a lane for RAW10).
++ *
++ * The TG must see lines after the generator's window in every frame (see
++ * below); with a sensor its vertical blanking is enough (tried with the
++ * front camera), so the camera's image is the sensor's frame, unless
++ * sensor_pad_lines takes lines off its bottom.
+  *
+  * CAMSV's packer writes RAW8 as bytes (V4L2_PIX_FMT_SGRBG8, the default:
+  * any userspace reads it), and wider pixels as a little-endian bit stream,
+@@ -107,6 +115,7 @@
+ #define SENINF_TOP_MUX_CTRL		0x0008	/* a nibble per mux: its input */
+ #define SENINF_TOP_CAM_MUX_CTRL		0x0010	/* a nibble per consumer: its mux */
+ #define SENINF_TOP_PHY_CTL_CSI1		0x0020	/* CSI1's lanes into SENINF3 */
++#define SENINF_TOP_PHY_CTL_CSI2		0x0024	/* CSI2's lanes into SENINF5 */
+ #define SENINF_PHY_2D1C			BIT(0)	/* the port as two halves */
+ #define SENINF_PHY_CK_SEL_1		GENMASK(10, 8)
+ #define SENINF_PHY_CK_SEL_1_4LANE	2	/* the clock on CSIxA lane 2 */
+@@ -200,6 +209,9 @@
+ #define MIPI_RX_CSI0A			0x0000
+ #define MIPI_RX_CSI1A			0x2000
+ #define MIPI_RX_CSI1B			0x3000
++#define MIPI_RX_CSI2A			0x4000
++#define MIPI_RX_CSI2B			0x5000
++#define MIPI_RX_BLOCK			0x1000
+ #define MIPI_RX_ANA00			0x0000
+ #define MIPI_RX_BG_LPF_EN		BIT(2)
+ #define MIPI_RX_BG_CORE_EN		BIT(3)
+@@ -232,8 +244,6 @@
+ #define MIPI_RX_BYTECK_INV_L2		BIT(2)
+ 
+ /* the front camera's path: CSI1 into SENINF3 */
+-#define MTK_CAM_CSI_SENINF		0x2000	/* SENINF3's block */
+-#define MTK_CAM_CSI_SENINF_ID		2	/* its number in the top mux */
+ #define MTK_CAM_CSI_LANES		4
+ 
+ /* CAMSV */
+@@ -387,9 +397,9 @@ static bool tpg_pad = true;
+ module_param(tpg_pad, bool, 0644);
+ MODULE_PARM_DESC(tpg_pad, "run the test-pattern generator a few lines past the TG's window (read at stream start)");
+ 
+-static unsigned int sensor_pad_lines = 8;
++static unsigned int sensor_pad_lines;
+ module_param(sensor_pad_lines, uint, 0644);
+-MODULE_PARM_DESC(sensor_pad_lines, "the sensor's lines below the TG's window, 0-64 (read when the camera input or its format is set)");
++MODULE_PARM_DESC(sensor_pad_lines, "the sensor's lines below the TG's window, 0-64 (default 0; read when a camera input or its format is set)");
+ 
+ #define MTK_CAM_SENSOR_PAD_MAX		64
+ 
+@@ -422,9 +432,11 @@ MODULE_PARM_DESC(sensor_pad_lines, "the sensor's lines below the TG's window, 0-
+  */
+ #define MTK_CAM_TPG_PAD_LINES		8
+ 
++/* a sink pad for each CSI-2 port: CSI1's, then CSI2's after the source */
+ enum {
+ 	MTK_SENINF_PAD_SINK,
+ 	MTK_SENINF_PAD_SOURCE,
++	MTK_SENINF_PAD_SINK2,
+ 	MTK_SENINF_PADS,
+ };
+ 
+@@ -435,9 +447,61 @@ enum {
+ 	MTK_CAM_BLOCK_MIPIRX,
+ };
+ 
++/* the video node's inputs: the test pattern, then a camera for each port */
+ enum {
+ 	MTK_CAM_INPUT_TPG,
+-	MTK_CAM_INPUT_SENSOR,
++	MTK_CAM_INPUT_CSI1,
++	MTK_CAM_INPUT_CSI2,
++	MTK_CAM_INPUTS,
++};
++
++/*
++ * A CSI-2 port: the SENINF top's control of its PHY lanes, its D-PHY halves
++ * in the MIPI block, the SENINF input it feeds (as the vendor maps them:
++ * CSI1 -> SENINF3, CSI2 -> SENINF5) and that input's number in the top mux.
++ */
++struct mtk_cam_csi_port {
++	const char *name;
++	u32 phy_ctl;
++	u32 rx_a;
++	u32 rx_b;
++	u32 seninf;
++	u32 seninf_id;
++	u32 sink_pad;
++};
++
++static const struct mtk_cam_csi_port mtk_cam_csi_ports[] = {
++	{
++		.name = "CSI1",
++		.phy_ctl = SENINF_TOP_PHY_CTL_CSI1,
++		.rx_a = MIPI_RX_CSI1A,
++		.rx_b = MIPI_RX_CSI1B,
++		.seninf = 0x2000,
++		.seninf_id = 2,
++		.sink_pad = MTK_SENINF_PAD_SINK,
++	}, {
++		.name = "CSI2",
++		.phy_ctl = SENINF_TOP_PHY_CTL_CSI2,
++		.rx_a = MIPI_RX_CSI2A,
++		.rx_b = MIPI_RX_CSI2B,
++		.seninf = 0x4000,
++		.seninf_id = 4,
++		.sink_pad = MTK_SENINF_PAD_SINK2,
++	},
++};
++
++#define MTK_CAM_PORTS			ARRAY_SIZE(mtk_cam_csi_ports)
++
++/* a camera: its sensor once bound, and the sensor's source pad */
++struct mtk_cam_sensor {
++	struct v4l2_subdev *sd;
++	u32 pad;
++};
++
++/* the notifier's connection to a port's sensor */
++struct mtk_cam_async {
++	struct v4l2_async_connection asc;
++	unsigned int port;
+ };
+ 
+ struct mtk_cam_format {
+@@ -501,6 +565,7 @@ struct mtk_cam {
+ 	void __iomem *larb;
+ 	void __iomem *mipirx;		/* NULL: no camera input */
+ 	bool csi_on;			/* the MIPI gates open: its registers ours */
++	const struct mtk_cam_csi_port *csi;	/* the port they are open for */
+ 	int irq;
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+@@ -517,11 +582,11 @@ struct mtk_cam {
+ 	struct v4l2_ctrl_handler ctrls;
+ 	struct v4l2_ctrl *test_pattern;
+ 
+-	/* the camera: its sensor, once bound, and its source pad */
++	/* the cameras, a port each */
+ 	struct v4l2_async_notifier notifier;
+-	struct v4l2_subdev *sensor;
+-	u32 sensor_pad;
++	struct mtk_cam_sensor sensors[2];
+ 	unsigned int input;		/* MTK_CAM_INPUT_*, under lock */
++	bool input_auto;		/* the input the binding picked */
+ 	u32 pad_lines;			/* the stream's sensor_pad_lines */
+ 
+ 	struct video_device vdev;
+@@ -567,6 +632,24 @@ static inline struct mtk_cam_buffer *to_cam_buf(struct vb2_v4l2_buffer *vb)
+ 	return container_of(vb, struct mtk_cam_buffer, vb);
+ }
+ 
++static_assert(ARRAY_SIZE(((struct mtk_cam *)0)->sensors) == MTK_CAM_PORTS);
++
++/* the camera input's port and sensor; NULL for the test pattern */
++static const struct mtk_cam_csi_port *mtk_cam_input_port(unsigned int input)
++{
++	if (input < MTK_CAM_INPUT_CSI1 || input >= MTK_CAM_INPUTS)
++		return NULL;
++	return &mtk_cam_csi_ports[input - MTK_CAM_INPUT_CSI1];
++}
++
++static struct mtk_cam_sensor *mtk_cam_input_sensor(struct mtk_cam *cam,
++						   unsigned int input)
++{
++	if (!mtk_cam_input_port(input))
++		return NULL;
++	return &cam->sensors[input - MTK_CAM_INPUT_CSI1];
++}
++
+ /*
+  * Register access. The callers hold a runtime PM reference; the check is
+  * the last line of defence against a bus stall, which hangs the SoC.
+@@ -699,7 +782,7 @@ static void mtk_seninf_stop(struct mtk_cam *cam)
+ }
+ 
+ /* ------------------------------------------------------------------------
+- * The camera: CSI1's D-PHY, SENINF3's CSI-2 receiver, mux 1
++ * The cameras: a port's D-PHY, its SENINF input's CSI-2 receiver, mux 1
+  */
+ 
+ /* poll the PHY's calibration as the vendor does: 100 times, 30 us apart */
+@@ -718,22 +801,24 @@ static u32 mtk_csi_phy_cal_wait(struct mtk_cam *cam, u32 half)
+ }
+ 
+ /*
+- * CSI1 as one 4-lane D-PHY port, in the vendor's order: the lane roles
++ * A port as one 4-lane D-PHY port, in the vendor's order: the lane roles
+  * (CSIxA lane 2 the clock, the others data), the byte clock inversions
+  * (CSIxB: lane 0's only, as the vendor sets it), the equalisers, two
+  * analog settings, the bandgap (core, 30 us, then its filter), and the
+  * calibration, which the vendor waits for but does not check.
+  */
+-static void mtk_csi_phy_on(struct mtk_cam *cam)
++static void mtk_csi_phy_on(struct mtk_cam *cam,
++			   const struct mtk_cam_csi_port *port)
+ {
+ 	void __iomem *rx = cam->mipirx;
+-	u32 a = MIPI_RX_CSI1A, b = MIPI_RX_CSI1B, cal_a, cal_b;
++	u32 a = port->rx_a, b = port->rx_b, cal_a, cal_b;
+ 
+ 	/* the gates first: CSI0A's too, whose register 0x40 is set below */
+ 	mtk_cam_mask(cam, rx, MIPI_RX_CSI0A + MIPI_RX_WRAPPER80, 0,
+ 		     MIPI_RX_CSR_CSI_EN);
+ 	mtk_cam_mask(cam, rx, a + MIPI_RX_WRAPPER80, 0, MIPI_RX_CSR_CSI_EN);
+ 	mtk_cam_mask(cam, rx, b + MIPI_RX_WRAPPER80, 0, MIPI_RX_CSR_CSI_EN);
++	cam->csi = port;
+ 	WRITE_ONCE(cam->csi_on, true);
+ 
+ 	mtk_cam_mask(cam, rx, a + MIPI_RX_ANA00,
+@@ -783,46 +868,50 @@ static void mtk_csi_phy_on(struct mtk_cam *cam)
+ 
+ 	cal_a = mtk_csi_phy_cal_wait(cam, a);
+ 	cal_b = mtk_csi_phy_cal_wait(cam, b);
+-	dev_info(cam->dev, "CSI1 PHY up: calibration CSI1A 0x%08x, CSI1B 0x%08x%s\n",
+-		 cal_a, cal_b, (cal_a & MIPI_RX_CAL_DONE) &&
++	dev_info(cam->dev, "%s PHY up: calibration %sA 0x%08x, %sB 0x%08x%s\n",
++		 port->name, port->name, cal_a, port->name, cal_b,
++		 (cal_a & MIPI_RX_CAL_DONE) &&
+ 		 (cal_b & MIPI_RX_CAL_DONE) ? "" : " (not done; the vendor goes on)");
+ }
+ 
+ /* the vendor's stop: the bandgap off in both halves; then the gates */
+-static void mtk_csi_phy_off(struct mtk_cam *cam)
++static void mtk_csi_phy_off(struct mtk_cam *cam,
++			    const struct mtk_cam_csi_port *port)
+ {
+ 	void __iomem *rx = cam->mipirx;
+ 
+-	mtk_cam_mask(cam, rx, MIPI_RX_CSI1A + MIPI_RX_ANA00,
++	mtk_cam_mask(cam, rx, port->rx_a + MIPI_RX_ANA00,
+ 		     MIPI_RX_BG_CORE_EN | MIPI_RX_BG_LPF_EN, 0);
+-	mtk_cam_mask(cam, rx, MIPI_RX_CSI1B + MIPI_RX_ANA00,
++	mtk_cam_mask(cam, rx, port->rx_b + MIPI_RX_ANA00,
+ 		     MIPI_RX_BG_CORE_EN | MIPI_RX_BG_LPF_EN, 0);
+ 	WRITE_ONCE(cam->csi_on, false);
+-	mtk_cam_mask(cam, rx, MIPI_RX_CSI1A + MIPI_RX_WRAPPER80,
++	mtk_cam_mask(cam, rx, port->rx_a + MIPI_RX_WRAPPER80,
+ 		     MIPI_RX_CSR_CSI_EN, 0);
+-	mtk_cam_mask(cam, rx, MIPI_RX_CSI1B + MIPI_RX_WRAPPER80,
++	mtk_cam_mask(cam, rx, port->rx_b + MIPI_RX_WRAPPER80,
+ 		     MIPI_RX_CSR_CSI_EN, 0);
+ 	mtk_cam_mask(cam, rx, MIPI_RX_CSI0A + MIPI_RX_WRAPPER80,
+ 		     MIPI_RX_CSR_CSI_EN, 0);
+ }
+ 
+ /*
+- * SENINF3 takes CSI1 as one 4-lane port, then the PHY, the lane order
++ * The port's SENINF input takes it as one 4-lane port, then the PHY, the
++ * lane order
+  * (data lanes 0-3 from PHY data lanes 1, 2, 0, 3: CSIxA lane 1, CSIxB
+  * lane 0, CSIxA lane 0, CSIxB lane 1), the receiver (four data lanes and
+  * the clock lane, the vendor's timing and sync settings, every interrupt
+  * enabled and cleared), then mux 1 from it, as the vendor's mux setup for
+  * a MIPI source: one pixel a clock, the FIFO's full-write mode 2.
+  */
+-static void mtk_seninf_start_csi(struct mtk_cam *cam)
++static void mtk_seninf_start_csi(struct mtk_cam *cam,
++				 const struct mtk_cam_csi_port *port)
+ {
+ 	void __iomem *s = cam->seninf;
+-	void __iomem *in = cam->seninf + MTK_CAM_CSI_SENINF;
++	void __iomem *in = cam->seninf + port->seninf;
+ 	u32 val;
+ 
+ 	mtk_cam_wr(cam, s, SENINF_TOP_CTRL,
+ 		   SENINF_TOP_PCLK_EN | SENINF_TOP_PCLK2_EN);
+-	mtk_cam_mask(cam, s, SENINF_TOP_PHY_CTL_CSI1,
++	mtk_cam_mask(cam, s, port->phy_ctl,
+ 		     SENINF_PHY_2D1C | SENINF_PHY_CK_SEL_1 |
+ 		     SENINF_PHY_LANE_MUX_EN,
+ 		     FIELD_PREP(SENINF_PHY_CK_SEL_1, SENINF_PHY_CK_SEL_1_4LANE) |
+@@ -833,7 +922,7 @@ static void mtk_seninf_start_csi(struct mtk_cam *cam)
+ 	mtk_cam_mask(cam, in, SENINF_CTRL_EXT, SENINF_CTRL_EXT_NCSI2_EN,
+ 		     SENINF_CTRL_EXT_CSI2_EN);
+ 
+-	mtk_csi_phy_on(cam);
++	mtk_csi_phy_on(cam, port);
+ 
+ 	mtk_cam_mask(cam, in, SENINF_LANE_MUX,
+ 		     SENINF_LANE_MUX_LN(0) | SENINF_LANE_MUX_LN(1) |
+@@ -869,7 +958,7 @@ static void mtk_seninf_start_csi(struct mtk_cam *cam)
+ 	mtk_cam_wr(cam, in, SENINF_CSI2_INT_STATUS, 0xffffffff);
+ 	mtk_cam_wr(cam, in, SENINF_CSI2_B10, 0x1f);
+ 
+-	/* mux 1 from SENINF3; every consumer, CAMSV1 among them, mux 1 */
++	/* mux 1 from the input; every consumer, CAMSV1 among them, mux 1 */
+ 	val = SENINF_MUX_EN | FIELD_PREP(SENINF_MUX_SRC_SEL, SENINF_SRC_MIPI) |
+ 	      FIELD_PREP(SENINF_MUX_FIFO_FULL_WR, 2) |
+ 	      FIELD_PREP(SENINF_MUX_FIFO_FLUSH_EN, 0x1b) |
+@@ -889,18 +978,19 @@ static void mtk_seninf_start_csi(struct mtk_cam *cam)
+ 	mtk_cam_mask(cam, s, SENINF_MUX_CTRL_EXT, 0, SENINF_MUX_EXT_BIT8);
+ 
+ 	mtk_cam_mask(cam, s, SENINF_TOP_MUX_CTRL, GENMASK(3, 0),
+-		     MTK_CAM_CSI_SENINF_ID);
++		     port->seninf_id);
+ 	mtk_cam_wr(cam, s, SENINF_TOP_CAM_MUX_CTRL, 0);
+ }
+ 
+ /* what the receiver and the TG saw: for the log at the stream's end */
+-static void mtk_seninf_csi_report(struct mtk_cam *cam)
++static void mtk_seninf_csi_report(struct mtk_cam *cam,
++				  const struct mtk_cam_csi_port *port)
+ {
+-	void __iomem *in = cam->seninf + MTK_CAM_CSI_SENINF;
++	void __iomem *in = cam->seninf + port->seninf;
+ 
+ 	dev_info(cam->dev,
+-		 "CSI-2: status 0x%08x, debug port 0x%08x, clock lane 0x%08x, lanes 0x%08x 0x%08x 0x%08x 0x%08x; mux 0x%08x 0x%08x; TG frame 0x%08x\n",
+-		 mtk_cam_rd(cam, in, SENINF_CSI2_INT_STATUS),
++		 "%s CSI-2: status 0x%08x, debug port 0x%08x, clock lane 0x%08x, lanes 0x%08x 0x%08x 0x%08x 0x%08x; mux 0x%08x 0x%08x; TG frame 0x%08x\n",
++		 port->name, mtk_cam_rd(cam, in, SENINF_CSI2_INT_STATUS),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_DGB),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_LNRC_FSM),
+ 		 mtk_cam_rd(cam, in, SENINF_CSI2_LNRC_FSM + 4),
+@@ -913,19 +1003,20 @@ static void mtk_seninf_csi_report(struct mtk_cam *cam)
+ }
+ 
+ /* the vendor's disable: the port's routing off, the receiver, the PHY */
+-static void mtk_seninf_stop_csi(struct mtk_cam *cam)
++static void mtk_seninf_stop_csi(struct mtk_cam *cam,
++				const struct mtk_cam_csi_port *port)
+ {
+-	void __iomem *in = cam->seninf + MTK_CAM_CSI_SENINF;
++	void __iomem *in = cam->seninf + port->seninf;
+ 
+ 	mtk_cam_mask(cam, cam->seninf, SENINF_MUX_CTRL, SENINF_MUX_EN, 0);
+-	mtk_cam_mask(cam, cam->seninf, SENINF_TOP_PHY_CTL_CSI1,
++	mtk_cam_mask(cam, cam->seninf, port->phy_ctl,
+ 		     SENINF_PHY_LANE_MUX_EN, 0);
+ 	mtk_cam_mask(cam, in, SENINF_CTRL, SENINF_CTRL_EN, 0);
+ 	mtk_cam_mask(cam, in, SENINF_CTRL_EXT,
+ 		     SENINF_CTRL_EXT_CSI2_EN | SENINF_CTRL_EXT_NCSI2_EN, 0);
+ 	mtk_cam_mask(cam, in, SENINF_CSI2_CTL, SENINF_CSI2_DATA_LANES |
+ 		     SENINF_CSI2_CLOCK_LANE_EN, 0);
+-	mtk_csi_phy_off(cam);
++	mtk_csi_phy_off(cam, port);
+ }
+ 
+ /*
+@@ -935,28 +1026,32 @@ static void mtk_seninf_stop_csi(struct mtk_cam *cam)
+  */
+ static int mtk_seninf_start_sensor(struct mtk_cam *cam)
+ {
+-	struct v4l2_subdev *sensor = cam->sensor;
++	const struct mtk_cam_csi_port *port = mtk_cam_input_port(cam->input);
++	struct mtk_cam_sensor *sensor = mtk_cam_input_sensor(cam, cam->input);
+ 	int ret;
+ 
+-	ret = pm_runtime_resume_and_get(sensor->dev);
++	ret = pm_runtime_resume_and_get(sensor->sd->dev);
+ 	if (ret)
+ 		return ret;
+ 
+-	mtk_seninf_start_csi(cam);
+-	ret = v4l2_subdev_enable_streams(sensor, cam->sensor_pad, BIT_ULL(0));
++	mtk_seninf_start_csi(cam, port);
++	ret = v4l2_subdev_enable_streams(sensor->sd, sensor->pad, BIT_ULL(0));
+ 	if (ret) {
+-		mtk_seninf_stop_csi(cam);
+-		pm_runtime_put(sensor->dev);
++		mtk_seninf_stop_csi(cam, port);
++		pm_runtime_put(sensor->sd->dev);
+ 	}
+ 	return ret;
+ }
+ 
+ static void mtk_seninf_stop_sensor(struct mtk_cam *cam)
+ {
+-	mtk_seninf_csi_report(cam);
+-	v4l2_subdev_disable_streams(cam->sensor, cam->sensor_pad, BIT_ULL(0));
+-	mtk_seninf_stop_csi(cam);
+-	pm_runtime_put(cam->sensor->dev);
++	const struct mtk_cam_csi_port *port = mtk_cam_input_port(cam->input);
++	struct mtk_cam_sensor *sensor = mtk_cam_input_sensor(cam, cam->input);
++
++	mtk_seninf_csi_report(cam, port);
++	v4l2_subdev_disable_streams(sensor->sd, sensor->pad, BIT_ULL(0));
++	mtk_seninf_stop_csi(cam, port);
++	pm_runtime_put(sensor->sd->dev);
+ }
+ 
+ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
+@@ -967,7 +1062,7 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
+ 	 * Called from the video node's streaming paths, which hold the
+ 	 * device powered. The input was fixed when the stream started.
+ 	 */
+-	if (cam->input == MTK_CAM_INPUT_SENSOR) {
++	if (cam->input != MTK_CAM_INPUT_TPG) {
+ 		if (enable)
+ 			return mtk_seninf_start_sensor(cam);
+ 		mtk_seninf_stop_sensor(cam);
+@@ -1024,7 +1119,7 @@ static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
+ {
+ 	struct v4l2_mbus_framefmt *f;
+ 
+-	/* the source follows the sink */
++	/* the source follows the sink set last */
+ 	if (fmt->pad == MTK_SENINF_PAD_SOURCE)
+ 		return v4l2_subdev_get_fmt(sd, state, fmt);
+ 
+@@ -1038,7 +1133,7 @@ static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
+ 	fmt->format.field = V4L2_FIELD_NONE;
+ 	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
+ 
+-	f = v4l2_subdev_state_get_format(state, MTK_SENINF_PAD_SINK);
++	f = v4l2_subdev_state_get_format(state, fmt->pad);
+ 	*f = fmt->format;
+ 	f = v4l2_subdev_state_get_format(state, MTK_SENINF_PAD_SOURCE);
+ 	*f = fmt->format;
+@@ -1448,21 +1543,22 @@ static irqreturn_t mtk_cam_irq(int irq, void *data)
+  */
+ 
+ /*
+- * The image the camera input gives: the sensor's active format less the
++ * The image a camera input gives: the sensor's active format less the
+  * lines below the TG's window. Called under the video node's lock.
+  */
+ static int mtk_cam_sensor_image(struct mtk_cam *cam,
+ 				struct v4l2_mbus_framefmt *mf, u32 *pad_lines)
+ {
++	struct mtk_cam_sensor *sensor = mtk_cam_input_sensor(cam, cam->input);
+ 	struct v4l2_subdev_format sfmt = {
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+-		.pad = cam->sensor_pad,
+ 	};
+ 	int ret;
+ 
+-	if (!cam->sensor)
++	if (!sensor || !sensor->sd)
+ 		return -ENODEV;
+-	ret = v4l2_subdev_call_state_active(cam->sensor, pad, get_fmt, &sfmt);
++	sfmt.pad = sensor->pad;
++	ret = v4l2_subdev_call_state_active(sensor->sd, pad, get_fmt, &sfmt);
+ 	if (ret)
+ 		return ret;
+ 	*mf = sfmt.format;
+@@ -1479,7 +1575,7 @@ static void mtk_cam_try_fmt(struct mtk_cam *cam, struct v4l2_pix_format *pix)
+ 	struct v4l2_mbus_framefmt mf;
+ 	u32 pad_lines;
+ 
+-	if (cam && cam->input == MTK_CAM_INPUT_SENSOR &&
++	if (cam && cam->input != MTK_CAM_INPUT_TPG &&
+ 	    !mtk_cam_sensor_image(cam, &mf, &pad_lines)) {
+ 		cf = mtk_cam_find_code(mf.code);
+ 		pix->width = mf.width;
+@@ -1570,17 +1666,35 @@ static int mtk_cam_enum_framesizes(struct file *file, void *fh,
+ 	return 0;
+ }
+ 
++/*
++ * Input 0 the test pattern, 1 and 2 the cameras on CSI1 and CSI2, named
++ * after the port and the sensor (an unbound camera's input is listed, as
++ * the numbers stay put, and not selectable)
++ */
+ static int mtk_cam_enum_input(struct file *file, void *fh,
+ 			      struct v4l2_input *inp)
+ {
+ 	struct mtk_cam *cam = video_drvdata(file);
++	const struct mtk_cam_csi_port *port = mtk_cam_input_port(inp->index);
++	struct mtk_cam_sensor *sensor;
+ 
+-	if (inp->index == MTK_CAM_INPUT_TPG)
++	if (inp->index == MTK_CAM_INPUT_TPG) {
+ 		strscpy(inp->name, "Test pattern", sizeof(inp->name));
+-	else if (inp->index == MTK_CAM_INPUT_SENSOR && cam->sensor)
+-		strscpy(inp->name, "Camera", sizeof(inp->name));
+-	else
++	} else if (port) {
++		/* the ioctl holds the node's lock, which guards the sensors */
++		sensor = mtk_cam_input_sensor(cam, inp->index);
++		if (sensor->sd) {
++			/* the subdev's name cut to what the input's holds */
++			snprintf(inp->name, sizeof(inp->name), "%s: %.25s",
++				 port->name, sensor->sd->name);
++		} else {
++			snprintf(inp->name, sizeof(inp->name), "%s: no camera",
++				 port->name);
++			inp->status = V4L2_IN_ST_NO_POWER;
++		}
++	} else {
+ 		return -EINVAL;
++	}
+ 	inp->type = V4L2_INPUT_TYPE_CAMERA;
+ 	return 0;
+ }
+@@ -1593,17 +1707,18 @@ static int mtk_cam_g_input(struct file *file, void *fh, unsigned int *i)
+ 	return 0;
+ }
+ 
+-/* the camera input takes the sensor's size and depth at once */
++/* a camera input takes its sensor's size and depth at once */
+ static int mtk_cam_s_input(struct file *file, void *fh, unsigned int i)
+ {
+ 	struct mtk_cam *cam = video_drvdata(file);
++	struct mtk_cam_sensor *sensor = mtk_cam_input_sensor(cam, i);
+ 
+-	if (i > MTK_CAM_INPUT_SENSOR ||
+-	    (i == MTK_CAM_INPUT_SENSOR && !cam->sensor))
++	if (i >= MTK_CAM_INPUTS || (sensor && !sensor->sd))
+ 		return -EINVAL;
+ 	if (vb2_is_busy(&cam->queue))
+ 		return -EBUSY;
+ 	cam->input = i;
++	cam->input_auto = false;
+ 	mtk_cam_try_fmt(cam, &cam->fmt);
+ 	cam->cfmt = mtk_cam_find_format(cam->fmt.pixelformat);
+ 	return 0;
+@@ -1745,7 +1860,7 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	cam->cfmt = mtk_cam_find_format(cam->fmt.pixelformat);
+ 
+ 	cam->pad_lines = 0;
+-	if (cam->input == MTK_CAM_INPUT_SENSOR) {
++	if (cam->input != MTK_CAM_INPUT_TPG) {
+ 		struct v4l2_mbus_framefmt mf;
+ 
+ 		ret = mtk_cam_sensor_image(cam, &mf, &cam->pad_lines);
+@@ -1802,10 +1917,11 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (ret)
+ 		goto err_camsv;
+ 
+-	if (cam->input == MTK_CAM_INPUT_SENSOR)
+-		dev_info(cam->dev, "streaming %ux%u %p4cc from %s, %s, %u sensor lines below the window\n",
+-			 cam->fmt.width, cam->fmt.height,
+-			 &cam->fmt.pixelformat, cam->sensor->name,
++	if (cam->input != MTK_CAM_INPUT_TPG)
++		dev_info(cam->dev, "streaming %ux%u %p4cc from %s on %s, %s, %u sensor lines below the window\n",
++			 cam->fmt.width, cam->fmt.height, &cam->fmt.pixelformat,
++			 mtk_cam_input_sensor(cam, cam->input)->sd->name,
++			 mtk_cam_input_port(cam->input)->name,
+ 			 cam->fbc ? "buffers through the FBC" :
+ 			 "buffers by base address", cam->pad_lines);
+ 	else
+@@ -1984,11 +2100,29 @@ static const struct {
+ 	{ "SENINF3", MTK_CAM_BLOCK_SENINF, 0x2200, 0x2208 },
+ 	{ "SENINF3 lane mux", MTK_CAM_BLOCK_SENINF, 0x2824, 0x2828 },
+ 	{ "SENINF3 CSI-2", MTK_CAM_BLOCK_SENINF, 0x2a00, 0x2b30 },
++	{ "SENINF5", MTK_CAM_BLOCK_SENINF, 0x4200, 0x4208 },
++	{ "SENINF5 lane mux", MTK_CAM_BLOCK_SENINF, 0x4824, 0x4828 },
++	{ "SENINF5 CSI-2", MTK_CAM_BLOCK_SENINF, 0x4a00, 0x4b30 },
+ 	{ "MIPI RX CSI1A", MTK_CAM_BLOCK_MIPIRX, 0x2000, 0x20b0 },
+ 	{ "MIPI RX CSI1B", MTK_CAM_BLOCK_MIPIRX, 0x3000, 0x30b0 },
++	{ "MIPI RX CSI2A", MTK_CAM_BLOCK_MIPIRX, 0x4000, 0x40b0 },
++	{ "MIPI RX CSI2B", MTK_CAM_BLOCK_MIPIRX, 0x5000, 0x50b0 },
+ 	{ "MIPI RX CSI0A 0x40", MTK_CAM_BLOCK_MIPIRX, 0x0040, 0x0044 },
+ };
+ 
++/*
++ * A MIPI RX register is ours only while its block's gate is open: CSI0A's
++ * and the streaming port's halves. Called with the device powered.
++ */
++static bool mtk_cam_mipirx_open(struct mtk_cam *cam, u32 reg)
++{
++	u32 block = round_down(reg, MIPI_RX_BLOCK);
++
++	return READ_ONCE(cam->csi_on) &&
++	       (block == MIPI_RX_CSI0A || block == cam->csi->rx_a ||
++		block == cam->csi->rx_b);
++}
++
+ static int mtk_cam_regs_show(struct seq_file *m, void *unused)
+ {
+ 	struct mtk_cam *cam = m->private;
+@@ -2029,9 +2163,9 @@ static int mtk_cam_regs_show(struct seq_file *m, void *unused)
+ 		void __iomem *base = mtk_cam_block(cam, mtk_cam_dump_ranges[i].block);
+ 		u32 reg;
+ 
+-		/* the MIPI block's registers only while its gates are open */
++		/* the MIPI block's registers only while their gates are open */
+ 		if (!base || (mtk_cam_dump_ranges[i].block == MTK_CAM_BLOCK_MIPIRX &&
+-			      !READ_ONCE(cam->csi_on)))
++			      !mtk_cam_mipirx_open(cam, mtk_cam_dump_ranges[i].start)))
+ 			continue;
+ 		seq_printf(m, "range %s:", mtk_cam_dump_ranges[i].name);
+ 		for (reg = mtk_cam_dump_ranges[i].start;
+@@ -2080,8 +2214,7 @@ static ssize_t mtk_cam_regs_write(struct file *file, const char __user *ubuf,
+ 		block = MTK_CAM_BLOCK_CAMSV;
+ 	else if (!strcmp(name, "larb") && reg < 0x1000)
+ 		block = MTK_CAM_BLOCK_LARB;
+-	else if (!strcmp(name, "mipirx") && READ_ONCE(cam->csi_on) &&
+-		 reg < 0x6000)
++	else if (!strcmp(name, "mipirx") && reg < 0x6000)
+ 		block = MTK_CAM_BLOCK_MIPIRX;
+ 	else
+ 		return -EINVAL;
+@@ -2089,6 +2222,10 @@ static ssize_t mtk_cam_regs_write(struct file *file, const char __user *ubuf,
+ 	ret = pm_runtime_get_if_active(cam->dev);
+ 	if (ret <= 0)
+ 		return -EAGAIN;
++	if (block == MTK_CAM_BLOCK_MIPIRX && !mtk_cam_mipirx_open(cam, reg)) {
++		pm_runtime_put(cam->dev);
++		return -EAGAIN;
++	}
+ 	if (n == 2)
+ 		val = mtk_cam_rd(cam, mtk_cam_block(cam, block), reg);
+ 	else
+@@ -2147,11 +2284,35 @@ static const struct dev_pm_ops mtk_cam_pm_ops = {
+  * Probe
+  */
+ 
++/*
++ * The default input: the lowest-numbered camera bound, unless userspace
++ * chose one. Called under the lock.
++ */
++static void mtk_cam_pick_input(struct mtk_cam *cam)
++{
++	unsigned int n;
++
++	if ((cam->input != MTK_CAM_INPUT_TPG && !cam->input_auto) ||
++	    vb2_is_busy(&cam->queue))
++		return;
++	for (n = 0; n < MTK_CAM_PORTS; n++)
++		if (cam->sensors[n].sd)
++			break;
++	if (n == MTK_CAM_PORTS)
++		return;
++	cam->input = MTK_CAM_INPUT_CSI1 + n;
++	cam->input_auto = true;
++	mtk_cam_try_fmt(cam, &cam->fmt);
++	cam->cfmt = mtk_cam_find_format(cam->fmt.pixelformat);
++}
++
+ static int mtk_cam_sensor_bound(struct v4l2_async_notifier *notifier,
+ 				struct v4l2_subdev *sd,
+ 				struct v4l2_async_connection *asc)
+ {
+ 	struct mtk_cam *cam = container_of(notifier, struct mtk_cam, notifier);
++	unsigned int n = container_of(asc, struct mtk_cam_async, asc)->port;
++	const struct mtk_cam_csi_port *port = &mtk_cam_csi_ports[n];
+ 	int pad, ret;
+ 
+ 	pad = media_entity_get_fwnode_pad(&sd->entity, asc->match.fwnode,
+@@ -2159,37 +2320,34 @@ static int mtk_cam_sensor_bound(struct v4l2_async_notifier *notifier,
+ 	if (pad < 0)
+ 		return pad;
+ 	ret = media_create_pad_link(&sd->entity, pad, &cam->seninf_sd.entity,
+-				    MTK_SENINF_PAD_SINK, MEDIA_LNK_FL_ENABLED |
++				    port->sink_pad, MEDIA_LNK_FL_ENABLED |
+ 				    MEDIA_LNK_FL_IMMUTABLE);
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Its node now, not when every camera is bound: a camera that fails
++	 * to probe must not take the other's controls away.
++	 */
++	ret = v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
++	if (ret)
++		return ret;
++
+ 	mutex_lock(&cam->lock);
+-	cam->sensor = sd;
+-	cam->sensor_pad = pad;
++	cam->sensors[n].sd = sd;
++	cam->sensors[n].pad = pad;
++	mtk_cam_pick_input(cam);
+ 	mutex_unlock(&cam->lock);
+-	dev_info(cam->dev, "camera input: %s\n", sd->name);
++	dev_info(cam->dev, "camera input %u: %s on %s\n",
++		 MTK_CAM_INPUT_CSI1 + n, sd->name, port->name);
+ 	return 0;
+ }
+ 
+-/* the camera becomes the default input */
+ static int mtk_cam_sensor_complete(struct v4l2_async_notifier *notifier)
+ {
+ 	struct mtk_cam *cam = container_of(notifier, struct mtk_cam, notifier);
+-	int ret;
+-
+-	ret = v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
+-	if (ret)
+-		return ret;
+ 
+-	mutex_lock(&cam->lock);
+-	if (cam->sensor && !vb2_is_busy(&cam->queue)) {
+-		cam->input = MTK_CAM_INPUT_SENSOR;
+-		mtk_cam_try_fmt(cam, &cam->fmt);
+-		cam->cfmt = mtk_cam_find_format(cam->fmt.pixelformat);
+-	}
+-	mutex_unlock(&cam->lock);
+-	return 0;
++	return v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
+ }
+ 
+ static void mtk_cam_sensor_unbind(struct v4l2_async_notifier *notifier,
+@@ -2197,10 +2355,14 @@ static void mtk_cam_sensor_unbind(struct v4l2_async_notifier *notifier,
+ 				  struct v4l2_async_connection *asc)
+ {
+ 	struct mtk_cam *cam = container_of(notifier, struct mtk_cam, notifier);
++	unsigned int n = container_of(asc, struct mtk_cam_async, asc)->port;
+ 
+ 	mutex_lock(&cam->lock);
+-	cam->sensor = NULL;
+-	cam->input = MTK_CAM_INPUT_TPG;
++	cam->sensors[n].sd = NULL;
++	if (cam->input == MTK_CAM_INPUT_CSI1 + n) {
++		cam->input = MTK_CAM_INPUT_TPG;
++		cam->input_auto = false;
++	}
+ 	mutex_unlock(&cam->lock);
+ }
+ 
+@@ -2211,41 +2373,55 @@ static const struct v4l2_async_notifier_operations mtk_cam_notifier_ops = {
+ };
+ 
+ /*
+- * The camera's link: port 0, a 4-lane D-PHY endpoint. Without one (or
+- * without the MIPI block) the video node has the test pattern only.
++ * The cameras' links: port 0 CSI1's, port 1 CSI2's, each a 4-lane D-PHY
++ * endpoint. Without any (or without the MIPI block) the video node has the
++ * test pattern only.
+  */
+ static int mtk_cam_register_sensor(struct mtk_cam *cam)
+ {
+-	struct v4l2_fwnode_endpoint bus = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+-	struct v4l2_async_connection *asc;
+-	struct fwnode_handle *ep;
++	struct mtk_cam_async *masc;
++	unsigned int n, links = 0;
+ 	int ret;
+ 
+ 	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
+ 	cam->notifier.ops = &mtk_cam_notifier_ops;
+ 
+-	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(cam->dev), 0, 0, 0);
+-	if (!ep || !cam->mipirx) {
+-		fwnode_handle_put(ep);
+-		dev_info(cam->dev, "no camera link: the test pattern only\n");
+-		return 0;
+-	}
++	for (n = 0; n < MTK_CAM_PORTS && cam->mipirx; n++) {
++		struct v4l2_fwnode_endpoint bus = {
++			.bus_type = V4L2_MBUS_CSI2_DPHY
++		};
++		struct fwnode_handle *ep;
+ 
+-	ret = v4l2_fwnode_endpoint_parse(ep, &bus);
+-	if (!ret && bus.bus.mipi_csi2.num_data_lanes != MTK_CAM_CSI_LANES)
+-		ret = -EINVAL;
+-	if (ret) {
++		ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(cam->dev), n,
++						     0, 0);
++		if (!ep)
++			continue;
++
++		ret = v4l2_fwnode_endpoint_parse(ep, &bus);
++		if (!ret && bus.bus.mipi_csi2.num_data_lanes != MTK_CAM_CSI_LANES)
++			ret = -EINVAL;
++		if (ret) {
++			fwnode_handle_put(ep);
++			v4l2_async_nf_cleanup(&cam->notifier);
++			return dev_err_probe(cam->dev, ret,
++					     "the %s link must be 4-lane D-PHY\n",
++					     mtk_cam_csi_ports[n].name);
++		}
++
++		masc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++						       struct mtk_cam_async);
+ 		fwnode_handle_put(ep);
+-		return dev_err_probe(cam->dev, ret,
+-				     "the camera link must be 4-lane D-PHY\n");
++		if (IS_ERR(masc)) {
++			v4l2_async_nf_cleanup(&cam->notifier);
++			return PTR_ERR(masc);
++		}
++		masc->port = n;
++		links++;
+ 	}
+ 
+-	asc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
+-					      struct v4l2_async_connection);
+-	fwnode_handle_put(ep);
+-	if (IS_ERR(asc)) {
+-		v4l2_async_nf_cleanup(&cam->notifier);
+-		return PTR_ERR(asc);
++	if (!links) {
++		dev_info(cam->dev, "no camera link: the test pattern only\n");
++		return 0;
+ 	}
+ 
+ 	ret = v4l2_async_nf_register(&cam->notifier);
+@@ -2292,6 +2468,7 @@ static int mtk_cam_register(struct mtk_cam *cam)
+ 	strscpy(sd->name, "mtk-seninf", sizeof(sd->name));
+ 	cam->seninf_pads[MTK_SENINF_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
+ 	cam->seninf_pads[MTK_SENINF_PAD_SOURCE].flags = MEDIA_PAD_FL_SOURCE;
++	cam->seninf_pads[MTK_SENINF_PAD_SINK2].flags = MEDIA_PAD_FL_SINK;
+ 	ret = media_entity_pads_init(&sd->entity, MTK_SENINF_PADS,
+ 				     cam->seninf_pads);
+ 	if (ret)
+-- 
+2.53.0
+

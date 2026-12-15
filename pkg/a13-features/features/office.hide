@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# the start centre, Draw, Math and Impress (as image/build-rootfs.sh hides them)
+libreoffice-startcenter
+libreoffice-draw
+libreoffice-math
+libreoffice-impress

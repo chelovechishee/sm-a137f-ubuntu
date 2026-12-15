@@ -1,0 +1,18 @@
+# Android (Waydroid) trimmed for the background (a13-waydroid-background):
+# at each start of Android's container, its CPU weight lowered, WhatsApp on
+# Android's power whitelist, the other installed apps restricted in the
+# background (/etc/default/a13-waydroid-background). Comes and goes with
+# the container manager.
+[Unit]
+Description=Android in Waydroid trimmed for the background
+PartOf=waydroid-container.service
+After=waydroid-container.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/a13-waydroid-background
+Nice=10
+MemoryMax=64M
+
+[Install]
+WantedBy=waydroid-container.service

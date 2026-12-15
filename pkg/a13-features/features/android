@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-android
+Depends: a13-source-waydroid
+X-A13-Source: a13-source-waydroid
+X-A13-RAM: 900
+X-A13-Background: yes
+X-A13-Estimate: 15 40
+X-A13-Extra-Download: 1060
+Description: Android apps (optional feature)
+ Waydroid from Waydroid's own repository (repo.waydro.id), and this
+ phone's pieces for it: the binder devices, the photos shared with
+ Android, the call audio route and Android ready in the background.
+ The Android system (LineageOS 20, about 1 GB) is downloaded by Waydroid
+ itself at its first start.

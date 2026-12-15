@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-gnss-run: one GNSS session with Samsung's own GNSS stack, as the phone
+# had it under Android (mnld + libmnl + the GPS HAL from /vendor, run, never
+# copied), driven by our a13-gnss-client. Everything runs in private mount,
+# network and PID namespaces: the Android root (a13-gnss-root) exists only
+# for the run, mnld has no network at all (only loopback: no MediaTek or
+# Google servers, whatever its settings), and when the run ends every
+# process of it ends, which closes /dev/stpgps and powers the receiver off.
+#
+#   a13-gnss-run [CLIENT OPTIONS]     e.g. -t 120, -t 300 --cold, -n
+#   a13-gnss-run --stop               ends a running session (from another shell)
+#
+# The client's output (positions hidden unless --show-position) goes to
+# stdout and to the run's log directory, STATE/log/YYYYMMDD-HHMMSS/:
+# client.txt, mnld.log (mnld and the HAL through libgnss-shim.so: its log,
+# the properties it asked for, every open/ioctl/read/write on /dev/ nodes),
+# kernel.log (our driver's lines). Full fixes go only to STATE/private/fixes
+# (0600). Logs may hold positions: a13-gnss-redact before they leave the
+# phone. System sleep is held off for the run (a logind inhibitor).
+# A13_GNSS_STRACE=1 also runs mnld under strace (if installed) into
+# strace.txt. A13_GNSS_NMEA_FIFO: see a13-gnss-root (a13-location uses it).
+# A13_GNSS_KEEP_LOGS=N keeps only the newest N run logs, A13_GNSS_KEEP_FIXES=N
+# only the last N lines of STATE/private/fixes (a13-location sets both: its
+# sessions would otherwise keep a track of every day). Needs root, /vendor (a13-vendor.service), /nvdata, and the
+# kernel's mtk-connsys-gps (/dev/stpgps; made through debugfs if missing
+# and removed again afterwards).
+set -eu
+TOOLS=$(cd "$(dirname "$0")" && pwd)
+ST=${A13_GNSS_STATE:-/var/lib/a13-gnss}
+RUN=/run/a13-gnss
+KNOB=/sys/kernel/debug/18000000.connsys/gps
+SUPER=/dev/disk/by-partlabel/super
+
+if [ "${1:-}" = --stop ]; then
+	pkill -TERM -x a13-gnss-client 2>/dev/null && echo "a13-gnss-run: client asked to stop"
+	for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -x mnld >/dev/null || exit 0; sleep 1; done
+	pkill -KILL -x mnld && echo "a13-gnss-run: mnld killed"
+	exit 0
+fi
+[ "$(id -u)" = 0 ] || { echo "a13-gnss-run: needs root" >&2; exit 1; }
+# a system sleep would end the session (the driver closes it): hold it off
+# (a13-sleepd honours logind's sleep inhibitors)
+if [ -z "${A13_GNSS_INHIBITED:-}" ] && command -v systemd-inhibit >/dev/null; then
+	export A13_GNSS_INHIBITED=1
+	exec systemd-inhibit --what=sleep --who=a13-gnss --why="a GNSS session" \
+		--mode=block "$0" "$@"
+fi
+if pgrep -x mnld >/dev/null || pgrep -x a13-gnss-client >/dev/null; then
+	echo "a13-gnss-run: a session is running (a13-gnss-run --stop ends it)" >&2
+	exit 1
+fi
+mkdir -p "$RUN" "$ST/log" "$ST/private"
+chmod 700 "$ST" "$ST/private"
+LOG=$ST/log/$(date +%Y%m%d-%H%M%S)
+mkdir -p "$LOG"
+ln -sfn "$LOG" "$ST/log/last"
+
+made_dev=0
+cleanup() {
+	trap - EXIT INT TERM
+	# the namespace is gone once unshare has returned; its mounts with it
+	for p in system_ext system; do
+		for i in 1 2 3 4 5; do
+			[ -e /dev/mapper/a13gnss-$p ] || break
+			dmsetup remove a13gnss-$p 2>/dev/null && break
+			sleep 1
+		done
+	done
+	[ "$made_dev" = 1 ] && echo 0 > "$KNOB" 2>/dev/null
+	return 0
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+journal_since=$(date '+%Y-%m-%d %H:%M:%S')
+if [ ! -c /dev/stpgps ]; then
+	echo 1 > "$KNOB"
+	made_dev=1
+	for i in 1 2 3 4 5 6 7 8 9 10; do [ -c /dev/stpgps ] && break; sleep 0.2; done
+	[ -c /dev/stpgps ] || { echo "a13-gnss-run: /dev/stpgps did not appear" >&2; exit 1; }
+fi
+for p in system system_ext; do
+	[ -e /dev/mapper/a13gnss-$p ] ||
+		dmsetup create --readonly a13gnss-$p --table "$(a13-lpmap "$SUPER" $p)"
+done
+
+export TOOLS ST LOG
+export STRACE="$([ "${A13_GNSS_STRACE:-0}" = 1 ] && command -v strace || true)"
+# the part inside the namespaces (a script in a variable, so that nothing
+# reads the rest of it from a shared stdin)
+INNER='
+R=/run/a13-gnss/root
+ip link set lo up 2>/dev/null
+"$TOOLS/a13-gnss-root" "$R" "$TOOLS" "$ST" > "$LOG/root.txt" 2>&1 || {
+	cat "$LOG/root.txt" >&2; exit 1; }
+ENV="LD_LIBRARY_PATH=/vendor/lib:/apex/com.android.vndk.v31/lib:/system/lib
+     LD_PRELOAD=/gnss/libgnss-shim.so A13_GNSS_PROPS=/gnss/props.txt
+     A13_GNSS_LOGLEVEL=${A13_GNSS_LOGLEVEL:-3} PATH=/system/bin:/vendor/bin"
+if [ -n "$STRACE" ]; then
+	"$STRACE" -f -tt -s 64 -o "$LOG/strace.txt" -e signal=none \
+		-e trace=openat,close,ioctl,socket,bind,connect,execve \
+		chroot "$R" /system/bin/env -i $ENV /vendor/bin/mnld \
+		< /dev/null > "$LOG/mnld.log" 2>&1 &
+else
+	chroot "$R" /system/bin/env -i $ENV /vendor/bin/mnld < /dev/null > "$LOG/mnld.log" 2>&1 &
+fi
+mnld=$!
+sleep 2
+{ chroot "$R" /system/bin/env -i $ENV /gnss/a13-gnss-client -p /data/vendor/gps/.fixes "$@" \
+	< /dev/null 2> "$LOG/client-hal.log"; echo $? > "$LOG/.rc"; } | tee "$LOG/client.txt"
+rc=$(cat "$LOG/.rc" 2>/dev/null || echo 1)
+rm -f "$LOG/.rc"
+kill -TERM $mnld 2>/dev/null
+for i in 1 2 3 4 5 6; do kill -0 $mnld 2>/dev/null || break; sleep 0.5; done
+kill -KILL $mnld 2>/dev/null
+wait $mnld 2>/dev/null
+exit $rc
+'
+set +e
+unshare --mount --net --pid --fork --kill-child --propagation private \
+	sh -c "$INNER" a13-gnss-session "$@"
+rc=$?
+set -e
+# the fixes, kept private
+if [ -s "$ST/gps/.fixes" ]; then
+	cat "$ST/gps/.fixes" >> "$ST/private/fixes"
+	chmod 600 "$ST/private/fixes"
+fi
+rm -f "$ST/gps/.fixes"
+case ${A13_GNSS_KEEP_FIXES:-} in
+'' | *[!0-9]*) ;;
+*)	if [ -f "$ST/private/fixes" ]; then
+		tail -n "$A13_GNSS_KEEP_FIXES" "$ST/private/fixes" > "$ST/private/fixes.new" &&
+			chmod 600 "$ST/private/fixes.new" &&
+			mv "$ST/private/fixes.new" "$ST/private/fixes"
+	fi ;;
+esac
+journalctl -k --since "$journal_since" --no-pager -o short-monotonic 2>/dev/null |
+	grep -iE "connsys|gnss|gps|stp|wmt" > "$LOG/kernel.log" || true
+chmod -R go-rwx "$LOG"
+case ${A13_GNSS_KEEP_LOGS:-} in
+'' | *[!0-9]*) ;;
+*)	ls -1d "$ST"/log/2*/ 2>/dev/null | sort | head -n "-$A13_GNSS_KEEP_LOGS" |
+		while read -r d; do rm -rf "$d"; done ;;
+esac
+echo "a13-gnss-run: exit $rc, logs in $LOG"
+exit $rc

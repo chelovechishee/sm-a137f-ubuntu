@@ -1,0 +1,440 @@
+From d82a5b117593140a2fa754c0c72fff50cb7d15f0 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 15:31:29 +0000
+Subject: [PATCH 143/151] soc: mediatek: mtk-connsys: the GPS function's STP
+ channel
+
+The GNSS receiver core of CONNSYS speaks on STP channel 2 (its WMT
+number), as Bluetooth on channel 0. Its packets go to the function's
+receive callback like Bluetooth's, traced as briefly. Turning GPS on and
+off also turns VCN28 on and off in co-clock mode: there VCN28 is on only
+for the RF calibration at power-up, and the A-die's GPS part needs it, as
+MediaTek's WMT does before GPS (its "PALDO").
+
+The receiver's device is made from the "gnss" child node on request only
+(debugfs "gps", as "bt"); a whole-block restart of Wi-Fi's removes it
+and makes it again as it does Bluetooth's, so an open GPS session never
+holds the block through it. mtk_connsys_versions() gives the MCU's version
+registers, which the GPS engine asks for.
+
+Nothing changes for Wi-Fi or Bluetooth while the GPS device is not made.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0), vendor/mediatek/kernel_modules/connectivity/common/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-connsys.c       | 181 ++++++++++++++++++++---
+ include/linux/soc/mediatek/mtk-connsys.h |  14 +-
+ 2 files changed, 175 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/soc/mediatek/mtk-connsys.c b/drivers/soc/mediatek/mtk-connsys.c
+index 28cb6b37b..268efd711 100644
+--- a/drivers/soc/mediatek/mtk-connsys.c
++++ b/drivers/soc/mediatek/mtk-connsys.c
+@@ -259,6 +259,7 @@ struct mtk_connsys {
+ 	struct mutex lock; /* protects level and users */
+ 	enum mtk_connsys_level level;
+ 	unsigned int users;	/* the drivers of its functions */
++	u32 hw_ver, fw_ver;	/* the MCU's, read at each power-up */
+ 
+ 	/*
+ 	 * wifi_lock is held while the Wi-Fi device is made or removed, and
+@@ -269,9 +270,9 @@ struct mtk_connsys {
+ 	struct platform_device *wifi;
+ 
+ 	/*
+-	 * The functions with an STP channel of their own (Bluetooth): their
+-	 * receive callbacks, set while the function is on. stp_lock keeps
+-	 * one sender of STP packets at a time, WMT's or a function's.
++	 * The functions with an STP channel of their own (Bluetooth, GPS):
++	 * their receive callbacks, set while the function is on. stp_lock
++	 * keeps one sender of STP packets at a time, WMT's or a function's.
+ 	 */
+ 	struct mutex stp_lock;
+ 	u32 lte_coex_msgs;	/* WMT's LTE coexistence messages, dropped */
+@@ -279,6 +280,9 @@ struct mtk_connsys {
+ 	void *func_priv[MTK_CONNSYS_FUNC_NUM];
+ 	struct mutex bt_lock; /* protects bt, as wifi_lock wifi */
+ 	struct platform_device *bt;
++	/* protects gps, as bt_lock bt; taken after bt_lock */
++	struct mutex gps_lock;
++	struct platform_device *gps;
+ 	struct mutex nvram_lock; /* protects wifi_nvram, wifi_nvram_len */
+ 	u8 *wifi_nvram;		/* the phone's Wi-Fi calibration, from userspace */
+ 	size_t wifi_nvram_len;
+@@ -404,10 +408,11 @@ static int mtk_connsys_read_versions(struct mtk_connsys *conn)
+ 		return ret;
+ 	}
+ 
++	conn->hw_ver = conn_read(conn, CONN_MCU_HW_VER);
++	conn->fw_ver = conn_read(conn, CONN_MCU_FW_VER);
+ 	dev_info(conn->dev, "IP version %08x, config %u, hw %04x, fw %04x\n",
+ 		 ip_ver, conn_read(conn, CONN_TOP_CONF_ID) & 0xf,
+-		 conn_read(conn, CONN_MCU_HW_VER) & 0xffff,
+-		 conn_read(conn, CONN_MCU_FW_VER) & 0xffff);
++		 conn->hw_ver & 0xffff, conn->fw_ver & 0xffff);
+ 
+ 	return 0;
+ }
+@@ -628,6 +633,12 @@ static void wmt_rx(struct mtk_connsys *conn, const u8 *buf, size_t len)
+ 	}
+ }
+ 
++/* a function's STP channel (its WMT number): Bluetooth's or GPS's */
++static bool mtk_connsys_func_valid(unsigned int func)
++{
++	return func == MTK_CONNSYS_FUNC_BT || func == MTK_CONNSYS_FUNC_GPS;
++}
++
+ static void stp_rx_packet(struct mtk_connsys *conn)
+ {
+ 	u8 type = conn->rx_type;
+@@ -636,7 +647,8 @@ static void stp_rx_packet(struct mtk_connsys *conn)
+ 	if (conn->trace)
+ 		dev_info(conn->dev, "rx %u %u/%u: %*ph\n", type, conn->rx_seq,
+ 			 conn->rx_ack, (int)min_t(size_t, len,
+-			 type == STP_TYPE_BT ? STP_TRACE_FUNC : 64), conn->rx_buf);
++			 mtk_connsys_func_valid(type) ? STP_TRACE_FUNC : 64),
++			 conn->rx_buf);
+ 
+ 	/* the firmware's messages (an assert, mostly): not sequenced */
+ 	if (type == STP_TYPE_FW_MSG || type == STP_TYPE_INFO) {
+@@ -665,12 +677,12 @@ static void stp_rx_packet(struct mtk_connsys *conn)
+ 
+ 	if (type == STP_TYPE_WMT) {
+ 		wmt_rx(conn, conn->rx_buf, len);
+-	} else if (conn->stp_full && type == STP_TYPE_BT) {
+-		mtk_connsys_rx_t rx = READ_ONCE(conn->func_rx[MTK_CONNSYS_FUNC_BT]);
++	} else if (conn->stp_full && mtk_connsys_func_valid(type)) {
++		mtk_connsys_rx_t rx = READ_ONCE(conn->func_rx[type]);
+ 
+ 		/* cleared, then synchronize_irq(), by mtk_connsys_func_off() */
+ 		if (rx)
+-			rx(conn->func_priv[MTK_CONNSYS_FUNC_BT], conn->rx_buf, len);
++			rx(conn->func_priv[type], conn->rx_buf, len);
+ 		else
+ 			dev_dbg_ratelimited(conn->dev, "STP channel %u off: %zu bytes dropped\n",
+ 					    type, len);
+@@ -794,7 +806,8 @@ static int __stp_send(struct mtk_connsys *conn, u8 type, const u8 *data,
+ 		if (conn->trace)
+ 			dev_info(conn->dev, "tx %u %u: %*ph\n", type, seq,
+ 				 (int)min_t(size_t, len,
+-				 type == STP_TYPE_BT ? STP_TRACE_FUNC : 64), data);
++				 mtk_connsys_func_valid(type) ? STP_TRACE_FUNC : 64),
++				 data);
+ 		if (ret || !conn->stp_full)
+ 			return ret;
+ 
+@@ -1423,6 +1436,8 @@ static int mtk_connsys_wifi_get(void *data, u64 *val)
+ 
+ static int mtk_connsys_bt_create(struct mtk_connsys *conn);
+ static void mtk_connsys_bt_destroy(struct mtk_connsys *conn);
++static int mtk_connsys_gps_create(struct mtk_connsys *conn);
++static void mtk_connsys_gps_destroy(struct mtk_connsys *conn);
+ 
+ /*
+  * Under wifi_lock: the Wi-Fi device made. Its probe returns once its
+@@ -1458,18 +1473,22 @@ static void mtk_connsys_wifi_destroy(struct mtk_connsys *conn)
+ /*
+  * Under wifi_lock, the Wi-Fi device gone: the whole block from cold.
+  * Bluetooth's device goes too (closing its controller lets the block go),
+- * the block powers off with its last user, Wi-Fi comes up first and
+- * Bluetooth's device is made again (its stack opens it anew).
++ * and so does GPS's (an open session is ended, its user told), the block
++ * powers off with its last user, Wi-Fi comes up first and Bluetooth's and
++ * GPS's devices are made again (their users open them anew).
+  */
+ static int mtk_connsys_wifi_cold(struct mtk_connsys *conn)
+ {
+ 	unsigned int users;
+-	bool bt;
++	bool bt, gps;
+ 	int ret;
+ 
+ 	mutex_lock(&conn->bt_lock);
+ 	bt = !!conn->bt;
+ 	mtk_connsys_bt_destroy(conn);
++	mutex_lock(&conn->gps_lock);
++	gps = !!conn->gps;
++	mtk_connsys_gps_destroy(conn);
+ 
+ 	mutex_lock(&conn->lock);
+ 	users = conn->users;
+@@ -1485,6 +1504,9 @@ static int mtk_connsys_wifi_cold(struct mtk_connsys *conn)
+ 		ret = mtk_connsys_wifi_create(conn);
+ 	}
+ 
++	if (gps && mtk_connsys_gps_create(conn))
++		dev_err(conn->dev, "GPS device not made again\n");
++	mutex_unlock(&conn->gps_lock);
+ 	if (bt && mtk_connsys_bt_create(conn))
+ 		dev_err(conn->dev, "Bluetooth device not made again\n");
+ 	mutex_unlock(&conn->bt_lock);
+@@ -1718,6 +1740,50 @@ bool mtk_connsys_powered_asleep(struct mtk_connsys *conn)
+ }
+ EXPORT_SYMBOL_GPL(mtk_connsys_powered_asleep);
+ 
++/**
++ * mtk_connsys_versions() - The MCU's hardware and firmware versions
++ * @conn: the block, from mtk_connsys_get()
++ * @hw: its hardware version register
++ * @fw: its firmware (ROM) version register
++ *
++ * As read at the block's last power-up.
++ */
++void mtk_connsys_versions(struct mtk_connsys *conn, u32 *hw, u32 *fw)
++{
++	mutex_lock(&conn->lock);
++	*hw = conn->hw_ver;
++	*fw = conn->fw_ver;
++	mutex_unlock(&conn->lock);
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_versions);
++
++/*
++ * In co-clock mode VCN28 is on only for the RF calibration at power-up
++ * (wmt_configure()); GPS's part of the A-die needs it while GPS is on, so
++ * MediaTek's WMT turns it on before GPS (its "PALDO") and off after it.
++ * Without co-clock it stays on with the block. Under lock.
++ */
++static int mtk_connsys_gps_vcn28(struct mtk_connsys *conn, bool on)
++{
++	int ret;
++
++	if (!conn->co_clock || on == conn->vcn28_on)
++		return 0;
++
++	if (on) {
++		ret = regulator_enable(conn->vcn28);
++		if (ret) {
++			dev_err(conn->dev, "VCN28 not on for GPS: %d\n", ret);
++			return ret;
++		}
++	} else {
++		regulator_disable(conn->vcn28);
++	}
++	conn->vcn28_on = on;
++
++	return 0;
++}
++
+ /**
+  * mtk_connsys_func_on() - Turn one of the block's functions on
+  * @conn: the block, from mtk_connsys_get()
+@@ -1739,7 +1805,7 @@ int mtk_connsys_func_on(struct mtk_connsys *conn, enum mtk_connsys_func func,
+ 	u8 cmd[] = { 0x01, 0x06, 0x02, 0x00, func, 0x01 };
+ 	int ret;
+ 
+-	if (func >= MTK_CONNSYS_FUNC_NUM || !rx)
++	if (!mtk_connsys_func_valid(func) || !rx)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&conn->lock);
+@@ -1748,6 +1814,11 @@ int mtk_connsys_func_on(struct mtk_connsys *conn, enum mtk_connsys_func func,
+ 	} else if (conn->func_rx[func]) {
+ 		ret = -EBUSY;
+ 	} else {
++		ret = func == MTK_CONNSYS_FUNC_GPS ?
++		      mtk_connsys_gps_vcn28(conn, true) : 0;
++		if (ret)
++			goto out;
++
+ 		/* set first: the function may speak as soon as it is on */
+ 		conn->func_priv[func] = priv;
+ 		WRITE_ONCE(conn->func_rx[func], rx);
+@@ -1755,10 +1826,13 @@ int mtk_connsys_func_on(struct mtk_connsys *conn, enum mtk_connsys_func func,
+ 		if (ret) {
+ 			WRITE_ONCE(conn->func_rx[func], NULL);
+ 			synchronize_irq(conn->btif_irq);
++			if (func == MTK_CONNSYS_FUNC_GPS)
++				mtk_connsys_gps_vcn28(conn, false);
+ 		} else {
+ 			dev_info(conn->dev, "function %u on\n", func);
+ 		}
+ 	}
++out:
+ 	mutex_unlock(&conn->lock);
+ 
+ 	return ret;
+@@ -1778,7 +1852,7 @@ void mtk_connsys_func_off(struct mtk_connsys *conn, enum mtk_connsys_func func)
+ 	static const u8 evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
+ 	u8 cmd[] = { 0x01, 0x06, 0x02, 0x00, func, 0x00 };
+ 
+-	if (func >= MTK_CONNSYS_FUNC_NUM)
++	if (!mtk_connsys_func_valid(func))
+ 		return;
+ 
+ 	mutex_lock(&conn->lock);
+@@ -1788,6 +1862,8 @@ void mtk_connsys_func_off(struct mtk_connsys *conn, enum mtk_connsys_func func)
+ 			dev_warn(conn->dev, "function %u: no clean off\n", func);
+ 		WRITE_ONCE(conn->func_rx[func], NULL);
+ 		synchronize_irq(conn->btif_irq);
++		if (func == MTK_CONNSYS_FUNC_GPS)
++			mtk_connsys_gps_vcn28(conn, false);
+ 		dev_info(conn->dev, "function %u off; %u LTE coexistence messages dropped\n",
+ 			 func, conn->lte_coex_msgs);
+ 	}
+@@ -1811,12 +1887,12 @@ EXPORT_SYMBOL_GPL(mtk_connsys_func_off);
+ int mtk_connsys_send(struct mtk_connsys *conn, enum mtk_connsys_func func,
+ 		     const void *data, size_t len)
+ {
+-	if (func >= MTK_CONNSYS_FUNC_NUM)
++	if (!mtk_connsys_func_valid(func))
+ 		return -EINVAL;
+ 	if (!READ_ONCE(conn->func_rx[func]))
+ 		return -ENODEV;
+ 
+-	/* a function's STP channel is its WMT number (Bluetooth: 0) */
++	/* a function's STP channel is its WMT number (Bluetooth: 0, GPS: 2) */
+ 	return stp_send(conn, func, data, len);
+ }
+ EXPORT_SYMBOL_GPL(mtk_connsys_send);
+@@ -1885,6 +1961,68 @@ static void mtk_connsys_bt_remove(void *data)
+ 	mtk_connsys_bt_set(data, 0);
+ }
+ 
++/*
++ * The GNSS receiver's device, made from the "gnss" child node on request
++ * only (debugfs, for now), as Bluetooth's: its driver holds the block
++ * while its device is open. gps_lock as bt_lock, taken after it.
++ */
++static int mtk_connsys_gps_get(void *data, u64 *val)
++{
++	struct mtk_connsys *conn = data;
++
++	*val = !!READ_ONCE(conn->gps);
++	return 0;
++}
++
++/* under gps_lock */
++static int mtk_connsys_gps_create(struct mtk_connsys *conn)
++{
++	struct device_node *np;
++
++	if (conn->gps)
++		return 0;
++
++	np = of_get_child_by_name(conn->dev->of_node, "gnss");
++	if (np)
++		conn->gps = of_platform_device_create(np, NULL, conn->dev);
++	of_node_put(np);
++
++	return conn->gps ? 0 : -ENODEV;
++}
++
++/* under gps_lock */
++static void mtk_connsys_gps_destroy(struct mtk_connsys *conn)
++{
++	if (!conn->gps)
++		return;
++
++	of_platform_device_destroy(&conn->gps->dev, NULL);
++	conn->gps = NULL;
++}
++
++static int mtk_connsys_gps_set(void *data, u64 val)
++{
++	struct mtk_connsys *conn = data;
++	int ret = 0;
++
++	mutex_lock(&conn->gps_lock);
++	if (val)
++		ret = mtk_connsys_gps_create(conn);
++	else
++		mtk_connsys_gps_destroy(conn);
++	mutex_unlock(&conn->gps_lock);
++
++	return ret;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(mtk_connsys_gps_fops, mtk_connsys_gps_get,
++			 mtk_connsys_gps_set, "%llu\n");
++
++static void mtk_connsys_gps_remove(void *data)
++{
++	mtk_connsys_gps_set(data, 0);
++}
++
+ static int mtk_connsys_level_get(void *data, u64 *val)
+ {
+ 	struct mtk_connsys *conn = data;
+@@ -1958,6 +2096,7 @@ static void mtk_connsys_debugfs_init(struct mtk_connsys *conn)
+ 	debugfs_create_file("wifi_nvram", 0200, dir, conn,
+ 			    &mtk_connsys_wifi_nvram_fops);
+ 	debugfs_create_file_unsafe("bt", 0600, dir, conn, &mtk_connsys_bt_fops);
++	debugfs_create_file_unsafe("gps", 0600, dir, conn, &mtk_connsys_gps_fops);
+ }
+ 
+ static void mtk_connsys_debugfs_remove(void *data)
+@@ -2209,6 +2348,8 @@ static int mtk_connsys_probe(struct platform_device *pdev)
+ 		ret = devm_mutex_init(dev, &conn->nvram_lock);
+ 	if (!ret)
+ 		ret = devm_mutex_init(dev, &conn->bt_lock);
++	if (!ret)
++		ret = devm_mutex_init(dev, &conn->gps_lock);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2288,6 +2429,8 @@ static int mtk_connsys_probe(struct platform_device *pdev)
+ 		ret = devm_add_action_or_reset(dev, mtk_connsys_wifi_remove, conn);
+ 	if (!ret)
+ 		ret = devm_add_action_or_reset(dev, mtk_connsys_bt_remove, conn);
++	if (!ret)
++		ret = devm_add_action_or_reset(dev, mtk_connsys_gps_remove, conn);
+ 	/* before Bluetooth's removal: no cold restart may make it again */
+ 	if (!ret)
+ 		ret = devm_add_action_or_reset(dev, mtk_connsys_wifi_stop, conn);
+@@ -2313,8 +2456,8 @@ static int mtk_connsys_probe(struct platform_device *pdev)
+ /*
+  * The domain goes off over a system sleep: so does the block. Its users
+  * let it go first (the Wi-Fi device is gone by mtk_connsys_pm_notify(),
+- * Bluetooth releases it in its own suspend); one still holding it fails
+- * the sleep rather than lose the block under it.
++ * Bluetooth and GPS release it in their own suspend); one still holding
++ * it fails the sleep rather than lose the block under it.
+  *
+  * A kept Wi-Fi device holds it through suspend to idle: the block stays
+  * as it is (Bluetooth may stay on too), and so does the domain (in the
+diff --git a/include/linux/soc/mediatek/mtk-connsys.h b/include/linux/soc/mediatek/mtk-connsys.h
+index 20b2de65f..437bc65ce 100644
+--- a/include/linux/soc/mediatek/mtk-connsys.h
++++ b/include/linux/soc/mediatek/mtk-connsys.h
+@@ -13,9 +13,13 @@
+ struct device;
+ struct mtk_connsys;
+ 
+-/* The functions with an STP channel of their own: the channel, WMT's number */
++/*
++ * The functions with an STP channel of their own: the channel, WMT's number
++ * (1 is FM's, not driven here)
++ */
+ enum mtk_connsys_func {
+ 	MTK_CONNSYS_FUNC_BT = 0,
++	MTK_CONNSYS_FUNC_GPS = 2,
+ 	MTK_CONNSYS_FUNC_NUM,
+ };
+ 
+@@ -37,6 +41,7 @@ int mtk_connsys_wifi_restart(struct mtk_connsys *conn, struct device *dev);
+ void mtk_connsys_wifi_keep(struct mtk_connsys *conn, struct device *dev,
+ 			   bool keep);
+ bool mtk_connsys_powered_asleep(struct mtk_connsys *conn);
++void mtk_connsys_versions(struct mtk_connsys *conn, u32 *hw, u32 *fw);
+ #else
+ static inline struct mtk_connsys *mtk_connsys_get(struct device *dev)
+ {
+@@ -98,6 +103,13 @@ static inline bool mtk_connsys_powered_asleep(struct mtk_connsys *conn)
+ {
+ 	return false;
+ }
++
++static inline void mtk_connsys_versions(struct mtk_connsys *conn, u32 *hw,
++					u32 *fw)
++{
++	*hw = 0;
++	*fw = 0;
++}
+ #endif
+ 
+ #endif /* __SOC_MEDIATEK_MTK_CONNSYS_H */
+-- 
+2.53.0
+

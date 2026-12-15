@@ -1,0 +1,224 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-updates: what the automatic security updates changed, and the way
+back. Run it as root (sudo).
+
+  a13-updates                 the snapshots (the state before updates) and
+                              what changed since the newest
+  a13-updates diff [SNAP]     the packages changed since SNAP (the newest)
+  a13-updates back [SNAP]     the packages as they were at SNAP: the old
+                              versions installed again (from Ubuntu's
+                              snapshot archive when the mirror has them no
+                              more) and held, so that the next automatic
+                              run does not bring the new ones back; asks
+                              first (-y: does not ask)
+  a13-updates release         lets go of the holds that `back` set: the
+                              next automatic run updates them again
+  a13-updates snapshot        a snapshot now (a13-update-snapshot)
+
+A snapshot (/var/backups/a13-updates/<time>, a13-update-snapshot, run before
+each automatic update) has the version of every package and a copy of /etc
+(etc.tar.zst). /etc is not put back by `back`: a file is taken out by hand,
+  zstd -dc /var/backups/a13-updates/<time>/etc.tar.zst | tar -x -C /tmp ./etc/<file>
+Packages installed since a snapshot stay; `back` names them.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+D = "/var/backups/a13-updates"
+HELD = os.path.join(D, "held-by-a13-updates")
+SNAP_RE = re.compile(r"^\d{8}T\d{6}Z$")
+CACHE = "/var/cache/a13-updates"
+SNAPSHOT_URL = "https://snapshot.ubuntu.com/ubuntu"
+UBUNTU_KEY = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+COMPONENTS = "main restricted universe multiverse"
+
+
+def die(msg):
+    print("a13-updates: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def snapshots():
+    try:
+        return sorted(n for n in os.listdir(D) if SNAP_RE.match(n))
+    except FileNotFoundError:
+        return []
+
+
+def pick(name):
+    snaps = snapshots()
+    if not snaps:
+        die("no snapshot yet (they are made before each automatic update)")
+    if name is None:
+        return snaps[-1]
+    if name not in snaps:
+        die("no snapshot %s: %s" % (name, ", ".join(snaps)))
+    return name
+
+
+def versions_of(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            pkg, ver = line.split("=", 1)
+            out[pkg] = ver
+    return out
+
+
+def installed():
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Abbrev}${binary:Package}=${Version}\n"],
+                       capture_output=True, text=True, check=True)
+    return versions_of("\n".join(re.sub(r"^ii *", "", ln) for ln in r.stdout.splitlines()
+                                 if ln.startswith("ii")))
+
+
+def changes(snap):
+    with open(os.path.join(D, snap, "packages")) as f:
+        then = versions_of(f.read())
+    now = installed()
+    changed = sorted((p, then[p], now[p]) for p in then if p in now and then[p] != now[p])
+    gone = sorted((p, then[p]) for p in then if p not in now)
+    new = sorted((p, now[p]) for p in now if p not in then)
+    return changed, gone, new
+
+
+def show_changes(snap):
+    changed, gone, new = changes(snap)
+    if not (changed or gone or new):
+        print("nothing changed since %s" % snap)
+        return
+    print("since %s:" % snap)
+    for p, old, cur in changed:
+        print("  %s %s -> %s" % (p, old, cur))
+    for p, old in gone:
+        print("  %s %s -> removed" % (p, old))
+    for p, cur in new:
+        print("  %s new %s" % (p, cur))
+
+
+def status():
+    snaps = snapshots()
+    print("snapshots: %s" % (", ".join(snaps) if snaps else "none yet"))
+    try:
+        with open("/var/lib/apt/periodic/upgrade-stamp"):
+            pass
+        st = os.stat("/var/lib/apt/periodic/upgrade-stamp")
+        r = subprocess.run(["date", "-d", "@%d" % st.st_mtime, "+%F %R"], capture_output=True, text=True)
+        print("last automatic run: %s" % r.stdout.strip())
+    except FileNotFoundError:
+        print("last automatic run: none")
+    held = read_held()
+    if held:
+        print("held by `back`: %s (a13-updates release lets them update)" % " ".join(held))
+    if snaps:
+        show_changes(snaps[-1])
+
+
+def read_held():
+    try:
+        with open(HELD) as f:
+            return [ln.strip() for ln in f if ln.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def apt(args, check=True):
+    print("+ apt-get " + " ".join(args), flush=True)
+    return subprocess.run(["apt-get"] + args, check=check).returncode
+
+
+def snapshot_sources(snap):
+    """apt's options for Ubuntu's archive as it was at `snap`
+    (snapshot.ubuntu.com), in lists of their own: the phone's usual lists
+    stay as they are. (apt's own --snapshot needs a Snapshots field that
+    this release's archive does not give.) Chrome and Waydroid keep no old
+    versions: their packages are not put back from here."""
+    work = os.path.join(CACHE, snap)
+    lists = os.path.join(work, "lists")
+    parts = os.path.join(work, "sources.list.d")
+    os.makedirs(os.path.join(lists, "partial"), exist_ok=True)
+    os.makedirs(parts, exist_ok=True)
+    codename = subprocess.run(["sh", "-c", ". /etc/os-release; echo $VERSION_CODENAME"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    src = os.path.join(work, "sources.list")
+    with open(src, "w") as f:
+        for suite in (codename, codename + "-updates", codename + "-security"):
+            f.write("deb [signed-by=%s] %s/%s %s %s\n" % (
+                UBUNTU_KEY, SNAPSHOT_URL, snap, suite, COMPONENTS))
+    return ["-o", "Dir::Etc::SourceList=" + src, "-o", "Dir::Etc::SourceParts=" + parts,
+            "-o", "Dir::State::Lists=" + lists]
+
+
+def back(snap, yes):
+    changed, gone, new = changes(snap)
+    want = ["%s=%s" % (p, old) for p, old, _ in changed] + ["%s=%s" % (p, old) for p, old in gone]
+    if not want:
+        print("nothing to put back since %s" % snap)
+        return
+    show_changes(snap)
+    if new:
+        print("(the new packages stay)")
+    if not yes:
+        a = input("Put the %d packages back as at %s? [y/N] " % (len(want), snap))
+        if a.strip().lower() not in ("y", "yes", "д", "да"):
+            die("nothing done")
+    base = ["-y", "--allow-downgrades", "-o", "Dpkg::Options::=--force-confold", "install"]
+    # the mirror's lists first; Ubuntu's snapshot archive at the snapshot's
+    # time when the mirror no longer has an old version
+    if apt(["-s"] + base + want, check=False) == 0:
+        apt(base + want)
+    else:
+        print("the mirror no longer has them: Ubuntu's snapshot archive at %s" % snap)
+        opts = snapshot_sources(snap)
+        try:
+            apt(opts + ["update"])
+            apt(opts + base + want)
+        finally:
+            # (its lists: 100+ MB, of no use after)
+            shutil.rmtree(os.path.join(CACHE, snap), ignore_errors=True)
+    pkgs = [w.split("=", 1)[0] for w in want]
+    subprocess.run(["apt-mark", "hold"] + pkgs, check=True)
+    held = sorted(set(read_held()) | set(pkgs))
+    with open(HELD, "w") as f:
+        f.write("\n".join(held) + "\n")
+    print("back as at %s; held: %s" % (snap, " ".join(pkgs)))
+    print("a13-updates release lets them update again")
+
+
+def release():
+    held = read_held()
+    if not held:
+        print("nothing held by a13-updates")
+        return
+    subprocess.run(["apt-mark", "unhold"] + held, check=True)
+    os.unlink(HELD)
+    print("released: %s" % " ".join(held))
+
+
+def main():
+    a = sys.argv[1:]
+    yes = "-y" in a
+    a = [x for x in a if x != "-y"]
+    if os.geteuid() != 0:
+        die("run it as root: sudo a13-updates %s" % " ".join(sys.argv[1:]))
+    if not a or a == ["status"]:
+        status()
+    elif a[0] == "diff" and len(a) <= 2:
+        show_changes(pick(a[1] if len(a) == 2 else None))
+    elif a[0] == "back" and len(a) <= 2:
+        back(pick(a[1] if len(a) == 2 else None), yes)
+    elif a == ["release"]:
+        release()
+    elif a == ["snapshot"]:
+        sys.exit(subprocess.run(["/usr/sbin/a13-update-snapshot"]).returncode)
+    else:
+        die("usage: [status] | diff [SNAP] | back [SNAP] [-y] | release | snapshot")
+
+
+if __name__ == "__main__":
+    main()

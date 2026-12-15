@@ -1,0 +1,87 @@
+From 0c128c04e7d25541b60e7173e36137efb8901634 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 16:30:49 +0000
+Subject: [PATCH 137/151] iio: magnetometer: ak8975: no fuse ROM on the AK09918
+
+The AK09918 is handled like the AK09912, so at probe the driver
+switches it to fuse-ROM mode and reads ASA from 0x60-0x62. The
+AK09918 has no fuse ROM (its sensitivity is fixed at 0.15 uT/LSB)
+and on the A13 those registers read 0xff, which made the scale
+(255 + 128) * 1500 / 256: 0.002244 G per LSB instead of 0.0015.
+
+Skip the fuse ROM for the AK09918 and take ASA = 128, no adjustment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/magnetometer/ak8975.c | 47 +++++++++++++++++++------------
+ 1 file changed, 29 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/iio/magnetometer/ak8975.c b/drivers/iio/magnetometer/ak8975.c
+index 8b0c07f82..f1a04dcfd 100644
+--- a/drivers/iio/magnetometer/ak8975.c
++++ b/drivers/iio/magnetometer/ak8975.c
+@@ -23,6 +23,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/string.h>
+ #include <linux/time.h>
+ #include <linux/types.h>
+ #include <linux/wait.h>
+@@ -607,25 +608,35 @@ static int ak8975_setup(struct ak8975_data *data)
+ 	struct i2c_client *client = data->client;
+ 	int ret;
+ 
+-	/* Write the fused rom access mode. */
+-	ret = ak8975_set_mode(data, FUSE_ROM);
+-	if (ret < 0) {
+-		dev_err(&client->dev, "Error in setting fuse access mode\n");
+-		return ret;
+-	}
++	if (data->def->type == AK09918) {
++		/*
++		 * The AK09918 has no fuse ROM: its sensitivity is fixed at
++		 * 0.15 uT/LSB. Registers 0x60-0x62 read back 0xff and gave a
++		 * scale half as large again as the true one. An ASA of 128
++		 * is no adjustment.
++		 */
++		memset(data->asa, 128, sizeof(data->asa));
++	} else {
++		/* Write the fused rom access mode. */
++		ret = ak8975_set_mode(data, FUSE_ROM);
++		if (ret < 0) {
++			dev_err(&client->dev, "Error in setting fuse access mode\n");
++			return ret;
++		}
+ 
+-	/* Get asa data and store in the device data. */
+-	ret = i2c_smbus_read_i2c_block_data_or_emulated(client,
+-							data->def->ctrl_regs[ASA_BASE],
+-							sizeof(data->asa),
+-							data->asa);
+-	if (ret < 0) {
+-		dev_err(&client->dev, "Not able to read asa data\n");
+-		return ret;
+-	}
+-	if (ret != sizeof(data->asa)) {
+-		dev_err(&client->dev, "Error reading asa data\n");
+-		return -EIO;
++		/* Get asa data and store in the device data. */
++		ret = i2c_smbus_read_i2c_block_data_or_emulated(client,
++								data->def->ctrl_regs[ASA_BASE],
++								sizeof(data->asa),
++								data->asa);
++		if (ret < 0) {
++			dev_err(&client->dev, "Not able to read asa data\n");
++			return ret;
++		}
++		if (ret != sizeof(data->asa)) {
++			dev_err(&client->dev, "Error reading asa data\n");
++			return -EIO;
++		}
+ 	}
+ 
+ 	/* After reading fuse ROM data set power-down mode */
+-- 
+2.53.0
+

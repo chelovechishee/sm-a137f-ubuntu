@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-support: after its files are gone. Without it the phone has no modem,
+# no Wi-Fi and no phone shell: removing it is for a repair only.
+set -e
+for f in @MOVED@; do
+	dpkg-maintscript-helper rm_conffile "$f" 1.0.0~rc1~ a13-support -- "$@"
+done
+DIVERTS='@DIVERTS@'
+SYSTEM_UNITS='@SYSTEM_UNITS@'
+USER_UNITS='@USER_UNITS@'
+case $1 in
+remove|abort-install|disappear)
+	# Ubuntu's copies back (preinst, pkg/a13-support/diverts)
+	for f in $DIVERTS; do
+		[ "$(dpkg-divert --listpackage "$f")" = a13-support ] || continue
+		rm -f "$f"
+		dpkg-divert --package a13-support --remove --rename --divert "$f.ubuntu" "$f" >/dev/null
+	done
+	;;
+esac
+# as dh_installsystemd: masked while removed (the links stay with the
+# person's choice), unmasked and forgotten with the purge
+case $1 in
+remove)
+	# the first 0.1.0 builds carried the image's /etc/fstab, /etc/hostname
+	# and /etc/hosts as conffiles: dpkg still counts them as ours (obsolete)
+	# and a purge would delete them, and with them the root file system's
+	# entry. Kept aside here, put back by the purge below.
+	for f in /etc/fstab /etc/hostname /etc/hosts; do
+		dpkg-query -W -f='${Conffiles}\n' a13-support 2>/dev/null | grep -q "^ $f " || continue
+		[ -f "$f" ] || continue
+		mkdir -p /var/lib/a13-support/image
+		cp -a "$f" /var/lib/a13-support/image/
+	done
+	for u in $SYSTEM_UNITS; do deb-systemd-helper mask "$u" >/dev/null || true; done
+	for u in $USER_UNITS; do deb-systemd-helper --user mask "$u" >/dev/null || true; done
+	;;
+purge)
+	for u in $SYSTEM_UNITS; do
+		deb-systemd-helper purge "$u" >/dev/null || true
+		deb-systemd-helper unmask "$u" >/dev/null || true
+	done
+	for u in $USER_UNITS; do
+		deb-systemd-helper --user purge "$u" >/dev/null || true
+		deb-systemd-helper --user unmask "$u" >/dev/null || true
+	done
+	for f in /etc/fstab /etc/hostname /etc/hosts; do
+		[ -e "$f" ] || [ ! -f "/var/lib/a13-support/image/${f#/etc/}" ] ||
+			cp -a "/var/lib/a13-support/image/${f#/etc/}" "$f"
+	done
+	rm -rf /var/lib/a13-support
+	;;
+esac
+if [ -d /run/systemd/system ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+exit 0

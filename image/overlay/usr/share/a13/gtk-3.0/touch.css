@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Touch sizes for the GTK 3 apps left on the phone (Rhythmbox, Shotwell,
+ * Disks, Seahorse, Terminal, LibreOffice's dialogs): the text and the
+ * targets of gtk-4.0/touch.css, without its libadwaita parts. GTK 3 has no
+ * CSS icon size: icons keep theirs. Imported from ~/.config/gtk-3.0/gtk.css
+ * (/etc/skel). */
+window, tooltip {
+  font-size: 120%;
+}
+button {
+  min-height: 32px;
+  padding: 6px 12px;
+}
+button.image-button {
+  min-width: 32px;
+  padding: 6px;
+}
+headerbar {
+  min-height: 57px;
+}
+entry, spinbutton:not(.vertical) {
+  min-height: 44px;
+}
+check, radio {
+  min-width: 20px;
+  min-height: 20px;
+}
+modelbutton.flat, menuitem {
+  min-height: 44px;
+}
+row {
+  min-height: 44px;
+}
+
+/* No keyboard shortcuts in menus on a phone (council 2, D5#10): the
+ * label stays (GTK has no display: none) but shows nothing */
+menuitem accelerator,
+modelbutton accelerator {
+  color: transparent;
+  font-size: 1px;
+  margin: 0;
+}

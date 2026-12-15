@@ -1,0 +1,2 @@
+[stream-properties]
+Output/Audio:media.role:Notification={"channelMap":["FL", "FR"], "mute":false, "channelVolumes":[0.512000, 0.512000], "volume":1.000000}

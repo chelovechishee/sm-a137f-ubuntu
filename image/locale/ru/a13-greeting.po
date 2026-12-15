@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for a13-greeting (image/overlay/usr/bin/a13-greeting): text
+# domain a13-greeting. Regenerate the template:
+#   xgettext -L Shell -o a13-greeting.pot a13-greeting
+msgid ""
+msgstr ""
+"Project-Id-Version: a13-greeting\n"
+"PO-Revision-Date: 2026-12-12 01:00+0000\n"
+"Last-Translator: A13 port\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "The greeting is on already."
+msgstr "Приветствие уже включено."
+
+msgid ""
+"The greeting is on: it shows in each new terminal. a13-greeting off turns it "
+"off."
+msgstr ""
+"Приветствие включено: оно будет в каждом новом терминале. Выключить: a13-"
+"greeting off."
+
+msgid "The greeting is off."
+msgstr "Приветствие выключено."
+
+msgid "$os on the $model"
+msgstr "$os на $model"
+
+msgid "kernel $kernel"
+msgstr "ядро $kernel"
+
+msgid "Up $h h $m min"
+msgstr "Работает $h ч $m мин"
+
+msgid "battery $pct %"
+msgstr "батарея $pct %"
+
+msgid "charging"
+msgstr "заряжается"
+
+msgid "full"
+msgstr "заряжена"
+
+msgid "Memory: $used of $total GB in use"
+msgstr "Память: занято $used из $total ГБ"
+
+msgid "storage: $free GB free of $size GB"
+msgstr "хранилище: свободно $free из $size ГБ"
+
+msgid "a13-greeting off: no greeting"
+msgstr "a13-greeting off — без приветствия"

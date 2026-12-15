@@ -1,0 +1,283 @@
+From f81e012a7718283c08dfc4e8da2b82c35ee83de5 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 13:00:11 +0000
+Subject: [PATCH 167/174] rtc: mt6397: an alarm set at power-off powers the
+ phone on
+
+With the phone off, an RTC alarm starts the PMIC (BBPU's PWREN, which
+MediaTek's bootloaders keep set), but the preloader goes on booting only
+if the alarm came at the "power-on time" kept in the RTC's spare
+registers (PDN1's PWRON_TIME valid, the seconds in SPAR0, minute, hour
+and day in SPAR1, month and year in PDN2); otherwise it powers off again.
+It then clears PWRON_TIME, sets PDN2's PWRON_ALARM and, with PWRON_LOGO,
+boots as after the power key. This is how MediaTek's vendor kernels give
+Android its power-off alarm.
+
+With "mediatek,power-on-alarm" the driver does the same at each
+power-off (a POWER_OFF_PREPARE handler, after the devices' shutdown):
+the alarm enabled then, set through wakealarm or RTC_WKALM_SET as for a
+wake from sleep, becomes the power-on time (with the logo); no alarm
+enabled clears PWRON_TIME. The alarm's own registers are not touched.
+Then, as the vendor's power-off does on the MT6358, the BBPU latch of an
+alarm that already fired is cleared (CLR, PWREN kept) and reloaded, and
+the alarm mask is put back to everything but the day of the week.
+
+At probe it logs whether the preloader powered on for the alarm (and
+clears that mark) and the power-on time still set, if any, in the RTC's
+seconds: the initramfs's charging screen (a charger in: the phone is not
+off) boots on at that time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/rtc/rtc-mt6397.c       | 161 +++++++++++++++++++++++++++++++++
+ include/linux/mfd/mt6397/rtc.h |  26 ++++++
+ 2 files changed, 187 insertions(+)
+
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index 0700cc4ab..90c4d8fe0 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -4,6 +4,7 @@
+ * Author: Tianping.Fang <tianping.fang@mediatek.com>
+ */
+ 
++#include <linux/bitfield.h>
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
+ #include <linux/mfd/mt6397/core.h>
+@@ -12,6 +13,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+ #include <linux/mfd/mt6397/rtc.h>
+@@ -258,6 +260,155 @@ static int mtk_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ 	return ret;
+ }
+ 
++/*
++ * The power-on alarm of MediaTek's bootloaders ("mediatek,power-on-alarm").
++ *
++ * With the phone off, an RTC alarm makes the PMIC start it (BBPU's PWREN,
++ * which the bootloaders keep set). The preloader goes on booting only if
++ * the alarm came at the power-on time it finds in the RTC's spare
++ * registers, give or take a few seconds; it then clears PDN1's PWRON_TIME,
++ * sets PDN2's PWRON_ALARM and boots as after the power key (with
++ * PWRON_LOGO; without it, into the bootloader's own "alarm boot"). After
++ * any other alarm it powers off again.
++ *
++ * So, at each power-off, the alarm set then (through wakealarm or
++ * RTC_WKALM_SET, enabled) also becomes the power-on time; no alarm set
++ * clears it. The alarm's registers are not touched. Then, as the vendor's
++ * own power-off does, the BBPU latch of an alarm that already fired is
++ * cleared (CLR; PWREN stays set), which could hold the power on, and the
++ * alarm's field mask is put back to everything but the day of the week.
++ */
++static int mtk_rtc_power_off_prepare(struct sys_off_data *data)
++{
++	struct mt6397_rtc *rtc = data->cb_data;
++	struct device *dev = rtc->rtc_dev->dev.parent;
++	u32 base = rtc->addr_base, irqen = 0, bbpu;
++	u16 al[RTC_OFFSET_COUNT];
++	struct rtc_time tm = {};
++	int ret;
++
++	mutex_lock(&rtc->lock);
++	ret = regmap_read(rtc->regmap, base + RTC_IRQ_EN, &irqen);
++	if (!ret)
++		ret = regmap_bulk_read(rtc->regmap, base + RTC_AL_SEC, al,
++				       RTC_OFFSET_COUNT);
++	if (ret)
++		goto out;
++
++	if (irqen & RTC_IRQ_EN_AL) {
++		tm.tm_sec = al[RTC_OFFSET_SEC] & RTC_AL_SEC_MASK;
++		tm.tm_min = al[RTC_OFFSET_MIN] & RTC_AL_MIN_MASK;
++		tm.tm_hour = al[RTC_OFFSET_HOUR] & RTC_AL_HOU_MASK;
++		tm.tm_mday = al[RTC_OFFSET_DOM] & RTC_AL_DOM_MASK;
++		tm.tm_mon = al[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
++		tm.tm_year = al[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
++
++		/* the alarm's own fields, as the registers count them */
++		ret = regmap_update_bits(rtc->regmap, base + RTC_SPAR0,
++					 RTC_SPAR0_PWRON_SEC,
++					 FIELD_PREP(RTC_SPAR0_PWRON_SEC, tm.tm_sec));
++		if (!ret)
++			ret = regmap_update_bits(rtc->regmap, base + RTC_SPAR1,
++						 RTC_SPAR1_PWRON_MIN | RTC_SPAR1_PWRON_HOU |
++						 RTC_SPAR1_PWRON_DOM,
++						 FIELD_PREP(RTC_SPAR1_PWRON_MIN, tm.tm_min) |
++						 FIELD_PREP(RTC_SPAR1_PWRON_HOU, tm.tm_hour) |
++						 FIELD_PREP(RTC_SPAR1_PWRON_DOM, tm.tm_mday));
++		if (!ret)
++			ret = regmap_update_bits(rtc->regmap, base + RTC_PDN2,
++						 RTC_PDN2_PWRON_MTH | RTC_PDN2_PWRON_YEA |
++						 RTC_PDN2_PWRON_ALARM | RTC_PDN2_PWRON_LOGO,
++						 FIELD_PREP(RTC_PDN2_PWRON_MTH, tm.tm_mon) |
++						 FIELD_PREP(RTC_PDN2_PWRON_YEA, tm.tm_year) |
++						 RTC_PDN2_PWRON_LOGO);
++		if (!ret)
++			ret = regmap_update_bits(rtc->regmap, base + RTC_PDN1,
++						 RTC_PDN1_PWRON_TIME,
++						 RTC_PDN1_PWRON_TIME);
++	} else {
++		ret = regmap_update_bits(rtc->regmap, base + RTC_PDN1,
++					 RTC_PDN1_PWRON_TIME, 0);
++	}
++	if (!ret)
++		ret = mtk_rtc_write_trigger(rtc);
++	if (ret)
++		goto out;
++
++	ret = regmap_write(rtc->regmap, base + RTC_BBPU,
++			   RTC_BBPU_KEY | RTC_BBPU_CLR | RTC_BBPU_PWREN);
++	if (!ret)
++		ret = regmap_write(rtc->regmap, base + RTC_AL_MASK,
++				   RTC_AL_MASK_DOW);
++	if (!ret)
++		ret = mtk_rtc_write_trigger(rtc);
++	if (!ret)
++		ret = regmap_read_poll_timeout(rtc->regmap, base + RTC_BBPU,
++					       bbpu, !(bbpu & RTC_BBPU_CLR),
++					       MTK_RTC_POLL_DELAY_US,
++					       MTK_RTC_POLL_TIMEOUT);
++	if (!ret)
++		ret = regmap_update_bits(rtc->regmap, base + RTC_BBPU,
++					 RTC_BBPU_KEY | RTC_BBPU_RELOAD,
++					 RTC_BBPU_KEY | RTC_BBPU_RELOAD);
++	if (!ret)
++		ret = mtk_rtc_write_trigger(rtc);
++out:
++	mutex_unlock(&rtc->lock);
++
++	if (ret) {
++		dev_err(dev, "power-on alarm not set: %d\n", ret);
++	} else if (irqen & RTC_IRQ_EN_AL) {
++		tm.tm_mon--;
++		tm.tm_year += rtc->year_offset;
++		dev_info(dev, "power-on alarm at %ptR\n", &tm);
++	} else {
++		dev_info(dev, "no power-on alarm\n");
++	}
++
++	return NOTIFY_DONE;
++}
++
++/*
++ * At probe: say whether the preloader powered on for the alarm (and clear
++ * its mark, so that the next boot is not taken for one), and the power-on
++ * time still set from the last power-off, if any (in the RTC's seconds,
++ * for the initramfs's charging screen, which boots on at that time).
++ */
++static void mtk_rtc_power_on_check(struct device *dev, struct mt6397_rtc *rtc)
++{
++	u32 base = rtc->addr_base, pdn1, pdn2, spar0, spar1;
++	struct rtc_time tm = {};
++
++	if (regmap_read(rtc->regmap, base + RTC_PDN1, &pdn1) ||
++	    regmap_read(rtc->regmap, base + RTC_PDN2, &pdn2) ||
++	    regmap_read(rtc->regmap, base + RTC_SPAR0, &spar0) ||
++	    regmap_read(rtc->regmap, base + RTC_SPAR1, &spar1))
++		return;
++
++	if (pdn2 & RTC_PDN2_PWRON_ALARM) {
++		dev_info(dev, "powered on by the alarm\n");
++		mutex_lock(&rtc->lock);
++		if (!regmap_update_bits(rtc->regmap, base + RTC_PDN2,
++					RTC_PDN2_PWRON_ALARM, 0))
++			mtk_rtc_write_trigger(rtc);
++		mutex_unlock(&rtc->lock);
++	}
++
++	if (pdn1 & RTC_PDN1_PWRON_TIME) {
++		tm.tm_sec = FIELD_GET(RTC_SPAR0_PWRON_SEC, spar0);
++		tm.tm_min = FIELD_GET(RTC_SPAR1_PWRON_MIN, spar1);
++		tm.tm_hour = FIELD_GET(RTC_SPAR1_PWRON_HOU, spar1);
++		tm.tm_mday = FIELD_GET(RTC_SPAR1_PWRON_DOM, spar1);
++		tm.tm_mon = FIELD_GET(RTC_PDN2_PWRON_MTH, pdn2) - 1;
++		tm.tm_year = FIELD_GET(RTC_PDN2_PWRON_YEA, pdn2) + rtc->year_offset;
++		if (rtc_valid_tm(&tm))
++			dev_info(dev, "power-on alarm set, not a valid time\n");
++		else
++			dev_info(dev, "power-on alarm set for %ptR (%lld)\n",
++				 &tm, rtc_tm_to_time64(&tm));
++	}
++}
++
+ static const struct rtc_class_ops mtk_rtc_ops = {
+ 	.read_time  = mtk_rtc_read_time,
+ 	.set_time   = mtk_rtc_set_time,
+@@ -329,6 +480,16 @@ static int mtk_rtc_probe(struct platform_device *pdev)
+ 		rtc->rtc_dev->set_start_time = true;
+ 	}
+ 
++	if (device_property_read_bool(&pdev->dev, "mediatek,power-on-alarm")) {
++		mtk_rtc_power_on_check(&pdev->dev, rtc);
++		ret = devm_register_sys_off_handler(&pdev->dev,
++						    SYS_OFF_MODE_POWER_OFF_PREPARE,
++						    SYS_OFF_PRIO_DEFAULT,
++						    mtk_rtc_power_off_prepare, rtc);
++		if (ret)
++			return ret;
++	}
++
+ 	return devm_rtc_register_device(rtc->rtc_dev);
+ }
+ 
+diff --git a/include/linux/mfd/mt6397/rtc.h b/include/linux/mfd/mt6397/rtc.h
+index 9c1f49383..d8add9665 100644
+--- a/include/linux/mfd/mt6397/rtc.h
++++ b/include/linux/mfd/mt6397/rtc.h
+@@ -9,12 +9,16 @@
+ #ifndef _LINUX_MFD_MT6397_RTC_H_
+ #define _LINUX_MFD_MT6397_RTC_H_
+ 
++#include <linux/bits.h>
+ #include <linux/jiffies.h>
+ #include <linux/mutex.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+ 
+ #define RTC_BBPU               0x0000
++#define RTC_BBPU_PWREN         BIT(0)
++#define RTC_BBPU_CLR           BIT(1)
++#define RTC_BBPU_RELOAD        BIT(5)
+ #define RTC_BBPU_CBUSY         BIT(6)
+ #define RTC_BBPU_KEY            (0x43 << 8)
+ 
+@@ -57,8 +61,30 @@
+ #define RTC_AL_MTH_MASK        0x000f
+ #define RTC_AL_YEA_MASK        0x007f
+ 
++/*
++ * MediaTek's bootloaders keep their state in the RTC's spare registers.
++ * The power-on time of an alarm set before a power-off is the time of the
++ * alarm the preloader powers on for: PDN1's PWRON_TIME says it is valid,
++ * its seconds are in SPAR0, its minute, hour and day in SPAR1, its month
++ * and year in PDN2. PDN2's PWRON_ALARM is set by the preloader when it
++ * powered on for it; PWRON_LOGO asks for a normal boot with the logo.
++ */
++#define RTC_PDN1               0x002c
++#define RTC_PDN1_PWRON_TIME    BIT(7)
++
+ #define RTC_PDN2               0x002e
++#define RTC_PDN2_PWRON_MTH     GENMASK(3, 0)
+ #define RTC_PDN2_PWRON_ALARM   BIT(4)
++#define RTC_PDN2_PWRON_YEA     GENMASK(14, 8)
++#define RTC_PDN2_PWRON_LOGO    BIT(15)
++
++#define RTC_SPAR0              0x0030
++#define RTC_SPAR0_PWRON_SEC    GENMASK(5, 0)
++
++#define RTC_SPAR1              0x0032
++#define RTC_SPAR1_PWRON_MIN    GENMASK(5, 0)
++#define RTC_SPAR1_PWRON_HOU    GENMASK(10, 6)
++#define RTC_SPAR1_PWRON_DOM    GENMASK(15, 11)
+ 
+ #define MTK_RTC_POLL_DELAY_US  10
+ #define MTK_RTC_POLL_TIMEOUT   (jiffies_to_usecs(HZ))
+-- 
+2.53.0
+

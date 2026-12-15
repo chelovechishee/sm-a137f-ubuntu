@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-waydroid-background: Android (Waydroid) trimmed for the background, at
+# each start of its container (a13-waydroid-background.service, with
+# Waydroid's container manager). WhatsApp stays ready all the time
+# (a13-waydroid-session.service starts Android with the person's session);
+# what it costs is kept small:
+#   - Android's CPU weight A13_WA_CPU_WEIGHT (30; a group's default is 100):
+#     when the phone's own work and Android both want the CPU, the phone's
+#     goes first (Android's start a minute after the phone's, WhatsApp
+#     catching up after a sleep). a13-waydroid-route lifts it to 100 for a
+#     call and puts it back after;
+#   - the apps in A13_WA_KEEP (WhatsApp) on Android's power whitelist (no
+#     Doze, no App Standby for them);
+#   - every other app the person installed (pm list packages -3: RuStore,
+#     the bakery's app, ...) restricted in the background: Android's
+#     "background restriction" (RUN_ANY_IN_BACKGROUND ignore) and its
+#     "restricted" standby bucket; each still runs while it is open.
+# Android keeps these settings itself; they are set again at each start for
+# the apps installed since. Android's stock apps are left as they are.
+#
+# The container is seen starting by inotify on the cgroup root (LXC makes
+# lxc.payload.waydroid there): no polling while nothing happens. Android's
+# boot is then awaited (sys.boot_completed, every 3 s, at most 4 min).
+# The log names packages counts and states only.
+import ctypes
+import ctypes.util
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import time
+
+CONF = '/etc/default/a13-waydroid-background'
+DEFAULTS = {'A13_WA_BACKGROUND': '1', 'A13_WA_KEEP': 'com.whatsapp', 'A13_WA_CPU_WEIGHT': '30'}
+CGROUP_ROOT = '/sys/fs/cgroup'
+PAYLOAD = 'lxc.payload.waydroid'
+LXC = ['lxc-attach', '-P', '/var/lib/waydroid/lxc', '-n', 'waydroid', '--clear-env',
+       '--set-var', 'PATH=/system/bin:/system/xbin:/vendor/bin',
+       '--set-var', 'ANDROID_ROOT=/system', '--set-var', 'ANDROID_DATA=/data', '--']
+BOOT_WAIT_S = 240
+BOOT_POLL_S = 3
+PACKAGE = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$')
+IN_CREATE, IN_DELETE, IN_ONLYDIR = 0x100, 0x200, 0x01000000
+EVENT = struct.Struct('iIII')
+
+
+def say(text):
+    print(f'a13-waydroid-background: {text}', flush=True)
+
+
+def config():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            for line in f:
+                m = re.match(r'\s*(A13_WA_\w+)=(.*)$', line)
+                if m:
+                    conf[m.group(1)] = m.group(2).strip().strip('"\'')
+    except OSError:
+        pass
+    return conf
+
+
+def android(script, timeout=60):
+    """Android's shell runs script; its output, or None."""
+    try:
+        p = subprocess.run(LXC + ['/system/bin/sh', '-c', script], capture_output=True,
+                           text=True, timeout=timeout)
+        return p.stdout if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def booted():
+    deadline = time.monotonic() + BOOT_WAIT_S
+    while time.monotonic() < deadline:
+        if not os.path.isdir(os.path.join(CGROUP_ROOT, PAYLOAD)):
+            return False
+        if (android('getprop sys.boot_completed', 10) or '').strip() == '1':
+            return True
+        time.sleep(BOOT_POLL_S)
+    return False
+
+
+def weight(value):
+    path = os.path.join(CGROUP_ROOT, PAYLOAD, 'cpu.weight')
+    try:
+        with open(path) as f:
+            old = f.read().strip()
+        with open(path, 'w') as f:
+            f.write(str(value))
+        say(f"Android's CPU weight {old} -> {value}")
+    except OSError as e:
+        say(f"Android's CPU weight not set: {e.strerror}")
+
+
+def trim(conf):
+    try:
+        cpu = max(1, min(10000, int(conf['A13_WA_CPU_WEIGHT'])))
+    except ValueError:
+        cpu = 100
+    # a call already going on (a13-waydroid-route runs): its weight stays
+    calls = subprocess.run(['systemctl', 'list-units', '--state=active', '--plain',
+                            '--no-legend', 'a13-waydroid-route@*'],
+                           capture_output=True, text=True).stdout.strip()
+    if not calls:
+        weight(cpu)
+    if not booted():
+        say('Android did not finish its start: not trimmed')
+        return
+    keep = [p for p in conf['A13_WA_KEEP'].split() if PACKAGE.match(p)]
+    # one shell inside Android; package names checked above, Android's own
+    # list is read inside
+    script = ['keep=" %s "' % ' '.join(keep), 'k=0; r=0']
+    for p in keep:
+        script.append(f'if pm path {p} >/dev/null 2>&1; then cmd deviceidle whitelist +{p} '
+                      f'>/dev/null; cmd appops set {p} RUN_ANY_IN_BACKGROUND allow; k=$((k+1)); fi')
+    script.append('for p in $(pm list packages -3 | sed "s/^package://"); do '
+                  'case "$keep" in *" $p "*) continue;; esac; '
+                  'cmd appops set "$p" RUN_ANY_IN_BACKGROUND ignore; '
+                  'am set-standby-bucket "$p" restricted; r=$((r+1)); done')
+    script.append('echo "kept $k restricted $r"')
+    out = android('; '.join(script), 120)
+    if out is None:
+        say('Android did not answer: not trimmed')
+        return
+    for line in out.splitlines():
+        m = re.match(r'kept (\d+) restricted (\d+)$', line.strip())
+        if m:
+            say(f'{m.group(1)} app(s) kept ready in the background, {m.group(2)} other '
+                'installed app(s) restricted there')
+    # whether the kept apps came up by themselves (their own start at
+    # Android's boot): a minute later, once
+    time.sleep(60)
+    out = android(' '.join(f'pidof {p} >/dev/null && echo "running {p}" || echo "not running {p}";'
+                           for p in keep), 20) or ''
+    for line in out.splitlines():
+        say(f'{line.strip()} in the background, a minute after Android\'s start')
+
+
+def main():
+    conf = config()
+    if conf['A13_WA_BACKGROUND'] != '1':
+        say('A13_WA_BACKGROUND is not 1: Android is left as it is')
+        # (stays, so that the unit does not look failed; no work, no wakes)
+        signal.pause()
+    libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC)
+    if fd < 0 or libc.inotify_add_watch(fd, CGROUP_ROOT.encode(),
+                                        IN_CREATE | IN_DELETE | IN_ONLYDIR) < 0:
+        say('no inotify on the cgroups: trimmed only if Android already runs')
+        if os.path.isdir(os.path.join(CGROUP_ROOT, PAYLOAD)):
+            trim(conf)
+        return
+    if os.path.isdir(os.path.join(CGROUP_ROOT, PAYLOAD)):
+        trim(conf)
+    while True:
+        select.select([fd], [], [])
+        buf = os.read(fd, 65536)
+        started = False
+        i = 0
+        while i < len(buf):
+            wd, mask, _, length = EVENT.unpack_from(buf, i)
+            name = buf[i + EVENT.size:i + EVENT.size + length].rstrip(b'\0').decode(
+                errors='replace')
+            i += EVENT.size + length
+            if name == PAYLOAD:
+                started = bool(mask & IN_CREATE)
+        if started:
+            say('Android\'s container started')
+            trim(conf)
+
+
+if __name__ == '__main__':
+    main()

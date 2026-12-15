@@ -1,0 +1,32 @@
+From 2e60cb99cdafd35a53f8e15f3c6e077043fdcfdb Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:03:57 +0000
+Subject: [PATCH 12/14] arm64: dts: mediatek: a13ve: the framebuffer is
+ XRGB8888
+
+The display engine reads LK's framebuffer as XRGB8888 (blue, green, red,
+then the unused byte in memory). Described as ABGR8888, simpledrm swapped
+red and blue on the screen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 62f581a0d..c8482c8eb 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -42,7 +42,8 @@ framebuffer0: framebuffer@78ac0000 {
+ 			width = <1080>;
+ 			height = <2408>;
+ 			stride = <4352>;
+-			format = "a8b8g8r8";
++			/* the display engine reads it as XRGB8888: B, G, R, X in memory */
++			format = "a8r8g8b8";
+ 		};
+ 	};
+ 
+-- 
+2.53.0
+

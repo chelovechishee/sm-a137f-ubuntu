@@ -1,0 +1,94 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The phone's Chrome wrapper (chrome-fix3). Installed as
+# /opt/google/chrome/google-chrome with dpkg-divert, so the package's own
+# wrapper lives on as google-chrome.real and Chrome updates keep this file.
+# Every Chrome start goes through it: the app grid, xdg-open
+# (/usr/bin/google-chrome-stable is a symlink to it), and the sites
+# installed as apps (their ~/.local/share/applications/chrome-*.desktop run
+# /opt/google/chrome/google-chrome --app-id=...).
+#
+# It sources the real wrapper (so Google's environment setup stays theirs,
+# and $0, hence CHROME_WRAPPER, stays this path: the shortcuts Chrome writes
+# keep pointing here) with the phone flags in front of the caller's:
+#  - native Wayland and the GNOME on-screen keyboard (text-input-v3);
+#  - --force-device-scale-factor=1: Chrome would multiply the output scale
+#    (2) by GNOME's text scaling (1.25) = 2.5, and its 500-DIP minimum
+#    window width would then draw 1250 px into the 1080-px screen. With it,
+#    Chrome still draws at the output's scale 2 (devicePixelRatio 2, sharp);
+#    the page size comes from the profile's default zoom instead;
+#  - an Android user agent: --use-mobile-user-agent no longer changes
+#    anything on desktop Chrome 158 (measured: the UA stays "X11; Linux"),
+#    so sites served their desktop pages. The version is the installed
+#    Chrome's major, read at every start, in the reduced form Chrome on
+#    Android sends ("Chrome/158.0.0.0"), so it follows Chrome updates;
+#  - the New Tab Page experiments that do not fit a narrow window (chrome-fix2).
+#
+# /etc/a13/chrome-flags.conf (A13_CHROME_CONF overrides the path):
+#  - "zoom=PERCENT": the profile's default page zoom. When the value differs
+#    from the one last applied to the profile (the stamp file .a13-zoom in
+#    the user data dir) and no Chrome of this user runs, a13-chrome-zoom
+#    writes it before Chrome starts, with 100 % for Chrome's own pages.
+#    A zoom the person picks later in Chrome's settings stays until the
+#    conf value changes again;
+#  - any other line is one extra Chrome flag; "#" starts a comment. They
+#    come after the wrapper's, and for a repeated switch Chrome keeps the
+#    last one: a --user-agent there replaces ours, a --disable-features
+#    there replaces the NTP list (repeat the list in it).
+REAL=${A13_CHROME_REAL:-/opt/google/chrome/google-chrome.real}
+CONF=${A13_CHROME_CONF:-/etc/a13/chrome-flags.conf}
+ZOOMTOOL=${A13_CHROME_ZOOMTOOL:-/usr/bin/a13-chrome-zoom}
+major=$(dpkg-query -W -f '${Version}' google-chrome-stable 2>/dev/null)
+major=${major%%.*}
+case $major in ''|*[!0-9]*) major=158 ;; esac
+ntp=NtpThreadsRail,NtpNextFeatures,NtpRealboxNext,NtpComposeboxDesktop,NtpActionChips,NtpScaledActionChips,NtpRealboxDynamicAiModeButton
+a13=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3
+     --force-device-scale-factor=1 "--disable-features=$ntp"
+     "--user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Mobile Safari/537.36")
+zoom=
+if [ -r "$CONF" ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%%#*}
+		line=${line#"${line%%[![:space:]]*}"}
+		line=${line%"${line##*[![:space:]]}"}
+		case $line in
+		'') ;;
+		zoom=*) zoom=${line#zoom=}; zoom=${zoom//[[:space:]]/} ;;
+		*) a13+=("$line") ;;
+		esac
+	done < "$CONF"
+fi
+
+# The default zoom: only when the conf value changed, so a normal start
+# costs one file read.
+case $zoom in
+''|*[!0-9.]*) ;;
+*)
+	udd=${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}/google-chrome
+	prof=Default
+	for a in "${a13[@]}" "$@"; do
+		case $a in
+		--user-data-dir=*) udd=${a#--user-data-dir=} ;;
+		--profile-directory=*) prof=${a#--profile-directory=} ;;
+		esac
+	done
+	stamp=$udd/.a13-zoom
+	old=
+	[ -r "$stamp" ] && read -r old < "$stamp"
+	# "+webui": a13-chrome-zoom also sets Chrome's own pages to 100 %
+	# (once more on a profile stamped by the older tool)
+	want="$zoom+webui"
+	if [ "$old" != "$want" ] && [ -x "$ZOOMTOOL" ] &&
+	   ! pgrep -u "$(id -u)" -x chrome > /dev/null &&
+	   "$ZOOMTOOL" "$zoom" "$udd/$prof" > /dev/null; then
+		printf '%s\n' "$want" > "$stamp"
+	fi
+	;;
+esac
+
+if [ ! -r "$REAL" ]; then
+	# no diversion (a broken install): run the binary directly
+	export CHROME_WRAPPER=/opt/google/chrome/google-chrome
+	exec /opt/google/chrome/chrome "${a13[@]}" "$@"
+fi
+. "$REAL" "${a13[@]}" "$@"

@@ -1,0 +1,1463 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for the a13-phone@a13 GNOME Shell extension (domain a13-phone).
+# The msgids are the extension's English (i18n.js: _(), ngettext(),
+# pgettext(), fmt() for %s/%d); the Russian is the wording the extension
+# showed before it spoke English, kept word for word. build-rootfs.sh
+# compiles this file into /usr/share/locale/ru/LC_MESSAGES/a13-phone.mo.
+# Check that every msgid is here:
+#   msgcmp image/locale/ru/a13-phone.po <(xgettext -L JavaScript --from-code=UTF-8 \
+#     -k -k_ -kngettext:1,2 -kpgettext:1c,2 -o - \
+#     image/overlay/usr/share/gnome-shell/extensions/a13-phone@a13/*.js)
+# The same domain carries the words of our programs that have no package
+# of their own (each a section below: a13-mtp-notify, a13-find-phone,
+# a13-sos, the assistant), Python's gettext with _() and C_() (pgettext):
+#   xgettext -L Python --from-code=UTF-8 -k_ -kN_ -kC_:1c,2 -kNC_:1c,2 -o - FILES
+msgid ""
+msgstr ""
+"Project-Id-Version: a13-phone\n"
+"PO-Revision-Date: 2026-12-11 09:00+0000\n"
+"Last-Translator: A13 port\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "Swipe up from the handle: the windows, once more: all apps."
+msgstr "Проведите вверх от полоски внизу — окна, ещё раз — все приложения."
+
+msgid "Swipe sideways along the bottom edge: the next app."
+msgstr "Проведите вбок по нижнему краю — соседнее приложение."
+
+msgid "Swipe up from the bottom edge: the windows, once more: all apps."
+msgstr "Проведите вверх от нижнего края — окна, ещё раз — все приложения."
+
+msgid "Swipe sideways along the bottom edge: the next desktop."
+msgstr "Проведите вбок по нижнему краю — соседний рабочий стол."
+
+msgid "The button at the bottom right: the keyboard."
+msgstr "Кнопка справа внизу — клавиатура."
+
+msgid "Pull the top bar down: notifications on the left, settings on the right."
+msgstr "Потяните вниз верхнюю полосу: слева уведомления, справа настройки."
+
+msgid "Network"
+msgstr "Сеть"
+
+msgid "Roaming"
+msgstr "Роуминг"
+
+msgid "No SIM card"
+msgstr "Нет SIM-карты"
+
+msgid "No SIM"
+msgstr "Нет SIM"
+
+msgid "SIM card locked"
+msgstr "SIM-карта заблокирована"
+
+msgid "SIM locked"
+msgstr "SIM заблокирована"
+
+msgid "Searching"
+msgstr "Поиск сети"
+
+msgid "No service"
+msgstr "Нет связи"
+
+msgid "Off"
+msgstr "Выключена"
+
+msgid "No network"
+msgstr "Нет сети"
+
+msgid "Power Off"
+msgstr "Выключение"
+
+msgid "Battery low"
+msgstr "Батарея разряжается"
+
+msgid "Vibration"
+msgstr "Вибрация"
+
+msgid "on touch"
+msgstr "при нажатии"
+
+msgid "%d%% left. Plug in the charger."
+msgstr "Осталось %d %%. Подключите зарядку."
+
+msgid "Location"
+msgstr "Геопозиция"
+
+msgid "In use"
+msgstr "Используется"
+
+msgid "Charging"
+msgstr "Зарядка"
+
+msgid "Charged"
+msgstr "Заряжено"
+
+msgid "Incoming call"
+msgstr "Входящий вызов"
+
+msgid "Answer"
+msgstr "Ответить"
+
+msgid "Decline"
+msgstr "Отклонить"
+
+#. a call that is on, on the lock screen (lockNotes.js): short words for
+#. its big buttons; «Без звука» as a toggle reads "the microphone is off"
+#. when lit, where «Микрофон» lit would read "the microphone is on"
+msgctxt "lock screen call"
+msgid "Calling…"
+msgstr "Вызов…"
+
+msgctxt "lock screen call"
+msgid "On hold"
+msgstr "Удержание"
+
+msgctxt "lock screen call"
+msgid "Call ended"
+msgstr "Вызов завершён"
+
+msgctxt "lock screen call"
+msgid "End call"
+msgstr "Завершить"
+
+msgctxt "lock screen call"
+msgid "Speaker"
+msgstr "Динамик"
+
+msgctxt "lock screen call"
+msgid "Mute"
+msgstr "Без звука"
+
+msgid "Alarm"
+msgstr "Будильник"
+
+msgid "Stop"
+msgstr "Остановить"
+
+msgid "Snooze"
+msgstr "Отложить"
+
+msgid "%d notification"
+msgid_plural "%d notifications"
+msgstr[0] "%d уведомление"
+msgstr[1] "%d уведомления"
+msgstr[2] "%d уведомлений"
+
+msgid "Copy code"
+msgstr "Копировать код"
+
+msgid "The camera does not work yet"
+msgstr "Камера пока не работает"
+
+msgid "Torch"
+msgstr "Фонарик"
+
+msgid "Brightness"
+msgstr "Яркость"
+
+msgid "Brightness %d"
+msgstr "Яркость %d"
+
+msgid "Rotate"
+msgstr "Поворот"
+
+msgid "Auto"
+msgstr "Авто"
+
+msgid "By button"
+msgstr "По кнопке"
+
+msgid "Portrait"
+msgstr "Книжная"
+
+msgid "Landscape, camera on the left"
+msgstr "Альбомная, камера слева"
+
+msgid "Landscape, camera on the right"
+msgstr "Альбомная, камера справа"
+
+msgid "Landscape"
+msgstr "Альбомная"
+
+msgid "Rotate the screen"
+msgstr "Повернуть экран"
+
+msgid "All notifications"
+msgstr "Все уведомления"
+
+msgid "Notifications"
+msgstr "Уведомления"
+
+msgid "No notifications"
+msgstr "Уведомлений нет"
+
+msgid "Today"
+msgstr "Сегодня"
+
+msgid "Yesterday"
+msgstr "Вчера"
+
+msgid "Enter PIN"
+msgstr "Введите ПИН-код"
+
+msgid "Wrong PIN"
+msgstr "Неверный ПИН-код"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "OK"
+msgstr "ОК"
+
+msgid "Delete"
+msgstr "Стереть"
+
+msgid "Face"
+msgstr "Лицо"
+
+msgid "Emergency call"
+msgstr "Экстренный вызов"
+
+msgid "Enter password"
+msgstr "Введите пароль"
+
+msgid "Wrong password"
+msgstr "Неверный пароль"
+
+msgid "ABC"
+msgstr "АБВ"
+
+msgid "Type the password with letters"
+msgstr "Ввести пароль буквами"
+
+msgid "Back to the number pad"
+msgstr "Вернуться к цифрам"
+
+msgid "Power"
+msgstr "Питание"
+
+msgid "Restart"
+msgstr "Перезагрузить"
+
+msgid "Log Out"
+msgstr "Выйти"
+
+msgctxt "power menu button"
+msgid "Power Off"
+msgstr "Выключить"
+
+msgid "Text size"
+msgstr "Размер текста"
+
+msgctxt "text size sample letter"
+msgid "A"
+msgstr "А"
+
+msgid "%d%%"
+msgstr "%d %%"
+
+msgid "Without unlocking: %s and your SOS numbers"
+msgstr "Без разблокировки: %s и ваши SOS-номера"
+
+msgid "From a locked phone: only %s and the SOS numbers"
+msgstr "С заблокированного телефона — только %s и SOS-номера"
+
+msgid "SOS %d"
+msgstr "SOS %d"
+
+msgid "Call"
+msgstr "Позвонить"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Call %s?"
+msgstr "Позвонить %s?"
+
+msgid "Call SOS number %d?"
+msgstr "Позвонить на SOS-номер %d?"
+
+msgid "Speaker"
+msgstr "Громкая связь"
+
+msgid "End call"
+msgstr "Завершить вызов"
+
+msgid "Calling…"
+msgstr "Звоню…"
+
+msgid "Ringing…"
+msgstr "Гудки…"
+
+msgid "Call in progress"
+msgstr "Идёт разговор"
+
+msgid "Call ended"
+msgstr "Разговор окончен"
+
+msgid "Could not call"
+msgstr "Не удалось позвонить"
+
+msgid "This number can’t be called from here"
+msgstr "На этот номер отсюда не позвонить"
+
+msgid "SOS"
+msgstr "SOS"
+
+msgid "In %d s: an SMS asking for help and a call to your SOS numbers."
+msgstr "Через %d с — SMS с просьбой о помощи и звонок на ваши SOS-номера."
+
+msgid "Call %s"
+msgstr "Позвонить %s"
+
+msgid "SOS is not set up: no numbers for emergencies."
+msgstr "SOS не настроен: нет номеров для экстренной связи."
+
+msgid "Sending SMS…"
+msgstr "Отправляю SMS…"
+
+msgid "SMS sent: %d of %d."
+msgstr "SMS отправлено: %d из %d."
+
+msgid "I will send the rest when there is a network."
+msgstr "Остальные отправлю, когда появится сеть."
+
+msgid "The modem does not answer."
+msgstr "Модем не отвечает."
+
+msgid "No SIM card."
+msgstr "Нет SIM-карты."
+
+msgid "The SIM card is locked."
+msgstr "SIM-карта заблокирована."
+
+msgid "Airplane mode is on."
+msgstr "Включён режим полёта."
+
+msgid "No network."
+msgstr "Нет сети."
+
+msgid "Calling SOS number %d…"
+msgstr "Звоню на SOS-номер %d…"
+
+msgid "Ringing: SOS number %d…"
+msgstr "Гудки: SOS-номер %d…"
+
+msgid "Call in progress. The speaker is on."
+msgstr "Идёт разговор. Включена громкая связь."
+
+msgid "Call ended."
+msgstr "Разговор окончен."
+
+msgid "Could not call number %d."
+msgstr "Не удалось позвонить на номер %d."
+
+msgid "Another call is going on: only the SMS were sent."
+msgstr "Идёт другой разговор: отправлены только SMS."
+
+msgid "Nobody answered."
+msgstr "Никто не ответил."
+
+msgid "Calling %s…"
+msgstr "Звоню %s…"
+
+msgid "Ringing: %s…"
+msgstr "Гудки: %s…"
+
+msgid "On a call with %s."
+msgstr "Разговор с %s."
+
+msgid "Could not call %s."
+msgstr "Не удалось позвонить %s."
+
+msgid "Looking…"
+msgstr "Смотрю…"
+
+msgid "Not recognised: enter the PIN"
+msgstr "Не узнал — введите ПИН-код"
+
+msgid "Touch the face to try again"
+msgstr "Коснитесь лица, чтобы ещё раз"
+
+msgid "The camera is busy: enter the PIN"
+msgstr "Камера занята — введите ПИН-код"
+
+msgid "After a restart: the PIN"
+msgstr "После включения — ПИН-код"
+
+msgid "The PIN first"
+msgstr "Сначала — ПИН-код"
+
+msgid "Once a day: the PIN"
+msgstr "Раз в сутки — ПИН-код"
+
+msgid "Too many tries: enter the PIN"
+msgstr "Много попыток — введите ПИН-код"
+
+msgid "Wink"
+msgstr "Подмигните"
+
+msgid "Turn your head a little"
+msgstr "Чуть поверните голову"
+
+msgid "Look at the screen"
+msgstr "Посмотрите на экран"
+
+msgid "Too dark"
+msgstr "Слишком темно"
+
+msgid "Hold the phone closer"
+msgstr "Поднесите телефон ближе"
+
+msgid "Nothing heard.\nPlease try again."
+msgstr "Ничего не слышно.\nПопробуйте ещё раз."
+
+msgid "Could not make it out.\nPlease try again."
+msgstr "Не удалось разобрать.\nПопробуйте ещё раз."
+
+msgid "The microphone does not work."
+msgstr "Микрофон не работает."
+
+msgid "Voice recognition needs an AI speech model:\nadd one in Settings → Extras."
+msgstr "Для распознавания голоса нужна ИИ-модель речи:\nдобавьте её в Настройках → Дополнения."
+
+msgid "That did not work.\nPlease try again."
+msgstr "Не получилось.\nПопробуйте ещё раз."
+
+msgid "Turning the microphone on…"
+msgstr "Включаю микрофон…"
+
+msgid "Speak…"
+msgstr "Говорите…"
+
+msgid "Tap to finish"
+msgstr "Нажмите, чтобы закончить"
+
+msgid "Recognising…"
+msgstr "Распознаю…"
+
+msgid "Voice input"
+msgstr "Голосовой ввод"
+
+msgid "Copy"
+msgstr "Копировать"
+
+msgid "Select All"
+msgstr "Выделить всё"
+
+msgid "Paste"
+msgstr "Вставить"
+
+#. the tablet's keyboard turned: its halves joined into one, or parted
+msgid "Join"
+msgstr "Соединить"
+
+msgid "Split"
+msgstr "Разделить"
+
+msgid "Copied"
+msgstr "Скопировано"
+
+msgid "Don’t suggest “%s”"
+msgstr "Не предлагать «%s»"
+
+msgid "Message"
+msgstr "Сообщение"
+
+#. an app icon's long-press menu in the app grid or a folder
+#. (hiddenApps.js): takes the app off the grid
+msgid "Hide from apps"
+msgstr "Скрыть"
+
+#. the same menu in the search results and in «Скрытые»: puts it back
+msgid "Show in apps"
+msgstr "Показать в приложениях"
+
+#. the grid's last item and its list: the apps taken off the grid
+msgid "Hidden"
+msgstr "Скрытые"
+
+# ---- the photos to a computer over USB (/usr/bin/a13-mtp-notify) ----
+# The folder names are the MTP storages of a13-mtp, which names them in the
+# same language: «Фото», «Видео», «Загрузки».
+
+msgid "File transfer"
+msgstr "Передача файлов"
+
+msgid "Computer connected"
+msgstr "Подключён компьютер"
+
+msgid "Tap “Transfer photos” to open the phone’s photos and videos on the computer."
+msgstr "Нажмите «Передать фото», чтобы открыть фото и видео телефона на компьютере."
+
+msgid "Transfer photos"
+msgstr "Передать фото"
+
+msgid "Photos are open on the computer"
+msgstr "Фото открыты на компьютере"
+
+msgid ""
+"The computer sees the folders “Photos”, “Videos” and “Downloads”. Access "
+"ends when you lock the phone or pull out the cable."
+msgstr ""
+"Компьютер видит папки «Фото», «Видео» и «Загрузки». Доступ закроется, когда "
+"вы заблокируете телефон или вынете кабель."
+
+msgid "Turn off"
+msgstr "Выключить"
+
+msgid "Could not open the photos on the computer"
+msgstr "Не получилось открыть фото на компьютере"
+
+msgid "Pull out the cable and plug it in again."
+msgstr "Выньте кабель и вставьте его снова."
+
+msgid "Access to the photos ended"
+msgstr "Доступ к фото закрыт"
+
+msgid "The computer no longer sees the phone’s photos and videos."
+msgstr "Компьютер больше не видит фото и видео телефона."
+
+msgid "Computer disconnected"
+msgstr "Компьютер отключён"
+
+msgid "Photos to a computer"
+msgstr "Передача фото на компьютер"
+
+# ---- "find my phone" by SMS (/usr/bin/a13-find-phone) ----
+# The answer SMS (and a13-sos's message): short, so that it fits few SMS
+# parts.
+
+msgid "Find my phone"
+msgstr "Поиск телефона"
+
+msgid "Someone is looking for the phone"
+msgstr "Телефон ищут"
+
+msgid "A message with the secret word came. “Found it” stops the ringing."
+msgstr "Пришло сообщение с секретным словом. «Нашёлся» выключит звонок."
+
+msgid "Found it"
+msgstr "Нашёлся"
+
+#, python-format
+msgid "Battery %d %%."
+msgstr "Заряд %d %%."
+
+#, python-format
+msgid "Battery %d %%, charging."
+msgstr "Заряд %d %%, на зарядке."
+
+msgid "The phone is on a call now, so it did not ring."
+msgstr "Телефон сейчас в разговоре, звонить не стал."
+
+msgid "The phone rings loudly for 2 minutes."
+msgstr "Телефон звонит громко 2 минуты."
+
+# ---- the SOS message (/usr/bin/a13-sos) ----
+
+msgid "SOS! I need help, call me."
+msgstr "SOS! Мне нужна помощь, позвоните мне."
+
+#. the accuracy in metres, the time (14:05), the map link
+#, python-format
+msgid "Where I am (±%d m, %s): %s"
+msgstr "Где я (±%d м, %s): %s"
+
+#. the time (14:05), the map link
+#, python-format
+msgid "Where I am (%s): %s"
+msgstr "Где я (%s): %s"
+
+msgid "Where I am, the phone cannot tell yet."
+msgstr "Где я, телефон пока определить не может."
+
+# ---- the assistant (/usr/lib/a13-assistant: its window, cards, answers of
+# its own, the timer's ring) ----
+# The model's own answers are not here (they come in the language of
+# kb/facts-<lang>.md and kb/instructions-<lang>.txt); "Cancel", "Rotate the screen" and
+# "Recognising…" are the extension's above.
+
+msgctxt "weekday, short"
+msgid "Mon"
+msgstr "пн"
+
+msgctxt "weekday, short"
+msgid "Tue"
+msgstr "вт"
+
+msgctxt "weekday, short"
+msgid "Wed"
+msgstr "ср"
+
+msgctxt "weekday, short"
+msgid "Thu"
+msgstr "чт"
+
+msgctxt "weekday, short"
+msgid "Fri"
+msgstr "пт"
+
+msgctxt "weekday, short"
+msgid "Sat"
+msgstr "сб"
+
+msgctxt "weekday, short"
+msgid "Sun"
+msgstr "вс"
+
+msgctxt "app name"
+msgid "Calls"
+msgstr "Звонки"
+
+msgctxt "app name"
+msgid "Chats (SMS)"
+msgstr "Чаты (SMS)"
+
+msgctxt "app name"
+msgid "Contacts"
+msgstr "Контакты"
+
+msgctxt "app name"
+msgid "Clocks"
+msgstr "Часы"
+
+msgctxt "app name"
+msgid "Calendar"
+msgstr "Календарь"
+
+msgctxt "app name"
+msgid "Calculator"
+msgstr "Калькулятор"
+
+msgctxt "app name"
+msgid "Files"
+msgstr "Файлы"
+
+msgctxt "app name"
+msgid "Browser"
+msgstr "Браузер"
+
+msgctxt "app name"
+msgid "Photos"
+msgstr "Фото"
+
+msgctxt "app name"
+msgid "Music"
+msgstr "Музыка"
+
+msgctxt "app name"
+msgid "Videos"
+msgstr "Видео"
+
+msgctxt "app name"
+msgid "Settings"
+msgstr "Настройки"
+
+msgctxt "app name"
+msgid "Text Editor"
+msgstr "Текстовый редактор"
+
+msgctxt "app name"
+msgid "Resources"
+msgstr "Ресурсы"
+
+msgctxt "app name"
+msgid "Disk Usage"
+msgstr "Использование диска"
+
+msgctxt "app name"
+msgid "Camera"
+msgstr "Камера"
+
+msgctxt "app name"
+msgid "Compass"
+msgstr "Компас"
+
+msgctxt "app name"
+msgid "Maps"
+msgstr "Карты"
+
+msgctxt "app name"
+msgid "Weather"
+msgstr "Погода"
+
+msgctxt "app name"
+msgid "Sound Recorder"
+msgstr "Диктофон"
+
+msgctxt "settings page"
+msgid "Wi-Fi"
+msgstr "Wi-Fi"
+
+msgctxt "settings page"
+msgid "Bluetooth"
+msgstr "Bluetooth"
+
+msgctxt "settings page"
+msgid "Display"
+msgstr "Экран"
+
+msgctxt "settings page"
+msgid "Sound"
+msgstr "Звук"
+
+msgctxt "settings page"
+msgid "Power"
+msgstr "Питание"
+
+msgctxt "settings page"
+msgid "Notifications"
+msgstr "Уведомления"
+
+msgctxt "settings page"
+msgid "Accessibility"
+msgstr "Специальные возможности"
+
+msgctxt "settings page"
+msgid "Appearance"
+msgstr "Оформление"
+
+msgctxt "settings page"
+msgid "Date & Time"
+msgstr "Дата и время"
+
+msgctxt "settings page"
+msgid "Apps"
+msgstr "Приложения"
+
+msgctxt "settings page"
+msgid "About"
+msgstr "О телефоне"
+
+msgctxt "settings page"
+msgid "Privacy"
+msgstr "Конфиденциальность"
+
+msgctxt "settings page"
+msgid "Lock Screen"
+msgstr "Экран блокировки"
+
+msgctxt "settings page"
+msgid "Battery"
+msgstr "Батарея"
+
+msgctxt "settings page"
+msgid "Face & Unlock"
+msgstr "Лицо и разблокировка"
+
+msgctxt "settings page"
+msgid "Assistant"
+msgstr "Ассистент"
+
+msgctxt "settings page"
+msgid "Extras"
+msgstr "Дополнения"
+
+msgctxt "feature"
+msgid "Wi-Fi"
+msgstr "Wi-Fi"
+
+msgctxt "feature"
+msgid "Bluetooth"
+msgstr "Bluetooth"
+
+msgctxt "feature"
+msgid "airplane mode"
+msgstr "режим полёта"
+
+msgctxt "feature"
+msgid "dark style"
+msgstr "тёмное оформление"
+
+msgctxt "feature"
+msgid "Do Not Disturb"
+msgstr "режим «Не беспокоить»"
+
+msgid "Rotate the screen: portrait"
+msgstr "Повернуть экран: книжная ориентация"
+
+msgid "Rotate the screen: landscape"
+msgstr "Повернуть экран: альбомная ориентация"
+
+msgctxt "alarm days"
+msgid "on weekdays"
+msgstr "по будням"
+
+msgctxt "alarm days"
+msgid "at weekends"
+msgstr "по выходным"
+
+msgctxt "alarm days"
+msgid "every day"
+msgstr "каждый день"
+
+#, python-format
+msgctxt "duration"
+msgid "%d h"
+msgstr "%d ч"
+
+#, python-format
+msgctxt "duration"
+msgid "%d min"
+msgstr "%d мин"
+
+#, python-format
+msgctxt "duration"
+msgid "%d s"
+msgstr "%d с"
+
+msgid "I did not understand to whom."
+msgstr "Не понял, кому."
+
+msgid ""
+"The phone does not know its own number. Say to whom: for example, “text "
+"my daughter …”."
+msgstr ""
+"Свой номер телефон не знает. Скажите, кому: например, «напиши дочке …»."
+
+#, python-format
+msgid "No contact “%s” in the address book."
+msgstr "Контакт «%s» не найден в записной книжке."
+
+msgid "Who did you mean?"
+msgstr "Кого вы имели в виду?"
+
+msgid ""
+"Opened the chat in “Chats” and typed the text. Check it and tap “Send”."
+msgstr ""
+"Открыл чат в «Чатах» и вписал текст. Проверьте его и нажмите "
+"«Отправить»."
+
+msgid "Opened the chat in “Chats”: check the text and tap “Send”."
+msgstr "Открыл чат в «Чатах»: проверьте текст и нажмите «Отправить»."
+
+msgid ""
+"Opened the chat in “Chats”. Check the text and tap “Send”. If the field "
+"is empty: the text is copied, hold a finger on the field and choose "
+"“Paste”."
+msgstr ""
+"Открыл чат в «Чатах». Проверьте текст и нажмите «Отправить». Если поле "
+"пустое: текст скопирован, подержите палец на поле и выберите «Вставить»."
+
+#, python-format
+msgid "Call: %s"
+msgstr "Позвонить: %s"
+
+msgctxt "button"
+msgid "Call"
+msgstr "Позвонить"
+
+#, python-format
+msgid "Calling: %s"
+msgstr "Звоню: %s"
+
+#, python-format
+msgid "number …%s"
+msgstr "номер …%s"
+
+msgid "I did not understand the text of the message."
+msgstr "Не понял текст сообщения."
+
+msgid "Opened the chat in “Chats”, typing the text…"
+msgstr "Открыл чат в «Чатах», вписываю текст…"
+
+#, python-format
+msgid "SMS: %s"
+msgstr "SMS: %s"
+
+msgctxt "button"
+msgid "Open in “Chats”"
+msgstr "Открыть в «Чатах»"
+
+msgid "I did not understand the time of the alarm."
+msgstr "Не понял время будильника."
+
+#, python-format
+msgid "Alarm at %s"
+msgstr "Будильник на %s"
+
+#, python-format
+msgid "“%s”"
+msgstr "«%s»"
+
+msgid "once"
+msgstr "один раз"
+
+#, python-format
+msgid "Done: alarm at %s."
+msgstr "Готово: будильник на %s."
+
+msgctxt "button"
+msgid "Set"
+msgstr "Поставить"
+
+msgid "I did not understand the duration."
+msgstr "Не понял длительность."
+
+msgid "I did not understand how long the timer is."
+msgstr "Не понял длительность таймера."
+
+#, python-format
+msgid "Timer %s"
+msgstr "Таймер %s"
+
+#, python-format
+msgid "Timer for %s started."
+msgstr "Таймер на %s запущен."
+
+#, python-format
+msgid "Timer for %s"
+msgstr "Таймер на %s"
+
+msgctxt "button"
+msgid "Start"
+msgstr "Запустить"
+
+msgid "I do not know such an app."
+msgstr "Такого приложения я не знаю."
+
+#, python-format
+msgid "The app “%s” is not installed."
+msgstr "Приложение «%s» не установлено."
+
+#, python-format
+msgid "Opening: %s."
+msgstr "Открываю: %s."
+
+#, python-format
+msgid "Open the app “%s”"
+msgstr "Открыть приложение «%s»"
+
+msgctxt "button"
+msgid "Open"
+msgstr "Открыть"
+
+msgid "I do not know such a part of Settings."
+msgstr "Такого раздела настроек я не знаю."
+
+#, python-format
+msgid "Opening Settings: %s."
+msgstr "Открываю настройки: %s."
+
+#, python-format
+msgid "Open Settings: %s"
+msgstr "Открыть настройки: %s"
+
+msgid "I did not understand what to turn on."
+msgstr "Не понял, что включить."
+
+#, python-format
+msgid "Turn on %s"
+msgstr "Включить %s"
+
+#, python-format
+msgid "Turn off %s"
+msgstr "Выключить %s"
+
+msgctxt "button"
+msgid "Turn on"
+msgstr "Включить"
+
+msgctxt "button"
+msgid "Turn off"
+msgstr "Выключить"
+
+#, python-format
+msgid "Turned on: %s."
+msgstr "Включено: %s."
+
+#, python-format
+msgid "Turned off: %s."
+msgstr "Выключено: %s."
+
+#, python-format
+msgid "Volume: %d %%"
+msgstr "Громкость: %d %%"
+
+#, python-format
+msgid "Brightness: %d %%"
+msgstr "Яркость: %d %%"
+
+msgid "I did not understand the level."
+msgstr "Не понял уровень."
+
+msgid "Volume: up"
+msgstr "Громкость: больше"
+
+msgid "Brightness: up"
+msgstr "Яркость: больше"
+
+msgid "Volume: down"
+msgstr "Громкость: меньше"
+
+msgid "Brightness: down"
+msgstr "Яркость: меньше"
+
+msgid "Mute the sound"
+msgstr "Выключить звук"
+
+msgid "Unmute the sound"
+msgstr "Включить звук"
+
+msgid "I did not understand what volume to set."
+msgstr "Не понял, какую громкость поставить."
+
+msgid "I did not understand what brightness to set."
+msgstr "Не понял, какую яркость поставить."
+
+msgid "Sound off."
+msgstr "Звук выключен."
+
+msgid "Sound on."
+msgstr "Звук включён."
+
+msgid "Done."
+msgstr "Готово."
+
+msgctxt "button"
+msgid "Do it"
+msgstr "Выполнить"
+
+msgid "I did not understand how to rotate the screen."
+msgstr "Не понял, как повернуть экран."
+
+msgid "The screen is in landscape."
+msgstr "Экран в альбомной ориентации."
+
+msgid "The screen is in portrait."
+msgstr "Экран в книжной ориентации."
+
+msgctxt "button"
+msgid "Rotate"
+msgstr "Повернуть"
+
+msgid "I cannot do that."
+msgstr "Этого я не умею."
+
+msgid "I do not know how to find that out."
+msgstr "Не знаю, как это узнать."
+
+msgid ""
+"Preparing the reference about the phone. This is needed once after an "
+"update and takes about a minute. You can ask already: I will answer when"
+" it is done."
+msgstr ""
+"Готовлю справку о телефоне. Это нужно один раз после обновления и "
+"занимает около минуты. Можно уже спрашивать: отвечу, как закончу."
+
+msgid "The assistant is answering"
+msgstr "Ассистент отвечает"
+
+msgctxt "after a day"
+msgid "January"
+msgstr "января"
+
+msgctxt "after a day"
+msgid "February"
+msgstr "февраля"
+
+msgctxt "after a day"
+msgid "March"
+msgstr "марта"
+
+msgctxt "after a day"
+msgid "April"
+msgstr "апреля"
+
+msgctxt "after a day"
+msgid "May"
+msgstr "мая"
+
+msgctxt "after a day"
+msgid "June"
+msgstr "июня"
+
+msgctxt "after a day"
+msgid "July"
+msgstr "июля"
+
+msgctxt "after a day"
+msgid "August"
+msgstr "августа"
+
+msgctxt "after a day"
+msgid "September"
+msgstr "сентября"
+
+msgctxt "after a day"
+msgid "October"
+msgstr "октября"
+
+msgctxt "after a day"
+msgid "November"
+msgstr "ноября"
+
+msgctxt "after a day"
+msgid "December"
+msgstr "декабря"
+
+msgctxt "weekday"
+msgid "Monday"
+msgstr "понедельник"
+
+msgctxt "weekday"
+msgid "Tuesday"
+msgstr "вторник"
+
+msgctxt "weekday"
+msgid "Wednesday"
+msgstr "среда"
+
+msgctxt "weekday"
+msgid "Thursday"
+msgstr "четверг"
+
+msgctxt "weekday"
+msgid "Friday"
+msgstr "пятница"
+
+msgctxt "weekday"
+msgid "Saturday"
+msgstr "суббота"
+
+msgctxt "weekday"
+msgid "Sunday"
+msgstr "воскресенье"
+
+msgctxt "decimal separator"
+msgid "."
+msgstr ","
+
+#, python-format
+msgid "It is %s."
+msgstr "Сейчас %s."
+
+#, python-format
+msgid "Today is %(weekday)s, %(day)d %(month)s."
+msgstr "Сегодня %(weekday)s, %(day)d %(month)s."
+
+#, python-format
+msgctxt "assistant answer"
+msgid "Battery %d %%, charging."
+msgstr "Заряд %d %%, заряжается."
+
+#, python-format
+msgctxt "assistant answer"
+msgid "Battery %d %%, fully charged."
+msgstr "Заряд %d %%, полностью заряжен."
+
+#, python-format
+msgctxt "assistant answer"
+msgid "Battery %d %%."
+msgstr "Заряд %d %%."
+
+#, python-format
+msgid "Free memory: %s GB of %s GB."
+msgstr "Свободно памяти: %s ГБ из %s ГБ."
+
+#, python-format
+msgid "Free space: %s GB of %s GB."
+msgstr "Свободно места: %s ГБ из %s ГБ."
+
+msgid "Wi-Fi is off."
+msgstr "Wi-Fi выключен."
+
+#, python-format
+msgid "Wi-Fi is on, connected to the network “%s”."
+msgstr "Wi-Fi включён, подключён к сети «%s»."
+
+msgid "Wi-Fi is on, but not connected to any network."
+msgstr "Wi-Fi включён, но не подключён ни к одной сети."
+
+msgid "Bluetooth is on."
+msgstr "Bluetooth включён."
+
+msgid "Bluetooth is off."
+msgstr "Bluetooth выключен."
+
+msgid "Could not find out whether Bluetooth is on."
+msgstr "Не удалось узнать, включён ли Bluetooth."
+
+msgid "The mobile network is not available."
+msgstr "Мобильная сеть недоступна."
+
+#, python-format
+msgid "The network is there (%s), signal %d %%."
+msgstr "Сеть есть (%s), сигнал %d %%."
+
+#, python-format
+msgid "The network is there, signal %d %%."
+msgstr "Сеть есть, сигнал %d %%."
+
+msgid "No network: the phone is not registered."
+msgstr "Сети нет: телефон не зарегистрирован."
+
+msgctxt "stop button"
+msgid "Stop"
+msgstr "Стоп"
+
+msgid "Microphone"
+msgstr "Микрофон"
+
+msgid "Send"
+msgstr "Отправить"
+
+msgid "Stop the reply"
+msgstr "Остановить"
+
+msgid "Stop: end the recording"
+msgstr "Стоп: закончить запись"
+
+msgid "Assistant"
+msgstr "Ассистент"
+
+msgid "Ask or say…"
+msgstr "Спросите или скажите…"
+
+msgid "Listening… “Stop” to finish"
+msgstr "Слушаю… «Стоп» — закончить"
+
+msgid "The microphone does not answer. Try again or type."
+msgstr "Микрофон не отвечает. Попробуйте ещё раз или напишите."
+
+msgid "I heard nothing. Speak after the tap."
+msgstr "Ничего не услышал. Говорите после нажатия."
+
+msgid "Recording stopped."
+msgstr "Запись остановлена."
+
+msgid "Stopped."
+msgstr "Остановлено."
+
+msgid "Could not recognise the speech. Try again."
+msgstr "Не получилось распознать речь. Попробуйте ещё раз."
+
+msgid "I did not catch that, try again."
+msgstr "Не расслышал, попробуйте ещё раз."
+
+msgctxt "question"
+msgid "How much charge?"
+msgstr "Какой заряд?"
+
+msgctxt "question"
+msgid "Set an alarm"
+msgstr "Поставь будильник"
+
+msgctxt "question"
+msgid "How do I turn off the phone?"
+msgstr "Как выключить телефон?"
+
+msgctxt "question"
+msgid "Set an alarm for "
+msgstr "Поставь будильник на "
+
+msgid "Preparing the reference… Once only, about a minute."
+msgstr "Готовлю справку… Это один раз, около минуты."
+
+msgid "Loading… The question is taken, an answer is coming."
+msgstr "Загружаюсь… Вопрос принят, сейчас отвечу."
+
+msgid "A little longer…"
+msgstr "Ещё немного…"
+
+msgid "Thinking…"
+msgstr "Думаю…"
+
+msgid "The model did not answer. Try again."
+msgstr "Модель не ответила. Попробуйте ещё раз."
+
+# no speech model: the person adds one of their own in Settings
+msgid "Voice recognition needs an AI speech model: add one in Settings → Extras → Speech recognition. Meanwhile, type."
+msgstr "Для распознавания голоса нужна ИИ-модель речи: добавьте её в Настройках → Дополнения → Распознавание речи. Пока пишите текстом."
+
+# the online service (Settings → Assistant) and the phone's own model
+msgid "No model chosen: Settings → Assistant."
+msgstr "Модель не выбрана: Настройки → Ассистент."
+
+msgid "(answered without the internet)"
+msgstr "(ответ без интернета)"
+
+msgid "No internet."
+msgstr "Нет интернета."
+
+msgid "The service's address was not found."
+msgstr "Адрес сервиса не найден."
+
+msgid "The service failed the security check (certificate)."
+msgstr "Сервис не прошёл проверку безопасности (сертификат)."
+
+msgid "The service did not answer in time."
+msgstr "Сервис не ответил вовремя."
+
+msgid "Wrong service key."
+msgstr "Неверный ключ сервиса."
+
+msgid "The service refused: payment or limit."
+msgstr "Сервис отказал: оплата или лимит."
+
+msgid "The service has no such model."
+msgstr "Такой модели у сервиса нет."
+
+msgid "Too many requests, try later."
+msgstr "Слишком много запросов, попробуйте позже."
+
+msgid "The service is not working now."
+msgstr "Сервис сейчас не работает."
+
+msgid "The service answered in a way I could not read."
+msgstr "Сервис ответил непонятно."
+
+msgid "The service's address is wrong."
+msgstr "Адрес сервиса указан неверно."
+
+msgid "No service key: Settings → Assistant."
+msgstr "Нет ключа сервиса: Настройки → Ассистент."
+
+msgid "The service does not accept connections."
+msgstr "Сервис не принимает подключения."
+
+msgid "I did not understand the request. Please say it differently."
+msgstr "Не понял запрос. Скажите иначе, пожалуйста."
+
+msgid "Could not find that out. Try again."
+msgstr "Не получилось узнать. Попробуйте ещё раз."
+
+msgid "Could not prepare the action. Try again."
+msgstr "Не получилось подготовить действие. Попробуйте ещё раз."
+
+#, python-format
+msgid "Cancelled: %s."
+msgstr "Отменено: %s."
+
+msgid "Cancelled."
+msgstr "Отменено."
+
+msgid "Could not do it. Try again."
+msgstr "Не получилось выполнить. Попробуйте ещё раз."
+
+msgid "Undo"
+msgstr "Отменить"
+
+msgid "Undone."
+msgstr "Отменено."
+
+msgid "That did not work, try again."
+msgstr "Не получилось, попробуйте ещё раз."
+
+msgid "Timer"
+msgstr "Таймер"
+
+msgid "Time is up."
+msgstr "Время вышло."
+
+# The top bar's chip and its panel, the turned bar's date and alarm
+# (topBar.js, topBarPanel.js, topBarLand.js)
+msgid "Chip temperature and processor load"
+msgstr "Температура чипа и загрузка процессора"
+
+msgid "Chip"
+msgstr "Чип"
+
+msgid "Battery"
+msgstr "Батарея"
+
+msgid "RAM"
+msgstr "ОЗУ"
+
+msgid "CPU"
+msgstr "ЦП"
+
+msgid "GPU"
+msgstr "ГП"
+
+msgid "Little cores"
+msgstr "Малые ядра"
+
+msgid "Big cores"
+msgstr "Большие ядра"
+
+msgid "Apps on the GPU"
+msgstr "Приложения на ГП"
+
+msgid "No app uses the GPU now"
+msgstr "Сейчас ни одно приложение не использует ГП"
+
+msgid "The GPU's load is not available"
+msgstr "Загрузка ГП недоступна"
+
+msgid "The last minute"
+msgstr "За последнюю минуту"
+
+msgid "GB"
+msgstr "ГБ"
+
+msgid "MB"
+msgstr "МБ"
+
+msgid "MHz"
+msgstr "МГц"
+
+msgid "GHz"
+msgstr "ГГц"
+
+msgid "Next alarm"
+msgstr "Следующий будильник"
+
+msgctxt "month"
+msgid "Jan"
+msgstr "янв."
+
+msgctxt "month"
+msgid "Feb"
+msgstr "февр."
+
+msgctxt "month"
+msgid "Mar"
+msgstr "мар."
+
+msgctxt "month"
+msgid "Apr"
+msgstr "апр."
+
+msgctxt "month"
+msgid "May"
+msgstr "мая"
+
+msgctxt "month"
+msgid "Jun"
+msgstr "июн."
+
+msgctxt "month"
+msgid "Jul"
+msgstr "июл."
+
+msgctxt "month"
+msgid "Aug"
+msgstr "авг."
+
+msgctxt "month"
+msgid "Sep"
+msgstr "сент."
+
+msgctxt "month"
+msgid "Oct"
+msgstr "окт."
+
+msgctxt "month"
+msgid "Nov"
+msgstr "нояб."
+
+msgctxt "month"
+msgid "Dec"
+msgstr "дек."

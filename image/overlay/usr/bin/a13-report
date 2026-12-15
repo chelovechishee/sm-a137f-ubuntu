@@ -1,0 +1,565 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-report: one text file about the phone, for whoever helps with a
+# problem, in the person's Documents (a13-report-<time>.txt). With the
+# rescue system closed and developer access off nothing can be read from a
+# PC; the person makes this file (the app grid: Utilities › «Отчёт о
+# проблеме» / Problem report) and sends it the way they send any file.
+#
+# It holds: the versions (kernel, our packages, the image build), the
+# boots, the journal of this boot and of the one before (the last
+# JOURNAL_LINES lines each), the kernel's messages of this boot, the
+# failed units, our state files that say how things are (no number, text,
+# place or password is in them), the battery, the memory and the storage.
+# It never reads contacts, messages, call history, Wi-Fi settings, the
+# location or anything in a home folder, and leaves out the journal lines
+# of the programs that handle them (LEFT_OUT); every line still goes through
+# redact(): numbers of 7 digits and more (phone numbers, IMEI, IMSI),
+# e-mail addresses, coordinates, GPS sentences, hardware addresses (a
+# Wi-Fi access point's locates it), anything after password=, psk= and the
+# like, network addresses (but the phone's own and the USB link's), the
+# names of Wi-Fi networks (<wifi-network>: wpa_supplicant's SSID='…' and
+# ssid="…", NetworkManager's 'ssid' value and its connection names on the
+# Wi-Fi device, then every quoted use of a name found so anywhere in the
+# report, and the longer names unquoted too), the phone's name (<phone>),
+# the account names in home paths (the person's own: ~) and the person's
+# account and full name (<user>). Only the figures it reads itself
+# (battery, memory, storage, load) are left as they are.
+#
+# The system journal is readable by the group adm (Ubuntu gives it to the
+# accounts that administer the phone); without it the report says so and
+# holds the person's own journal.
+#
+#   a13-report             the report, then a notification
+#   a13-report --window    the same in a window (the app grid's «Отчёт о
+#                          проблеме»): the work, then where the file is,
+#                          what to do with it, «Show in Files» and «Close»
+#   a13-report --stdout   the report to the standard output (install.sh --logs)
+#   a13-report --root DIR  read /sys, /run, /etc, /var and /proc under DIR
+#                          and run no program (the PC's test)
+import datetime
+import gettext
+import locale
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+DOMAIN = 'a13-report'
+try:
+    locale.setlocale(locale.LC_ALL, '')
+except locale.Error:
+    pass
+gettext.bindtextdomain(DOMAIN, '/usr/share/locale')
+gettext.textdomain(DOMAIN)
+_ = gettext.gettext
+
+JOURNAL_LINES = 20000
+ROOT = '/'
+FAKE = False
+
+# our state files: what each says is a mode, a count or a time
+STATE = [
+    '/usr/share/doc/a13/image-build.txt',
+    '/etc/a13/rescue.conf',
+    '/run/a13-ril.state',
+    '/run/a13-sleepd.stats',
+    '/run/a13-sleepd.wake',
+    '/run/a13-lift/verdict',
+    '/run/a13-wifi-rescue.last',
+    '/run/a13-lang-pack/pending',
+    '/var/lib/a13-charger/limit',
+    '/var/lib/a13-first-update/done',
+    '/var/lib/apt/periodic/unattended-upgrades-stamp',
+    '/.a13-installed',
+]
+# programs that tell their state (each runs as the person, a few seconds),
+# with the file each must be able to read: without it the program is not
+# run (a13-boot-image status as the person stopped on root's state file,
+# and Ubuntu's crash handler then woke whoopsie, its crash uploader)
+STATUS = [
+    (['a13-dev-access', 'status'], None),
+    (['a13-first-update', 'status'], None),
+    (['a13-boot-image', 'status'], '/var/lib/a13-kernel/state.json'),
+]
+# programs whose journal lines are left out whole: messages, calls,
+# contacts, the calendar, the location, finding the phone, SOS
+LEFT_OUT = {'chatty', 'gnome-calls', 'calls', 'gnome-contacts', 'folks',
+            'evolution-addressbook-factory', 'evolution-calendar-factory',
+            'evolution-source-registry', 'evolution-alarm-notify',
+            'a13-gnssd', 'a13-location', 'a13-find-phone', 'a13-sos', 'geoclue'}
+BATTERY = ('status', 'capacity', 'health', 'voltage_now', 'current_now', 'temp',
+           'charge_full', 'charge_full_design', 'cycle_count', 'online', 'type')
+
+# --- what never leaves the phone -------------------------------------------
+_RE = [
+    # GPS sentences, whole ($GPGGA,...)
+    (re.compile(r'\$G[A-Z][A-Z]{3},[^\s]*'), '<nmea>'),
+    # secrets after their name
+    (re.compile(r'(?i)(?<![\w-])(psk|password|passwd|passphrase|secret|pin|puk|wep-key\d?|key-mgmt-secret)'
+                r'(\s*[=:]\s*)("[^"]*"|\'[^\']*\'|\S+)'), r'\1\2<hidden>'),
+    # e-mail addresses (not a unit's name: a13-x@app.service)
+    (re.compile(r'[\w.+-]+@[\w-]+(\.[\w-]+)+(?<!\.service)(?<!\.scope)(?<!\.mount)(?<!\.socket)'
+                r'(?<!\.timer)(?<!\.slice)(?<!\.target)(?<!\.device)(?![\w-])'), '<e-mail>'),
+    # coordinates: a pair of decimal degrees, or lat=/lon= values
+    (re.compile(r'-?\b\d{1,3}\.\d{4,}\s*[,; ]\s*-?\d{1,3}\.\d{4,}\b'), '<place>'),
+    (re.compile(r'(?i)\b(lat|lon|lng|latitude|longitude|alt|altitude|accuracy)(\w*\s*[=:]\s*)-?\d+(\.\d+)?'),
+     r'\1\2<place>'),
+    # hardware addresses (an access point's address locates it)
+    (re.compile(r'\b[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(\1[0-9A-Fa-f]{2}){4}\b'), '<hw-address>'),
+    # numbers: +7 999 000-11-22, 89990001122, IMEI, IMSI, ICCID
+    (re.compile(r'\+\d[\d ()-]{5,22}\d'), '<number>'),
+    # (not a process id: name[1234567]:)
+    (re.compile(r'(?<![\w.:/-])\d{7,22}(?![\w.:]|\]:)'), '<number>'),
+]
+
+
+_IP4 = re.compile(r'(?<![\w.])(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}(?!\w|\.\d)')
+_IP6 = re.compile(r'(?<![\w:])[23][0-9a-fA-F]{3}:[0-9a-fA-F:]{2,}[0-9a-fA-F](?![\w:])')
+
+
+def _ip4(m):
+    # the phone itself and its USB link stay
+    keep = m.group(0).startswith(('127.', '0.', '172.16.42.'))
+    return m.group(0) if keep else '<ip>'
+
+
+# --- Wi-Fi network names ---------------------------------------------------
+WIFI = '<wifi-network>'
+# where a name is said to be a Wi-Fi network's (group 1: the name as written)
+_WIFI_RE = [
+    # wpa_supplicant: (SSID='name' freq=2412 MHz); SSID 'name' at the end
+    re.compile(r"(?<!\w)SSID[= ]'(.*?)'(?=\s+freq=|\s*\)|\s*$)", re.M),
+    # wpa_supplicant: ssid="name" (its own escapes: \" \\ \xNN)
+    re.compile(r'(?i)(?<!\w)ssid="((?:[^"\\\n]|\\.)*)"'),
+    # NetworkManager: Config: added 'ssid' value 'name'
+    re.compile(r"(?i)'ssid' value '(.*)'[ \t]*$", re.M),
+    # NetworkManager: Connected to wireless network "name"
+    re.compile(r'(?i)wireless network "(.*)"[ \t]*$', re.M),
+    re.compile(r"(?i)wireless network '(.*)'[ \t]*$", re.M),
+    # nmcli and the like: SSID: name, ssid=name (to the end of the line)
+    re.compile(r"(?i)(?<![\w'])ssid[ \t]*[:=][ \t]*(?![\"'])(\S[^\n]*?)[ \t]*$", re.M),
+]
+# NetworkManager's lines about the Wi-Fi device: its connections' names (a
+# Wi-Fi connection is named after its network)
+_WIFI_LINE = re.compile(r'(?i)\bwlan\d|\(wifi\)|wi-?fi|802-11-wireless')
+_WIFI_CONN = [
+    re.compile(r"connection '(.*?)'(?=[\s.,:;]|$)"),
+    re.compile(r"\bset '(.*?)' \("),
+    re.compile(r'\bname="((?:[^"\\]|\\.)*)"'),
+]
+
+
+def _unescape(name):
+    """wpa_supplicant's escapes (printf_encode) undone: the name as
+    NetworkManager writes it"""
+    esc = {b'n': b'\n', b't': b'\t', b'r': b'\r', b'e': b'\x1b'}
+    b = re.sub(rb'\\(x[0-9a-fA-F]{2}|.)',
+               lambda m: (bytes([int(m.group(1)[1:], 16)]) if len(m.group(1)) == 3
+                          else esc.get(m.group(1), m.group(1))),
+               name.encode('utf-8', 'surrogateescape'))
+    return b.decode('utf-8', 'replace')
+
+
+def wifi_names(text):
+    """the Wi-Fi network names text tells (as written and unescaped)"""
+    found = set()
+    for r in _WIFI_RE:
+        found.update(m.group(1) for m in r.finditer(text))
+    for line in text.splitlines():
+        if _WIFI_LINE.search(line):
+            for r in _WIFI_CONN:
+                found.update(m.group(1) for m in r.finditer(line))
+    found |= {_unescape(n) for n in found}
+    return {n for n in found if n.strip() and WIFI not in n}
+
+
+def _wifi_sub(text, wifi):
+    def masked(m):
+        a, b = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        return m.group(0)[:a] + WIFI + m.group(0)[b:]
+    for r in _WIFI_RE:
+        text = r.sub(masked, text)
+    # every quoted use of a known name (the longest first); a long one also
+    # unquoted (a short one could be a common word)
+    for n in sorted(wifi, key=len, reverse=True):
+        q = re.escape(n)
+        text = re.sub(r"'%s'|\"%s\"" % (q, q), lambda m: m.group(0)[0] + WIFI + m.group(0)[0], text)
+        if len(n) >= 5:
+            text = re.sub(r'(?<!\w)%s(?!\w)' % q, WIFI, text)
+    return text
+
+
+def redact(text, me, wifi=()):
+    """text without what never leaves the phone; wifi: Wi-Fi network names
+    found elsewhere in the report (text's own are found here)"""
+    text = _wifi_sub(text, set(wifi) | wifi_names(text))
+    for r, sub in _RE:
+        text = r.sub(sub, text)
+    # network addresses (an internet one says where the phone is)
+    text = _IP6.sub('<ip>', _IP4.sub(_ip4, text))
+    # the phone's name (each journal line has it; it may be the person's)
+    host = os.uname().nodename
+    if host and host != 'localhost':
+        text = re.sub(r'\b%s\b' % re.escape(host), '<phone>', text)
+    # home folders: the person's own is ~, the others' names go
+    text = re.sub(r'/home/([^/\s"\']+)',
+                  lambda m: '~' if m.group(1) == me else '/home/<other>', text)
+    # the person's account name and full name (a name of 3 letters or more)
+    for name in names(me):
+        # (also in unit names: home-NAME-x.mount)
+        text = re.sub(r'(?<!\w)%s(?!\w)' % re.escape(name), '<user>', text)
+    return text
+
+
+def names(me):
+    out = [me]
+    try:
+        out += [n.strip() for n in pwd.getpwnam(me).pw_gecos.split(',')[:1]]
+    except KeyError:
+        pass
+    return [n for n in out if len(n) >= 3]
+
+
+# --- reading ---------------------------------------------------------------
+def path(p):
+    return os.path.join(ROOT, p.lstrip('/'))
+
+
+def read(p, limit=65536):
+    try:
+        with open(path(p), errors='replace') as f:
+            return f.read(limit).rstrip('\n')
+    except OSError as e:
+        return None if e.errno == 2 else '(%s)' % e.strerror
+
+
+def run(argv, timeout=60):
+    if FAKE:
+        return '(not run in the test: %s)' % ' '.join(argv)
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, errors='replace',
+                           timeout=timeout, env=dict(os.environ, LC_ALL='C.UTF-8', SYSTEMD_PAGER='',
+                                                     SYSTEMD_COLORS='0'))
+    except FileNotFoundError:
+        return '(%s: not installed)' % argv[0]
+    except subprocess.TimeoutExpired:
+        return '(%s: no answer in %d s)' % (argv[0], timeout)
+    out = p.stdout.rstrip('\n')
+    if p.returncode and p.stderr.strip():
+        out += ('\n' if out else '') + '(%s)' % p.stderr.strip().splitlines()[-1]
+    return out
+
+
+def journal(args):
+    """journal lines (short-iso: time host program[pid]: text) without LEFT_OUT's"""
+    text = run(['journalctl', '-o', 'short-iso-precise', '--no-pager', '-q',
+                '-n', str(JOURNAL_LINES)] + args, 120)
+    keep, left = [], {}
+    for line in text.splitlines():
+        f = line.split(' ', 3)
+        prog = f[2].split('[')[0].rstrip(':') if len(f) > 2 else ''
+        if prog in LEFT_OUT:
+            left[prog] = left.get(prog, 0) + 1
+        else:
+            keep.append(line)
+    if left:
+        keep.append('(left out: %s)' % ', '.join('%d lines of %s' % (n, p) for p, n in sorted(left.items())))
+    return '\n'.join(keep)
+
+
+def journal_readable():
+    """the system journal: root or the group adm"""
+    if FAKE:
+        return True
+    if os.geteuid() == 0:
+        return True
+    try:
+        import grp
+        return grp.getgrnam('adm').gr_gid in os.getgroups()
+    except KeyError:
+        return False
+
+
+def battery():
+    out = []
+    base = path('/sys/class/power_supply')
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return '(no power supply)'
+    for n in names:
+        vals = []
+        for a in BATTERY:
+            v = read('/sys/class/power_supply/%s/%s' % (n, a), 256)
+            if v is not None and not v.startswith('('):
+                vals.append('%s=%s' % (a, v))
+        out.append('%s: %s' % (n, ' '.join(vals)))
+    return '\n'.join(out)
+
+
+def storage():
+    out = []
+    for mnt in ('/', '/boot', '/var', '/home'):
+        if FAKE:
+            st = os.statvfs(path(mnt)) if os.path.isdir(path(mnt)) else None
+        else:
+            st = os.statvfs(mnt) if os.path.ismount(mnt) or mnt == '/' else None
+        if st is None:
+            continue
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        out.append('%-6s %6.1f GB, %6.1f GB free (%d %%)' % (
+            mnt, total / 1e9, free / 1e9, 100 * free // total if total else 0))
+    mem = read('/proc/meminfo') or ''
+    keep = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Zswap', 'Zswapped')
+    out += [line for line in mem.splitlines() if line.split(':')[0] in keep]
+    return '\n'.join(out)
+
+
+def report(me):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    sections = []
+
+    def add(title, body, ours=False):
+        # what this program reads of the kernel's figures is left as it is
+        sections.append((title, body or '', ours))
+
+    u = os.uname()
+    add('a13-report', 'made %s UTC\nkernel %s %s\n%s' % (
+        now.strftime('%Y-%m-%d %H:%M:%S'), u.release, u.version,
+        next((line.split('=', 1)[1].strip('"') for line in (read('/etc/os-release') or '').splitlines()
+              if line.startswith('PRETTY_NAME=')), '')))
+    add('our packages and the kernel', run(
+        ['dpkg-query', '-W', '-f', '${db:Status-Abbrev} ${Package} ${Version}\n',
+         'a13-*', 'linux-image-*', 'gnome-shell', 'mutter', 'network-manager', 'modemmanager']))
+    add('state', '\n'.join('%s: %s' % (p, v) for p in STATE
+                           for v in [read(p, 4096)] if v is not None))
+    add('status', '\n'.join('%s: %s' % (' '.join(a), status(a, need)) for a, need in STATUS))
+    add('battery', battery(), ours=True)
+    add('memory and storage', storage(), ours=True)
+    add('uptime and load', '%s\n%s' % (read('/proc/uptime'), read('/proc/loadavg')), ours=True)
+    add('failed units', run(['systemctl', '--failed', '--no-legend', '--plain']) + '\n' +
+        run(['systemctl', '--user', '--failed', '--no-legend', '--plain']))
+    if not journal_readable():
+        add('note', 'This account cannot read the system journal (group adm); '
+            'only its own journal is below.')
+    add('boots, the last 10', '\n'.join(
+        run(['journalctl', '--list-boots', '--no-pager', '-q'], 30).splitlines()[-10:]))
+    add('kernel, this boot', run(['journalctl', '-k', '-b', '0', '-o', 'short-monotonic',
+                                  '--no-pager', '-q', '-n', str(JOURNAL_LINES)], 120))
+    add('journal, this boot', journal(['-b', '0']))
+    add('journal, the boot before', journal(['-b', '-1']))
+    # a Wi-Fi network named in one section is masked in all of them
+    wifi = set()
+    for _title, body, ours in sections:
+        if not ours:
+            wifi |= wifi_names(body)
+    out = []
+    for title, body, ours in sections:
+        body = body if ours else redact(body, me, wifi)
+        out.append('==== %s\n%s\n' % (title, body if body else '(nothing)'))
+    return now, '\n'.join(out)
+
+
+def status(argv, need):
+    """argv's answer; not run when it could not read need (a crash of a
+    program run so would wake Ubuntu's crash reporting)"""
+    if need and not FAKE and not os.access(need, os.R_OK):
+        return '(not run: %s is for root only)' % need
+    return run(argv, 20)
+
+
+def documents():
+    home = os.path.expanduser('~')
+    try:
+        with open(os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(home, '.config'),
+                               'user-dirs.dirs')) as f:
+            for line in f:
+                if line.startswith('XDG_DOCUMENTS_DIR='):
+                    d = line.split('=', 1)[1].strip().strip('"').replace('$HOME', home)
+                    if d.rstrip('/') != home:
+                        return d
+    except OSError:
+        pass
+    return os.path.join(home, 'Documents')
+
+
+def notify(summary, body, replace=0):
+    """a notification (in place of the one numbered replace); its number"""
+    if FAKE or not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+        return 0
+    try:
+        p = subprocess.run(['gdbus', 'call', '--session', '--dest', 'org.freedesktop.Notifications',
+                            '--object-path', '/org/freedesktop/Notifications',
+                            '--method', 'org.freedesktop.Notifications.Notify',
+                            'a13-report', str(replace), 'text-x-generic', summary, body, '[]',
+                            '{"desktop-entry": <"org.a13.Report">}', '-1'],
+                           capture_output=True, text=True, timeout=10)
+        return int(re.sub(r'\D', '', p.stdout.split(',')[0]) or 0)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+def save(me, out=None):
+    """the report into out (default Documents/a13-report-<time>.txt), mode
+    600: (path, None), or (path, the reason it was not saved)"""
+    now, text = report(me)
+    if out is None:
+        d = documents()
+        out = os.path.join(d, 'a13-report-%s.txt' % now.astimezone().strftime('%Y-%m-%d-%H%M%S'))
+    old = os.umask(0o077)
+    try:
+        os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+        with open(out, 'w') as f:
+            f.write(text)
+    except OSError as e:
+        return out, e.strerror
+    finally:
+        os.umask(old)
+    return out, None
+
+
+def what_next():
+    return _('Send this file to the person who helps you with the phone, the way '
+             'you send any file: in a message, by e-mail or over a USB cable. '
+             'It holds no contacts, messages, places or passwords.')
+
+
+def window(me, out):
+    """the app grid's «Отчёт о проблеме»: a window that says what it does,
+    then where the file is and what to do with it; it stays until closed"""
+    import threading
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Adw', '1')
+    from gi.repository import Adw, Gio, GLib, Gtk
+
+    app = Adw.Application(application_id='org.a13.Report',
+                          flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+    rc = [1]
+
+    def show_in_files(_button, path):
+        uri = Gio.File.new_for_path(path).get_uri()
+
+        def shown(bus, res):
+            try:
+                bus.call_finish(res)
+            except GLib.Error:
+                try:
+                    Gio.AppInfo.launch_default_for_uri(
+                        Gio.File.new_for_path(os.path.dirname(path)).get_uri(), None)
+                except GLib.Error:
+                    pass
+        Gio.bus_get_sync(Gio.BusType.SESSION, None).call(
+            'org.freedesktop.FileManager1', '/org/freedesktop/FileManager1',
+            'org.freedesktop.FileManager1', 'ShowItems', GLib.Variant('(ass)', ([uri], '')),
+            None, Gio.DBusCallFlags.NONE, 5000, None, shown)
+
+    def activate(app):
+        if app.get_active_window() is not None:
+            app.get_active_window().present()
+            return
+        win = Adw.ApplicationWindow(application=app, title=_('Problem report'),
+                                    default_width=360, default_height=640)
+        page = Adw.StatusPage(icon_name='text-x-generic-symbolic',
+                              title=_('Making a problem report…'),
+                              description=_('This takes up to a minute.'))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      halign=Gtk.Align.CENTER)
+        spinner = Gtk.Spinner(spinning=True, width_request=48, height_request=48)
+        show = Gtk.Button(label=_('Show in Files'), visible=False)
+        show.add_css_class('pill')
+        show.add_css_class('suggested-action')
+        close = Gtk.Button(label=_('Close'), visible=False)
+        close.add_css_class('pill')
+        close.connect('clicked', lambda _b: win.close())
+        for w in (spinner, show, close):
+            box.append(w)
+        page.set_child(box)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(page)
+        win.set_content(view)
+        win.present()
+
+        def done(path, err):
+            spinner.set_visible(False)
+            spinner.set_spinning(False)
+            close.set_visible(True)
+            if err:
+                page.set_icon_name('dialog-error-symbolic')
+                page.set_title(_('The report was not saved'))
+                page.set_description(GLib.markup_escape_text(err))
+                print('a13-report: %s: %s' % (path, err), file=sys.stderr)
+            else:
+                rc[0] = 0
+                page.set_icon_name('emblem-ok-symbolic')
+                page.set_title(_('The report is in Documents'))
+                page.set_description('<b>%s</b>\n\n%s' % (
+                    GLib.markup_escape_text(os.path.basename(path)),
+                    GLib.markup_escape_text(what_next())))
+                show.connect('clicked', show_in_files, path)
+                show.set_visible(True)
+                show.grab_focus()
+                print(path)
+            return False
+
+        def work():
+            try:
+                path, err = save(me, out)
+            except Exception as e:  # noqa: BLE001  (said in the window, never a crash report)
+                path, err = out, '%s: %s' % (type(e).__name__, e)
+            GLib.idle_add(done, path, err)
+        threading.Thread(target=work, daemon=True).start()
+
+    app.connect('activate', activate)
+    app.run([sys.argv[0]])
+    return rc[0]
+
+
+def main(argv):
+    global ROOT, FAKE
+    out = None
+    stdout = win = False
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == '--stdout':
+            stdout = True
+        elif a == '--window':
+            win = True
+        elif a == '--root' and args:
+            ROOT, FAKE = args.pop(0), True
+        elif a == '--out' and args:
+            out = args.pop(0)
+        else:
+            print('a13-report [--stdout | --window] [--root DIR] [--out FILE]', file=sys.stderr)
+            return 2
+    # an error of ours is told here, never handed to Ubuntu's crash
+    # reporting (apport's hook would write /var/crash and wake whoopsie)
+    sys.excepthook = sys.__excepthook__
+    me = pwd.getpwuid(os.getuid()).pw_name
+    if stdout:
+        sys.stdout.write(report(me)[1])
+        return 0
+    if win:
+        try:
+            return window(me, out)
+        except (ImportError, ValueError) as e:
+            print('a13-report: no window (%s): a notification instead' % e, file=sys.stderr)
+    n = notify(_('Making a problem report…'), _('This takes up to a minute.'))
+    out, err = save(me, out)
+    if err:
+        notify(_('The report was not saved'), err, n)
+        print('a13-report: %s: %s' % (out, err), file=sys.stderr)
+        return 1
+    print(out)
+    notify(_('The report is in Documents'),
+           '%s: %s' % (os.path.basename(out), what_next()), n)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

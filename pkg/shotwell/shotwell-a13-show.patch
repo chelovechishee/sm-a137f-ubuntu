@@ -1,0 +1,273 @@
+Description: shotwell --a13-show FILE opens the library on that photo
+ «Камера» (GNOME Snapshot, our build) opens its newest picture here when its
+ thumbnail is tapped: the library window comes up (or the running one comes
+ forward) on that photo's page, in the Photos collection, so back leads to
+ all photos and swipes go on to the others; delete (Shotwell's trash) and
+ sharing are at hand. A photo not yet in the library (just shot) is imported
+ at once, the auto-import's way (LibraryMonitor's queue and BatchImport: the
+ same metadata, thumbnails and event; the folder watch then finds it pending
+ or in the library and does not import it twice), and its page opens as soon
+ as it is in. On a cold start the window is shown only then, so it comes up
+ on the photo, not the library first; if the photo is not in after 3 s (or
+ cannot be imported: outside the library folder) the Photos page shows and
+ the photo is still waited for up to 30 s. No welcome dialog with
+ --a13-show (it would stand over the photo; its setting stays for the next
+ plain start). A running instance gets the file as the argument
+ "a13-show:URI" (the primary instance takes every forwarded argument as a
+ camera mount otherwise). The option is hidden (no new string). The desktop
+ file says X-A13-Show=true, which Snapshot checks before it relies on the
+ option (Ubuntu's Shotwell would stop at an unknown option).
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+diff --git a/data/org.gnome.Shotwell.desktop.in b/data/org.gnome.Shotwell.desktop.in
+index c7bb3af..e91915a 100644
+--- a/data/org.gnome.Shotwell.desktop.in
++++ b/data/org.gnome.Shotwell.desktop.in
+@@ -14,6 +14,8 @@ Categories=Graphics;Photography;GNOME;GTK;
+ X-GIO-NoFuse=true
+ X-GNOME-Gettext-Domain=shotwell
+ X-GNOME-FullName=Shotwell Photo Manager
++# A13 port: shotwell --a13-show FILE opens the library on that photo
++X-A13-Show=true
+ Actions=profile-browser;
+ 
+ [Desktop Action profile-browser]
+diff --git a/src/Application.vala b/src/Application.vala
+index 2225f7c..6b86460 100644
+--- a/src/Application.vala
++++ b/src/Application.vala
+@@ -248,7 +248,10 @@ public class Application {
+         if (argv != null) {
+             foreach (string s in argv) {
+                 LibraryWindow lw = AppWindow.get_instance() as LibraryWindow;
+-                if (lw != null) {
++                if (lw != null && s.has_prefix("a13-show:")) {
++                    // a13: from shotwell --a13-show FILE (main.vala)
++                    lw.a13_show(File.new_for_uri(s.substring("a13-show:".length)));
++                } else if (lw != null) {
+                     lw.mounted_camera_shell_notification(s, false);
+                 }
+             }
+diff --git a/src/LibraryMonitor.vala b/src/LibraryMonitor.vala
+index a291f15..956cf60 100644
+--- a/src/LibraryMonitor.vala
++++ b/src/LibraryMonitor.vala
+@@ -566,6 +566,47 @@ public class LibraryMonitor : DirectoryMonitor {
+         import_queue.remove(file);
+     }
+     
++    // a13: import this one file now (shotwell --a13-show FILE: «Камера»'s
++    // newest photo, before the folder watch gets to it), the auto-import's
++    // way: the same queue and BatchImport, so the watch's own notice of the
++    // file finds it pending or already in the library. False when the file is
++    // not this monitor's to import (outside the library folder, unsupported,
++    // blacklisted or tombstoned).
++    public bool a13_import_now(File file) {
++        if (cancellable.is_cancelled() || !file.has_prefix(get_root()) || is_blacklisted(file)
++            || !is_supported_filetype(file) || Tombstone.global.matches(file))
++            return false;
++        
++        if (a13_in_library(file) || pending_imports.contains(file))
++            return true;
++        
++        if (current_batch_import == null) {
++            import_queue.add(file);
++            on_flush_import_queue();
++        } else {
++            // an import runs (the first start's whole folder?): this file's
++            // own batch goes right after it
++            import_queue.remove(file);
++            pending_imports.add(file);
++            Gee.ArrayList<BatchImportJob> jobs = new Gee.ArrayList<BatchImportJob>();
++            jobs.add(new FileImportJob(file, false, true));
++            BatchImport importer = new BatchImport(jobs, "LibraryMonitor a13-show",
++                null, null, null, null, current_import_roll ?? new BatchImportRoll());
++            importer.set_untrash_duplicates(false);
++            importer.set_mark_duplicates_online(false);
++            batch_import_queue.insert(1, importer);
++        }
++        
++        return true;
++    }
++    
++    // a13: a file already in the library is not imported again (a second
++    // import would find it a duplicate and tombstone it)
++    private static bool a13_in_library(File file) {
++        return LibraryPhoto.global.fetch_by_master_file(file) != null
++            || Video.global.fetch_by_master_file(file) != null;
++    }
++    
+     private bool on_flush_import_queue() {
+         if (cancellable.is_cancelled())
+             return false;
+@@ -590,7 +631,7 @@ public class LibraryMonitor : DirectoryMonitor {
+         
+         Gee.ArrayList<BatchImportJob> jobs = new Gee.ArrayList<BatchImportJob>();
+         foreach (File file in import_queue) {
+-            if (is_blacklisted(file))
++            if (is_blacklisted(file) || a13_in_library(file))
+                 continue;
+             
+             jobs.add(new FileImportJob(file, false, true));
+diff --git a/src/library/LibraryWindow.vala b/src/library/LibraryWindow.vala
+index 022e37e..74ffbd1 100644
+--- a/src/library/LibraryWindow.vala
++++ b/src/library/LibraryWindow.vala
+@@ -1024,6 +1024,97 @@ public class LibraryWindow : AppWindow {
+     public void switch_to_library_page() {
+         switch_to_page(library_branch.photos_entry.get_page());
+     }
++
++    // a13: open the library on one photo (shotwell --a13-show FILE: the
++    // thumbnail of «Камера», the phone's camera), in the Photos collection, so
++    // back leads to all photos. A photo not yet in the library is imported at
++    // once (LibraryMonitor.a13_import_now: the auto-import's way) and its page
++    // opens as soon as it is in. On a cold start (main.vala) the window comes
++    // up on that page; if the photo is not in after A13_SHOW_LIBRARY_MSEC the
++    // Photos page shows meanwhile (and the window, if still hidden). The
++    // photo is waited for up to A13_SHOW_WAIT_SEC (the folder watch may still
++    // bring it).
++    private const uint A13_SHOW_LIBRARY_MSEC = 3000;
++    private const uint A13_SHOW_WAIT_SEC = 30;
++    private File? a13_show_file = null;
++    private uint a13_show_timeout_id = 0;
++    private uint a13_show_library_id = 0;
++    private bool a13_show_hidden = false;
++
++    // cold: the window is not shown yet; a13_show shows it
++    public void a13_show(File file, bool cold = false) {
++        a13_show_stop_waiting();
++        a13_show_hidden = cold;
++        if (a13_show_now(file)) {
++            a13_show_window();
++            return;
++        }
++
++        LibraryMonitor? monitor = LibraryMonitorPool.get_instance().get_monitor();
++        if (monitor != null && monitor.a13_import_now(file)) {
++            a13_show_library_id = Timeout.add(A13_SHOW_LIBRARY_MSEC, () => {
++                a13_show_library_id = 0;
++                switch_to_library_page();
++                a13_show_window();
++                return false;
++            });
++        } else {
++            switch_to_library_page();
++            a13_show_window();
++        }
++
++        a13_show_file = file;
++        LibraryPhoto.global.items_added.connect(a13_on_photos_added);
++        a13_show_timeout_id = Timeout.add_seconds(A13_SHOW_WAIT_SEC, () => {
++            a13_show_timeout_id = 0;
++            a13_show_stop_waiting();
++            return false;
++        });
++    }
++
++    private void a13_show_window() {
++        if (a13_show_hidden) {
++            a13_show_hidden = false;
++            show_all();
++        }
++    }
++
++    private bool a13_show_now(File file) {
++        LibraryPhoto? photo = LibraryPhoto.global.fetch_by_master_file(file) as LibraryPhoto;
++        if (photo == null)
++            return false;
++        CollectionPage? photos = library_branch.photos_entry.get_page() as CollectionPage;
++        if (photos == null || photos.get_view().get_view_for_source(photo) == null)
++            return false;
++        switch_to_photo_page(photos, photo);
++        return true;
++    }
++
++    private void a13_on_photos_added(Gee.Iterable<DataObject> added) {
++        // the Photos page's view takes the new photos from the same signal:
++        // look once the main loop is idle again
++        Idle.add(() => {
++            if (a13_show_file != null && a13_show_now(a13_show_file)) {
++                a13_show_stop_waiting();
++                a13_show_window();
++            }
++            return false;
++        });
++    }
++
++    private void a13_show_stop_waiting() {
++        if (a13_show_file != null)
++            LibraryPhoto.global.items_added.disconnect(a13_on_photos_added);
++        a13_show_file = null;
++        if (a13_show_timeout_id != 0) {
++            Source.remove(a13_show_timeout_id);
++            a13_show_timeout_id = 0;
++        }
++        if (a13_show_library_id != 0) {
++            Source.remove(a13_show_library_id);
++            a13_show_library_id = 0;
++        }
++    }
+     
+     public void switch_to_event(Event event) {
+         Events.EventEntry? entry = events_branch.get_entry_for_event(event);
+diff --git a/src/main.vala b/src/main.vala
+index db4a70f..4fef6cf 100644
+--- a/src/main.vala
++++ b/src/main.vala
+@@ -23,7 +23,12 @@ void library_exec(string[] mounts) {
+         // This will also take care of killing us when it sees that another
+         // instance was already registered.
+         Application.present_primary_instance();
+-        Application.send_to_primary_instance(mounts);
++        // a13: --a13-show FILE goes along as "a13-show:URI" (not an option:
++        // the primary takes every argument as a camera mount)
++        string[] forward = mounts;
++        if (CommandlineOptions.a13_show != null)
++            forward += "a13-show:" + File.new_for_commandline_arg(CommandlineOptions.a13_show).get_uri();
++        Application.send_to_primary_instance(forward);
+         return;
+     }
+     
+@@ -181,10 +186,20 @@ void library_exec(string[] mounts) {
+     foreach (string mount in mounts)
+         library_window.mounted_camera_shell_notification(mount, true);
+ 
+-    library_window.show_all();
++    // a13: shotwell --a13-show FILE («Камера»'s thumbnail): the window comes
++    // up on that photo (a13_show shows it); no welcome dialog then (it would
++    // stand over the photo, and its import would switch to «Последнее
++    // импортированное»); the folder watch imports the library folder anyway
++    if (CommandlineOptions.a13_show != null)
++        library_window.a13_show(File.new_for_commandline_arg(CommandlineOptions.a13_show), true);
++    else
++        library_window.show_all();
+ 
+     WelcomeServiceEntry[] selected_import_entries = new WelcomeServiceEntry[0];
+-    if (Config.Facade.get_instance().get_show_welcome_dialog() &&
++    if (CommandlineOptions.a13_show != null) {
++        // the dialog's setting stays: it comes at the next plain start if
++        // the library is still empty then
++    } else if (Config.Facade.get_instance().get_show_welcome_dialog() &&
+         LibraryPhoto.global.get_count() == 0) {
+         WelcomeDialog welcome = new WelcomeDialog(library_window);
+         Config.Facade.get_instance().set_show_welcome_dialog(welcome.execute(out selected_import_entries,
+@@ -403,6 +418,7 @@ string? profile = null;
+ bool create_profile = false;
+ bool list_profiles = false;
+ bool browse_profiles = false;
++string? a13_show = null;
+ 
+ const OptionEntry[] entries = {
+     { "datadir", 'd', 0, OptionArg.FILENAME, ref data_dir, N_("Path to Shotwell’s private data"), N_("DIRECTORY") },
+@@ -415,6 +431,8 @@ const OptionEntry[] entries = {
+     { "profile-browser", 'b', 0, OptionArg.NONE, ref browse_profiles, N_("Start with a browser of available profiles"), null },
+     { "create", 'c', 0, OptionArg.NONE, ref create_profile, N_("If PROFILE given with --profile does not exist, create it"), null },
+     { "list-profiles", 'l', 0, OptionArg.NONE, ref list_profiles, N_("Show available profiles"), null },
++    // a13: open the library on this photo (no new string: hidden)
++    { "a13-show", 0, OptionFlags.HIDDEN, OptionArg.FILENAME, ref a13_show, null, null },
+     { null, 0, 0, 0, null, null, null }
+ };
+ }

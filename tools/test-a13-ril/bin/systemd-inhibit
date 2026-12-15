@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a stand-in for systemd-inhibit in the a13-ril test: logs its arguments, then waits
+echo "$*" >> "$INHIBIT_LOG"
+exec sleep 1000

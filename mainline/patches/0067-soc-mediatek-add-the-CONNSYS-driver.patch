@@ -1,0 +1,2599 @@
+From 2b5c52738388f92784414c5828f14fd691ea458e Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 67/84] soc: mediatek: add the CONNSYS driver
+
+CONNSYS is the MediaTek SoCs' block for Wi-Fi, Bluetooth, GPS and FM. On
+the MT6768 it is a CONNAC core (an MCU, the Wi-Fi MAC, the Bluetooth
+controller) with the radios on the MT6631 "A-die", which the PMIC's VCN
+LDOs power and a few pins connect. This driver powers the block up and
+down and starts its MCU, as Samsung's 4.19 kernel does it:
+
+ 1. the A-die's supplies and pins;
+ 2. the CONN power domain, with the MCU held in reset;
+ 3. the version registers, which answer once the domain is on;
+ 4. the ROM patches of the MCU, Wi-Fi and Bluetooth copied into the
+    block's DRAM region ("EMI"), where the MCU looks for them;
+ 5. the MCU out of reset: its ROM applies the patches and says it is
+    ready;
+ 6. over BTIF, the AP's byte link to the MCU, framed by MediaTek's STP:
+    the MCU's firmware patch, then the WMT commands that configure it.
+
+Every access to the block is made with the domain on and its bus
+protection released: one to a powered-down CONNSYS hangs the bus, and
+the watchdog resets the phone. The domain is never on with the MCU free
+while the MCU's view of DRAM points elsewhere than our region, as a
+running MCU writes there: the probe holds the MCU in reset and maps its
+view first, and the domain is taken from a child node through a device
+of our own, whose power notifier sees every power-up (genpd's own at
+resume too), asserts the MCU's reset and refuses the power-up unless the
+mapping is ours.
+
+The Wi-Fi and Bluetooth drivers hold the block through
+mtk_connsys_get()/mtk_connsys_func_on() and talk to the MCU through it.
+
+Stopgaps: the Wi-Fi and Bluetooth devices are made on request only,
+through debugfs ("wifi", "bt"), and the phone's Wi-Fi calibration
+(NVRAM, from a partition of the phone) is written by userspace through
+debugfs ("wifi_nvram"). debugfs also has "level" (power the block to a
+given step), "state" (its registers), "keep_on_error" and "trace" (the
+STP packets), for bringing it up.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0), vendor/mediatek/kernel_modules/connectivity/common/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/Kconfig             |   15 +
+ drivers/soc/mediatek/Makefile            |    1 +
+ drivers/soc/mediatek/mtk-connsys.c       | 2392 ++++++++++++++++++++++
+ include/linux/soc/mediatek/mtk-connsys.h |  103 +
+ 4 files changed, 2511 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mtk-connsys.c
+ create mode 100644 include/linux/soc/mediatek/mtk-connsys.h
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f..c1ded14ab 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -17,6 +17,21 @@ config MTK_CMDQ
+ 	  time limitation, such as updating display configuration during the
+ 	  vblank.
+ 
++config MTK_CONNSYS
++	tristate "MediaTek CONNSYS power and MCU start"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF && PM
++	select CRC16
++	select MFD_SYSCON
++	select RESET_CONTROLLER
++	help
++	  Say yes here to power up the CONNSYS block of MediaTek SoCs such
++	  as the MT6768, which holds their Wi-Fi, Bluetooth, GPS and FM
++	  radio. The driver powers the block and its radio chip, reads the
++	  block's versions, starts its MCU with the ROM patches from the
++	  firmware files, then patches and configures the MCU over BTIF with
++	  MediaTek's WMT commands. The Wi-Fi and Bluetooth drivers build on it.
++
+ config MTK_DEVAPC
+ 	tristate "Mediatek Device APC Support"
+ 	help
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..6f38c34b4 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
++obj-$(CONFIG_MTK_CONNSYS) += mtk-connsys.o
+ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
+ obj-$(CONFIG_MTK_DVFSRC) += mtk-dvfsrc.o
+ obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
+diff --git a/drivers/soc/mediatek/mtk-connsys.c b/drivers/soc/mediatek/mtk-connsys.c
+new file mode 100644
+index 000000000..28cb6b37b
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-connsys.c
+@@ -0,0 +1,2392 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek CONNSYS: the SoC's block for Wi-Fi, Bluetooth, GPS and FM
++ *
++ * On the MT6768 CONNSYS is a CONNAC core inside the SoC (an MCU, the Wi-Fi
++ * MAC, the Bluetooth controller) with the radios on a separate chip, the
++ * MT6631 "A-die", which is powered by the PMIC's VCN LDOs and wired to the
++ * SoC by a few pins.
++ *
++ * This driver powers the block up and down and starts its MCU:
++ *
++ *  1. the A-die's supplies and the pins to it;
++ *  2. the CONN power domain, with the MCU held in reset;
++ *  3. the version registers, which answer once the domain is on;
++ *  4. the ROM patches of the MCU, Wi-Fi and Bluetooth copied into the
++ *     block's region of DRAM (its "EMI"), where the MCU looks for them;
++ *  5. the MCU out of reset: its ROM applies the patches and says it is
++ *     ready;
++ *  6. over BTIF, the AP's byte link to the MCU, framed by MediaTek's STP:
++ *     the MCU's firmware patch, then the WMT commands that configure it.
++ *
++ * Every access to the block's registers is made with the domain on and
++ * its bus protection released: an access to a powered-down CONNSYS hangs
++ * the bus, and the watchdog resets the phone.
++ *
++ * The domain is never on with the MCU free while the MCU's view of DRAM
++ * points elsewhere than our region: a running MCU writes there. So the
++ * probe holds the MCU in reset and maps its view onto our region before
++ * anything else, and the domain is taken from a child node, through a
++ * device of our own on no bus: on the block's node the driver core would
++ * power the domain up before the probe runs. A power notifier on that
++ * device then sees every power-up of the domain before it happens, ours
++ * or genpd's own (at system resume): it asserts the MCU's reset and
++ * refuses the power-up unless the mapping is ours.
++ *
++ * For now the block is powered only on request, through debugfs: "level"
++ * takes 0 (off), 1 (powered, the MCU held), 2 (the MCU started) or 3
++ * (the MCU patched and configured over BTIF with MediaTek's WMT commands,
++ * as Android leaves it before its Wi-Fi driver starts); "state" shows the
++ * block's registers while it is on, "keep_on_error" leaves a failed start
++ * powered so that "state" can be read, "trace" logs the STP packets.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/crc16.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kfifo.h>
++#include <linux/ktime.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/ratelimit.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/reset.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/soc/mediatek/mtk-connsys.h>
++#include <linux/spinlock.h>
++#include <linux/suspend.h>
++#include <linux/timekeeping.h>
++#include <linux/unaligned.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++/* Offsets into the CONNSYS window at 0x18000000, as the AP sees it */
++#define CONN_MCU_HW_VER			0x02000
++#define CONN_MCU_FW_VER			0x02004
++#define CONN_MCU_SW_IRQ			0x02150
++#define  CONN_MCU_SW_IRQ_EMI_SW_CTL	BIT(21)
++#define CONN_MCU_DBG			0x0216c
++#define CONN_MCU_ROM_STATE		0x02600
++#define  CONN_MCU_ROM_READY		0x1d1e
++#define CONN_HIF_ON_CLK_DBG		0x07000
++#define  CONN_HIF_ON_CLK_DBG_SEL	0x30000
++#define  CONN_HIF_ON_CLK_HCLK		BIT(16)
++#define  CONN_HIF_ON_CLK_OSC		BIT(17)
++#define  CONN_HIF_ON_CLK_SLEEP		BIT(18)
++#define CONN_HIF_ON_CPUPCR		0x07104
++#define CONN_TOP_IP_VER			0xb1010
++#define CONN_TOP_CONF_ID		0xb101c
++#define CONN_AFE_WBG_PLL_03		0xb3034
++#define  CONN_AFE_WBG_PLL_03_FIX	GENMASK(20, 19)
++#define CONN_TOP_XO_SETTLE		0xc1200
++#define  CONN_TOP_XO_SETTLE_TIME	GENMASK(15, 0)
++#define CONN_TOP_XO_ACK			0xc1204
++#define  CONN_TOP_XO_ACK_MASK		(GENMASK(15, 8) | BIT(0))
++#define CONN_TOP_RESTORE		0xc1600
++#define  CONN_TOP_RESTORE_DONE		BIT(23)
++
++/* INFRACFG_AO */
++#define INFRA_TOPAXI_PROTECTEN		0x220
++#define  INFRA_PROT_CONN		(BIT(13) | BIT(14) | BIT(16))
++#define INFRA_TOPAXI_PROTECTEN_1	0x250
++#define  INFRA_PROT_1_CONN		BIT(18)
++#define INFRA_CONN2AP_EMI_REMAP		0x380
++#define  INFRA_CONN2AP_EMI_REMAP_ADDR	GENMASK(11, 0)
++#define INFRA_CONN2AP_PERI_REMAP	0x388
++#define  INFRA_CONN2AP_PERI_REMAP_ADDR	GENMASK(27, 16)
++
++/* The MCU sees its EMI region at 0xf0000000, and the AP's PERICFG */
++#define CONN_EMI_FW_BASE		0xf0000000
++#define CONN_PERI_BASE			0x10003000
++
++/* Where the firmware leaves its core dump: cleared at every power-up */
++#define CONN_EMI_DUMP_CTRL		0x68000
++#define CONN_EMI_DUMP_CTRL_LEN		0x400
++#define CONN_EMI_DUMP_PAGED		0x70400
++#define CONN_EMI_DUMP_PAGED_LEN		0x8000
++
++/*
++ * A ROM patch file: a 48-byte header, then the patch. The header holds
++ * the build time, "ALPS", the hardware and software versions, the patch's
++ * address as the MCU sees it (the top 24 bits of the word at 0x18), its
++ * type, and 16 bytes of checksums.
++ */
++#define ROM_PATCH_HDR_LEN		48
++#define ROM_PATCH_MAGIC			0x10
++#define ROM_PATCH_ADDR			0x18
++#define  ROM_PATCH_ADDR_MASK		GENMASK(31, 8)
++
++#define WIFI_NVRAM_MAX			SZ_4K
++
++/* The MCU's firmware patch: a 28-byte header, a 2-byte checksum */
++#define MCU_PATCH_HDR_LEN		30
++#define MCU_PATCH_CHUNK			1000
++
++/* BTIF, at the block's second register range */
++#define BTIF_RBR			0x00
++#define BTIF_THR			0x00
++#define BTIF_IER			0x04
++#define  BTIF_IER_RXFEN			BIT(0)
++#define BTIF_FIFOCTRL			0x08
++#define  BTIF_FIFOCTRL_CLR_RX		BIT(1)
++#define  BTIF_FIFOCTRL_CLR_TX		BIT(2)
++#define BTIF_FAKELCR			0x0c
++#define BTIF_LSR			0x14
++#define  BTIF_LSR_DR			BIT(0)
++#define  BTIF_LSR_THRE			BIT(5)
++#define  BTIF_LSR_TEMT			BIT(6)
++#define BTIF_DMA_EN			0x4c
++#define  BTIF_DMA_EN_AUTORST		BIT(2)
++#define BTIF_TRI_LVL			0x60
++#define  BTIF_TRI_LVL_TX		GENMASK(3, 0)
++#define  BTIF_TRI_LVL_RX		GENMASK(6, 4)
++#define BTIF_HANDSHAKE			0x6c
++#define  BTIF_HANDSHAKE_EN		BIT(0)
++#define BTIF_TX_FIFO			16
++#define BTIF_TX_LEVEL			8
++#define BTIF_TX_TIMEOUT_MS		100
++
++/* STP, MediaTek's framing over BTIF; WMT, the MCU's commands */
++#define STP_HDR_LEN			4
++#define STP_TYPE_BT			0
++#define STP_MAX_PAYLOAD			2048
++#define STP_SEQ(x)			((x) & 7)
++/* traced bytes of a function's packet: its header, no addresses */
++#define STP_TRACE_FUNC			4
++#define STP_TYPE_WMT			4
++#define STP_TYPE_FW_MSG			5
++#define STP_TYPE_INFO			6
++#define STP_TX_TRIES			5
++#define STP_ACK_TIMEOUT_MS		200
++#define WMT_TIMEOUT_MS			2000
++#define WMT_HDR_LEN			4
++#define WMT_OP_LTE_COEX			0x16
++#define WMT_CAL_TIMEOUT_MS		10000
++#define WMT_GEN_HVR			0x80000000
++#define WMT_GEN_FVR			0x80000004
++#define WMT_GEN_HCR			0x80000008
++
++enum mtk_connsys_level {
++	CONNSYS_OFF,
++	CONNSYS_POWERED,	/* the domain on, the MCU held in reset */
++	CONNSYS_BOOTED,		/* the MCU running its ROM */
++	CONNSYS_WMT,		/* the MCU patched and configured over WMT */
++};
++
++enum stp_rx_state {
++	STP_RX_SYNC,
++	STP_RX_TYPE,
++	STP_RX_LEN,
++	STP_RX_CSUM,
++	STP_RX_DATA,
++	STP_RX_CRC1,
++	STP_RX_CRC2,
++};
++
++struct mtk_connsys_data {
++	u32 ip_ver;
++	u16 chip_id;
++	const char *mcu_patch;
++	const char *wmt_cfg;
++	const char * const *rom_patches;
++	unsigned int num_rom_patches;
++};
++
++struct mtk_connsys {
++	struct device *dev;
++	const struct mtk_connsys_data *data;
++	void __iomem *base;
++	struct regmap *infracfg;
++	struct reset_control *mcu_rst;
++	struct regulator *vcn18;
++	struct regulator *vcn28;
++	struct regulator *vcn33;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *pins_off;
++	struct pinctrl_state *pins_on;
++	struct device *pd_parent;	/* holds the "power" child node */
++	struct device *pd_dev;		/* attached to the CONN domain */
++	struct notifier_block pd_nb;
++	void *emi;
++	phys_addr_t emi_base;
++	size_t emi_size;
++	bool co_clock;
++	bool keep_on_error;	/* debugfs: leave a failed MCU start powered */
++	bool trace;		/* debugfs: log the STP packets */
++	bool vcn28_on;
++
++	/* BTIF and STP */
++	void __iomem *btif;
++	struct clk *btif_clk;
++	int btif_irq;
++	bool btif_open;
++	DECLARE_KFIFO(rx_fifo, u8, SZ_8K);
++	u32 rx_overruns;
++	u32 rx_errors;
++	struct mutex tx_lock; /* one packet at a time on BTIF */
++	u8 tx_buf[STP_HDR_LEN + STP_MAX_PAYLOAD + 2];
++	bool stp_full;
++	u8 txseq, txack, rxack, rxseq;
++	enum stp_rx_state rx_state;
++	u8 rx_hdr[3];
++	u8 rx_seq, rx_ack, rx_type;
++	u16 rx_len, rx_pos, rx_crc;
++	u8 rx_buf[STP_MAX_PAYLOAD];
++	wait_queue_head_t wq;
++	spinlock_t evt_lock; /* protects evt, evt_len, evt_ready */
++	u8 evt[256];
++	size_t evt_len;
++	bool evt_ready;
++
++	struct mutex lock; /* protects level and users */
++	enum mtk_connsys_level level;
++	unsigned int users;	/* the drivers of its functions */
++
++	/*
++	 * wifi_lock is held while the Wi-Fi device is made or removed, and
++	 * so across its probe and remove, which take lock and nvram_lock:
++	 * neither may be held while taking wifi_lock.
++	 */
++	struct mutex wifi_lock; /* protects wifi */
++	struct platform_device *wifi;
++
++	/*
++	 * The functions with an STP channel of their own (Bluetooth): their
++	 * receive callbacks, set while the function is on. stp_lock keeps
++	 * one sender of STP packets at a time, WMT's or a function's.
++	 */
++	struct mutex stp_lock;
++	u32 lte_coex_msgs;	/* WMT's LTE coexistence messages, dropped */
++	mtk_connsys_rx_t func_rx[MTK_CONNSYS_FUNC_NUM];
++	void *func_priv[MTK_CONNSYS_FUNC_NUM];
++	struct mutex bt_lock; /* protects bt, as wifi_lock wifi */
++	struct platform_device *bt;
++	struct mutex nvram_lock; /* protects wifi_nvram, wifi_nvram_len */
++	u8 *wifi_nvram;		/* the phone's Wi-Fi calibration, from userspace */
++	size_t wifi_nvram_len;
++
++	/*
++	 * Over a system sleep the block is off, its MCU's state lost: the
++	 * Wi-Fi device is removed before the sleep and made again after it
++	 * by resume_work, not in the resume itself (wifi_resume, under
++	 * wifi_lock: it was there). sleeping, under wifi_lock: from before
++	 * the sleep to after it, and from the driver's removal on; no Wi-Fi
++	 * device is made meanwhile.
++	 */
++	struct notifier_block pm_nb;
++	bool wifi_resume;
++	bool sleeping;
++	struct work_struct resume_work;
++
++	/*
++	 * Or, over suspend to idle, the Wi-Fi device stays, connected, the
++	 * block powered, and it wakes the system: when its driver says so
++	 * (wifi_keep: connected, a wake asked for, by mtk_connsys_wifi_keep(),
++	 * lock-free) and wifi_sleep allows it. wifi_kept, under wifi_lock:
++	 * it stays over this sleep.
++	 */
++	bool wifi_keep;
++	bool wifi_kept;
++
++	/*
++	 * A restart asked for by the Wi-Fi driver (its watchdog), for the
++	 * device restart_dev; at most WIFI_RESTART_BURST in
++	 * WIFI_RESTART_WINDOW, the second within the window cold.
++	 * last_restart under wifi_lock.
++	 */
++	struct work_struct restart_work;
++	struct ratelimit_state restart_rs;
++	struct device *restart_dev;
++	unsigned long last_restart;
++};
++
++#define WIFI_RESTART_WINDOW	(10 * 60 * HZ)
++#define WIFI_RESTART_BURST	3
++
++static u32 conn_read(struct mtk_connsys *conn, u32 offset)
++{
++	return readl(conn->base + offset);
++}
++
++static void conn_write(struct mtk_connsys *conn, u32 offset, u32 val)
++{
++	writel(val, conn->base + offset);
++}
++
++static void conn_rmw(struct mtk_connsys *conn, u32 offset, u32 mask, u32 val)
++{
++	writel((readl(conn->base + offset) & ~mask) | val, conn->base + offset);
++}
++
++/* Point the MCU's view of its EMI at our region, and at PERICFG */
++static void mtk_connsys_set_remap(struct mtk_connsys *conn)
++{
++	regmap_update_bits(conn->infracfg, INFRA_CONN2AP_EMI_REMAP,
++			   INFRA_CONN2AP_EMI_REMAP_ADDR,
++			   FIELD_PREP(INFRA_CONN2AP_EMI_REMAP_ADDR,
++				      conn->emi_base >> 24));
++	regmap_update_bits(conn->infracfg, INFRA_CONN2AP_PERI_REMAP,
++			   INFRA_CONN2AP_PERI_REMAP_ADDR,
++			   FIELD_PREP(INFRA_CONN2AP_PERI_REMAP_ADDR,
++				      CONN_PERI_BASE >> 24));
++}
++
++/* The MCU's view of DRAM must be our region before it can run */
++static int mtk_connsys_check_remap(struct mtk_connsys *conn)
++{
++	u32 val;
++	int ret;
++
++	ret = regmap_read(conn->infracfg, INFRA_CONN2AP_EMI_REMAP, &val);
++	if (ret)
++		return ret;
++
++	if (FIELD_GET(INFRA_CONN2AP_EMI_REMAP_ADDR, val) != conn->emi_base >> 24) {
++		dev_err(conn->dev, "EMI remap %08x is not our region\n", val);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++/*
++ * The power domain says it is on; check that the bus to the block is open
++ * too before the first access, so that a wrong setup fails here instead of
++ * hanging the bus.
++ */
++static int mtk_connsys_check_bus(struct mtk_connsys *conn)
++{
++	u32 prot, prot1;
++	int ret;
++
++	ret = regmap_read(conn->infracfg, INFRA_TOPAXI_PROTECTEN, &prot);
++	if (!ret)
++		ret = regmap_read(conn->infracfg, INFRA_TOPAXI_PROTECTEN_1, &prot1);
++	if (ret)
++		return ret;
++
++	if ((prot & INFRA_PROT_CONN) || (prot1 & INFRA_PROT_1_CONN)) {
++		dev_err(conn->dev, "bus to CONNSYS still protected (%08x %08x)\n",
++			prot, prot1);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int mtk_connsys_read_versions(struct mtk_connsys *conn)
++{
++	u32 ip_ver;
++	int ret;
++
++	ret = readl_poll_timeout(conn->base + CONN_TOP_IP_VER, ip_ver,
++				 ip_ver == conn->data->ip_ver, 1000, 200000);
++	if (ret) {
++		dev_err(conn->dev, "unexpected IP version %08x\n", ip_ver);
++		return ret;
++	}
++
++	dev_info(conn->dev, "IP version %08x, config %u, hw %04x, fw %04x\n",
++		 ip_ver, conn_read(conn, CONN_TOP_CONF_ID) & 0xf,
++		 conn_read(conn, CONN_MCU_HW_VER) & 0xffff,
++		 conn_read(conn, CONN_MCU_FW_VER) & 0xffff);
++
++	return 0;
++}
++
++static int mtk_connsys_load_rom_patch(struct mtk_connsys *conn,
++				      const char *name)
++{
++	const struct firmware *fw;
++	size_t len;
++	u32 addr, offset;
++	int ret;
++
++	ret = request_firmware(&fw, name, conn->dev);
++	if (ret)
++		return ret;
++
++	if (fw->size <= ROM_PATCH_HDR_LEN ||
++	    memcmp(fw->data + ROM_PATCH_MAGIC, "ALPS", 4)) {
++		dev_err(conn->dev, "%s: not a ROM patch\n", name);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	addr = get_unaligned_le32(fw->data + ROM_PATCH_ADDR) &
++	       ROM_PATCH_ADDR_MASK;
++	offset = addr - CONN_EMI_FW_BASE;
++	len = fw->size - ROM_PATCH_HDR_LEN;
++	if (addr < CONN_EMI_FW_BASE || offset >= conn->emi_size ||
++	    len > conn->emi_size - offset) {
++		dev_err(conn->dev, "%s: address %08x outside the EMI region\n",
++			name, addr);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	memcpy(conn->emi + offset, fw->data + ROM_PATCH_HDR_LEN, len);
++	dev_info(conn->dev, "%s: %zu bytes at EMI %06x, built %.15s\n",
++		 name, len, offset, fw->data);
++
++out:
++	release_firmware(fw);
++	return ret;
++}
++
++/* The MCU's ROM patches, its settings, then the MCU out of reset */
++static int mtk_connsys_boot_mcu(struct mtk_connsys *conn)
++{
++	unsigned int i;
++	u32 val;
++	int ret;
++
++	memset(conn->emi + CONN_EMI_DUMP_CTRL, 0, CONN_EMI_DUMP_CTRL_LEN);
++	memset(conn->emi + CONN_EMI_DUMP_PAGED, 0, CONN_EMI_DUMP_PAGED_LEN);
++
++	for (i = 0; i < conn->data->num_rom_patches; i++) {
++		ret = mtk_connsys_load_rom_patch(conn, conn->data->rom_patches[i]);
++		if (ret)
++			return ret;
++	}
++	/* the copies must be in DRAM before the MCU reads them */
++	wmb();
++
++	if (conn->co_clock) {
++		/* the A-die's clock is the PMIC's: its settling times */
++		conn_rmw(conn, CONN_TOP_XO_SETTLE, CONN_TOP_XO_SETTLE_TIME, 0x708);
++		conn_rmw(conn, CONN_TOP_XO_ACK, CONN_TOP_XO_ACK_MASK, 0x600);
++	}
++
++	/* the MCU's access to EMI under hardware control */
++	conn_rmw(conn, CONN_MCU_SW_IRQ, CONN_MCU_SW_IRQ_EMI_SW_CTL, 0);
++	conn_rmw(conn, CONN_TOP_RESTORE, 0, CONN_TOP_RESTORE_DONE);
++	/* MediaTek's fix to the Wi-Fi/Bluetooth PLL */
++	conn_rmw(conn, CONN_AFE_WBG_PLL_03, CONN_AFE_WBG_PLL_03_FIX,
++		 FIELD_PREP(CONN_AFE_WBG_PLL_03_FIX, 1));
++
++	ret = reset_control_deassert(conn->mcu_rst);
++	if (ret)
++		return ret;
++
++	ret = readl_poll_timeout(conn->base + CONN_MCU_ROM_STATE, val,
++				 val == CONN_MCU_ROM_READY, 10000, 500000);
++	if (ret) {
++		dev_err(conn->dev, "MCU ROM not ready: %08x, pc %08x, %08x\n",
++			val, conn_read(conn, CONN_HIF_ON_CPUPCR),
++			conn_read(conn, CONN_MCU_DBG));
++		return ret;
++	}
++
++	msleep(20);
++	dev_info(conn->dev, "MCU ROM ready, pc %08x\n",
++		 conn_read(conn, CONN_HIF_ON_CPUPCR));
++
++	return 0;
++}
++
++/*
++ * BTIF: the AP's byte link to the MCU, a FIFO without a baud rate, read
++ * here byte by byte. Its flow control ("handshake") holds the MCU back
++ * while the FIFO is full.
++ */
++static void btif_rmw(struct mtk_connsys *conn, u32 offset, u32 clr, u32 set)
++{
++	writel((readl(conn->btif + offset) & ~clr) | set, conn->btif + offset);
++}
++
++/*
++ * One byte at a time, each once the FIFO is empty: the MCU's patch agent
++ * loses bytes when the FIFO is filled faster (8 or 16 at a time, as
++ * MediaTek's PIO code does: its own driver sends by DMA). 25 KB take some
++ * 45 ms.
++ */
++static size_t btif_tx_room(u32 lsr)
++{
++	return lsr & BTIF_LSR_TEMT ? 1 : 0;
++}
++
++static int btif_write(struct mtk_connsys *conn, const u8 *buf, size_t len)
++{
++	ktime_t timeout = ktime_add_ms(ktime_get(), BTIF_TX_TIMEOUT_MS);
++	size_t room;
++	u32 lsr;
++
++	while (len) {
++		lsr = readl(conn->btif + BTIF_LSR);
++		room = btif_tx_room(lsr);
++
++		if (!room) {
++			if (ktime_after(ktime_get(), timeout))
++				return -ETIMEDOUT;
++			udelay(1);
++			continue;
++		}
++
++		room = min(room, len);
++		len -= room;
++		while (room--)
++			writel(*buf++, conn->btif + BTIF_THR);
++		timeout = ktime_add_ms(ktime_get(), BTIF_TX_TIMEOUT_MS);
++	}
++
++	return 0;
++}
++
++static irqreturn_t btif_irq(int irq, void *data)
++{
++	struct mtk_connsys *conn = data;
++	bool got = false;
++	u8 c;
++
++	/* the only writer of rx_fifo, btif_thread() its only reader */
++	while (readl(conn->btif + BTIF_LSR) & BTIF_LSR_DR) {
++		c = readl(conn->btif + BTIF_RBR);
++		if (!kfifo_put(&conn->rx_fifo, c))
++			conn->rx_overruns++;
++		got = true;
++	}
++
++	return got ? IRQ_WAKE_THREAD : IRQ_NONE;
++}
++
++/* The parser's state, from the next packet on: under disable_irq() */
++static void stp_reset(struct mtk_connsys *conn, bool full)
++{
++	conn->stp_full = full;
++	conn->txseq = 0;
++	conn->txack = 7;
++	conn->rxack = 7;
++	conn->rxseq = 0;
++	conn->rx_state = STP_RX_SYNC;
++}
++
++static int stp_send_ack(struct mtk_connsys *conn)
++{
++	u8 hdr[STP_HDR_LEN];
++	int ret;
++
++	hdr[0] = 0x80 | conn->txack;
++	hdr[1] = 0;
++	hdr[2] = 0;
++	hdr[3] = hdr[0] + hdr[1] + hdr[2];
++
++	mutex_lock(&conn->tx_lock);
++	ret = btif_write(conn, hdr, sizeof(hdr));
++	mutex_unlock(&conn->tx_lock);
++
++	return ret;
++}
++
++/*
++ * WMT's payload: one or more WMT packets (type, opcode, a 16-bit length,
++ * the data). Opcode 0x16 carries the firmware's LTE coexistence ("IDC")
++ * messages for the modem, sent unasked (when Bluetooth goes on, with its
++ * channels): never the answer to a command. MediaTek's driver passes them
++ * to the modem; without a bridge to it they are counted and dropped, as
++ * that driver does in phones without LTE coexistence. Anything else is
++ * the event of the command in flight.
++ */
++static void wmt_rx(struct mtk_connsys *conn, const u8 *buf, size_t len)
++{
++	size_t n;
++
++	while (len) {
++		n = len < WMT_HDR_LEN ? len :
++		    min_t(size_t, len, WMT_HDR_LEN + get_unaligned_le16(buf + 2));
++		if (n >= WMT_HDR_LEN && buf[1] == WMT_OP_LTE_COEX) {
++			conn->lte_coex_msgs++;
++			dev_dbg(conn->dev, "LTE coexistence message: %*ph\n",
++				(int)min_t(size_t, n, 32), buf);
++		} else {
++			spin_lock(&conn->evt_lock);
++			conn->evt_len = min(n, sizeof(conn->evt));
++			memcpy(conn->evt, buf, conn->evt_len);
++			conn->evt_ready = true;
++			spin_unlock(&conn->evt_lock);
++		}
++		buf += n;
++		len -= n;
++	}
++}
++
++static void stp_rx_packet(struct mtk_connsys *conn)
++{
++	u8 type = conn->rx_type;
++	size_t len = conn->rx_len;
++
++	if (conn->trace)
++		dev_info(conn->dev, "rx %u %u/%u: %*ph\n", type, conn->rx_seq,
++			 conn->rx_ack, (int)min_t(size_t, len,
++			 type == STP_TYPE_BT ? STP_TRACE_FUNC : 64), conn->rx_buf);
++
++	/* the firmware's messages (an assert, mostly): not sequenced */
++	if (type == STP_TYPE_FW_MSG || type == STP_TYPE_INFO) {
++		dev_warn_ratelimited(conn->dev, "firmware: %.*s\n", (int)len,
++				     conn->rx_buf);
++		return;
++	}
++
++	if (conn->stp_full) {
++		if (crc16(0, conn->rx_buf, len) != conn->rx_crc) {
++			conn->rx_errors++;
++			return;
++		}
++
++		WRITE_ONCE(conn->rxack, conn->rx_ack);
++		if (conn->rx_seq != conn->rxseq) {
++			/* sent again: our acknowledge was lost */
++			stp_send_ack(conn);
++			wake_up(&conn->wq);
++			return;
++		}
++		conn->rxseq = STP_SEQ(conn->rxseq + 1);
++		conn->txack = conn->rx_seq;
++		stp_send_ack(conn);
++	}
++
++	if (type == STP_TYPE_WMT) {
++		wmt_rx(conn, conn->rx_buf, len);
++	} else if (conn->stp_full && type == STP_TYPE_BT) {
++		mtk_connsys_rx_t rx = READ_ONCE(conn->func_rx[MTK_CONNSYS_FUNC_BT]);
++
++		/* cleared, then synchronize_irq(), by mtk_connsys_func_off() */
++		if (rx)
++			rx(conn->func_priv[MTK_CONNSYS_FUNC_BT], conn->rx_buf, len);
++		else
++			dev_dbg_ratelimited(conn->dev, "STP channel %u off: %zu bytes dropped\n",
++					    type, len);
++	}
++	wake_up(&conn->wq);
++}
++
++static void stp_rx_byte(struct mtk_connsys *conn, u8 c)
++{
++	switch (conn->rx_state) {
++	case STP_RX_SYNC:
++		/* 0x80 | seq << 3 | ack; resync bytes and the rest dropped */
++		if ((c & 0xc0) != 0x80 || (!conn->stp_full && c != 0x80)) {
++			if (conn->trace)
++				dev_info_ratelimited(conn->dev, "rx byte %02x dropped\n", c);
++			break;
++		}
++		conn->rx_hdr[0] = c;
++		conn->rx_seq = (c >> 3) & 7;
++		conn->rx_ack = c & 7;
++		conn->rx_state = STP_RX_TYPE;
++		break;
++	case STP_RX_TYPE:
++		conn->rx_hdr[1] = c;
++		conn->rx_type = (c >> 4) & 7;
++		conn->rx_len = (c & 0xf) << 8;
++		conn->rx_state = STP_RX_LEN;
++		break;
++	case STP_RX_LEN:
++		conn->rx_hdr[2] = c;
++		conn->rx_len |= c;
++		conn->rx_state = conn->rx_len > STP_MAX_PAYLOAD ? STP_RX_SYNC :
++				 STP_RX_CSUM;
++		break;
++	case STP_RX_CSUM:
++		conn->rx_state = STP_RX_SYNC;
++		if (conn->stp_full &&
++		    (u8)(conn->rx_hdr[0] + conn->rx_hdr[1] + conn->rx_hdr[2]) != c) {
++			conn->rx_errors++;
++			break;
++		}
++		if (!conn->rx_len) {
++			/* an acknowledge alone */
++			if (conn->stp_full) {
++				WRITE_ONCE(conn->rxack, conn->rx_ack);
++				wake_up(&conn->wq);
++			}
++			break;
++		}
++		conn->rx_pos = 0;
++		conn->rx_state = STP_RX_DATA;
++		break;
++	case STP_RX_DATA:
++		conn->rx_buf[conn->rx_pos++] = c;
++		if (conn->rx_pos == conn->rx_len)
++			conn->rx_state = STP_RX_CRC1;
++		break;
++	case STP_RX_CRC1:
++		conn->rx_crc = c;
++		conn->rx_state = STP_RX_CRC2;
++		break;
++	case STP_RX_CRC2:
++		conn->rx_crc |= c << 8;
++		conn->rx_state = STP_RX_SYNC;
++		stp_rx_packet(conn);
++		break;
++	}
++}
++
++static irqreturn_t btif_thread(int irq, void *data)
++{
++	struct mtk_connsys *conn = data;
++	u8 c;
++
++	while (kfifo_get(&conn->rx_fifo, &c))
++		stp_rx_byte(conn, c);
++
++	return IRQ_HANDLED;
++}
++
++/*
++ * An STP packet: a 4-byte header (0x80 | seq << 3 | ack, type << 4 and
++ * the length, a checksum of the three), the payload, a CRC-16. Before the
++ * switch to full mode ("mandatory" mode) there is no sequence, checksum
++ * or CRC, and no acknowledge; in full mode each packet is resent until
++ * the MCU acknowledges it.
++ */
++static int __stp_send(struct mtk_connsys *conn, u8 type, const u8 *data,
++		      size_t len)
++{
++	u8 *buf = conn->tx_buf;
++	unsigned int try;
++	u8 seq = 0;
++	u16 crc;
++	int ret;
++
++	if (len > STP_MAX_PAYLOAD)
++		return -EINVAL;
++
++	for (try = 0; try < STP_TX_TRIES; try++) {
++		mutex_lock(&conn->tx_lock);
++		seq = conn->txseq;
++		if (conn->stp_full) {
++			buf[0] = 0x80 | seq << 3 | conn->txack;
++			buf[1] = type << 4 | len >> 8;
++			buf[2] = len;
++			buf[3] = buf[0] + buf[1] + buf[2];
++			crc = crc16(0, data, len);
++		} else {
++			buf[0] = 0x80;
++			buf[1] = type << 4 | len >> 8;
++			buf[2] = len;
++			buf[3] = 0;
++			crc = 0;
++		}
++		memcpy(buf + STP_HDR_LEN, data, len);
++		put_unaligned_le16(crc, buf + STP_HDR_LEN + len);
++		ret = btif_write(conn, buf, STP_HDR_LEN + len + 2);
++		mutex_unlock(&conn->tx_lock);
++
++		if (conn->trace)
++			dev_info(conn->dev, "tx %u %u: %*ph\n", type, seq,
++				 (int)min_t(size_t, len,
++				 type == STP_TYPE_BT ? STP_TRACE_FUNC : 64), data);
++		if (ret || !conn->stp_full)
++			return ret;
++
++		if (wait_event_timeout(conn->wq, READ_ONCE(conn->rxack) == seq,
++				       msecs_to_jiffies(STP_ACK_TIMEOUT_MS))) {
++			conn->txseq = STP_SEQ(seq + 1);
++			return 0;
++		}
++	}
++
++	dev_err(conn->dev, "STP packet %u never acknowledged\n", seq);
++	return -ETIMEDOUT;
++}
++
++/*
++ * The sequence number is taken as a packet is sent and advanced once it
++ * is acknowledged: one sender at a time, WMT or a function.
++ */
++static int stp_send(struct mtk_connsys *conn, u8 type, const u8 *data,
++		    size_t len)
++{
++	int ret;
++
++	mutex_lock(&conn->stp_lock);
++	ret = __stp_send(conn, type, data, len);
++	mutex_unlock(&conn->stp_lock);
++
++	return ret;
++}
++
++/*
++ * A WMT command and its event: type 1 and 2, an opcode, a 16-bit length.
++ * The event must begin with @evt (its first @evt_len bytes); the whole
++ * event is left in conn->evt.
++ */
++static int wmt_cmd(struct mtk_connsys *conn, const char *what,
++		   const u8 *cmd, size_t cmd_len, const u8 *evt, size_t evt_len,
++		   unsigned int timeout_ms)
++{
++	int ret;
++
++	spin_lock(&conn->evt_lock);
++	conn->evt_ready = false;
++	spin_unlock(&conn->evt_lock);
++
++	ret = stp_send(conn, STP_TYPE_WMT, cmd, cmd_len);
++	if (ret) {
++		dev_err(conn->dev, "%s: not sent: %d\n", what, ret);
++		return ret;
++	}
++
++	if (!wait_event_timeout(conn->wq, READ_ONCE(conn->evt_ready),
++				msecs_to_jiffies(timeout_ms))) {
++		dev_err(conn->dev, "%s: no answer\n", what);
++		return -ETIMEDOUT;
++	}
++
++	if (conn->evt_len < evt_len || memcmp(conn->evt, evt, evt_len)) {
++		dev_err(conn->dev, "%s: answer %*ph, expected %*ph\n", what,
++			(int)conn->evt_len, conn->evt, (int)evt_len, evt);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++#define WMT_CMD(conn, what, cmd, evt, timeout)				\
++	wmt_cmd(conn, what, cmd, sizeof(cmd), evt, sizeof(evt), timeout)
++
++/* A register of the MCU's address space, read over WMT */
++static int wmt_read_reg(struct mtk_connsys *conn, u32 addr, u32 *val)
++{
++	static const u8 evt[] = { 0x02, 0x08 };
++	u8 cmd[20] = { 0x01, 0x08, 0x10, 0x00, 0x02, 0x01, 0x00, 0x01 };
++	int ret;
++
++	put_unaligned_le32(addr, cmd + 8);
++	put_unaligned_le32(0xffffffff, cmd + 16);
++	ret = WMT_CMD(conn, "register read", cmd, evt, WMT_TIMEOUT_MS);
++	if (ret)
++		return ret;
++
++	if (conn->evt_len < 16 || conn->evt[4] ||
++	    get_unaligned_le32(conn->evt + 8) != addr) {
++		dev_err(conn->dev, "register read %08x: %*ph\n", addr,
++			(int)conn->evt_len, conn->evt);
++		return -EIO;
++	}
++	*val = get_unaligned_le32(conn->evt + 12);
++
++	return 0;
++}
++
++/*
++ * The MCU's firmware patch, through its patch download agent: a WMT
++ * command with the address and size, then the patch as raw bytes, with no
++ * STP around them. The file: a 28-byte header (the build time, "ALPS",
++ * versions, the address in the top 24 bits of the word at 0x18), a 2-byte
++ * checksum, the patch.
++ */
++static int wmt_download_patch(struct mtk_connsys *conn)
++{
++	static const u8 evt[] = { 0x02, 0x01, 0x01, 0x00, 0x00 };
++	u8 cmd[21] = { 0x01, 0x01, 0x11, 0x00, 0x00 };
++	const struct firmware *fw;
++	u8 hdr[12] = { };
++	const u8 *body;
++	size_t len, chunk;
++	u32 addr;
++	int ret;
++
++	ret = request_firmware(&fw, conn->data->mcu_patch, conn->dev);
++	if (ret)
++		return ret;
++
++	if (fw->size <= MCU_PATCH_HDR_LEN ||
++	    memcmp(fw->data + ROM_PATCH_MAGIC, "ALPS", 4)) {
++		dev_err(conn->dev, "%s: not a patch\n", conn->data->mcu_patch);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	addr = get_unaligned_le32(fw->data + ROM_PATCH_ADDR) & ROM_PATCH_ADDR_MASK;
++	body = fw->data + MCU_PATCH_HDR_LEN;
++	len = fw->size - MCU_PATCH_HDR_LEN;
++
++	put_unaligned_le32(addr, cmd + 5);
++	put_unaligned_le32(len, cmd + 9);
++	/* no scramble key; the agent's configuration */
++	cmd[17] = 0x2f;
++	cmd[18] = 0x02;
++	cmd[19] = 0x02;
++	ret = WMT_CMD(conn, "patch download", cmd, evt, WMT_TIMEOUT_MS);
++	if (ret)
++		goto out;
++
++	put_unaligned_le32(len + sizeof(hdr), hdr);
++	mutex_lock(&conn->tx_lock);
++	ret = btif_write(conn, hdr, sizeof(hdr));
++	while (!ret && len) {
++		chunk = min_t(size_t, len, MCU_PATCH_CHUNK);
++		ret = btif_write(conn, body, chunk);
++		body += chunk;
++		len -= chunk;
++	}
++	mutex_unlock(&conn->tx_lock);
++	if (ret) {
++		dev_err(conn->dev, "patch download: %d\n", ret);
++		goto out;
++	}
++
++	dev_info(conn->dev, "%s: %zu bytes at %08x, built %.15s\n",
++		 conn->data->mcu_patch, fw->size - MCU_PATCH_HDR_LEN, addr,
++		 fw->data);
++out:
++	release_firmware(fw);
++	return ret;
++}
++
++/* The MCU's STP options asked, set, the host in full mode, asked again */
++static int wmt_full_mode(struct mtk_connsys *conn)
++{
++	static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
++	static const u8 query_mand[] = {
++		0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0x11, 0x00, 0x00, 0x00
++	};
++	static const u8 set[] = {
++		0x01, 0x04, 0x05, 0x00, 0x03, 0xdb, 0x0e, 0x68, 0x01
++	};
++	static const u8 set_evt[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
++	static const u8 query_full[] = {
++		0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xdb, 0x0e, 0x68, 0x01
++	};
++	int ret;
++
++	ret = WMT_CMD(conn, "STP query", query, query_mand, WMT_TIMEOUT_MS);
++	if (!ret)
++		ret = WMT_CMD(conn, "STP full mode", set, set_evt, WMT_TIMEOUT_MS);
++	if (ret)
++		return ret;
++
++	disable_irq(conn->btif_irq);
++	stp_reset(conn, true);
++	enable_irq(conn->btif_irq);
++	/* the MCU's switch takes 2 ms at least */
++	usleep_range(10000, 11000);
++
++	return WMT_CMD(conn, "STP query", query, query_full, WMT_TIMEOUT_MS);
++}
++
++/* WMT_SOC.cfg: "name=value" lines, values decimal or 0x hexadecimal */
++static int wmt_cfg_value(const struct firmware *cfg, const char *name,
++			 u32 *val)
++{
++	size_t n = strlen(name);
++	const char *p, *end;
++	char num[16];
++	size_t len;
++
++	if (!cfg)
++		return -ENOENT;
++
++	p = cfg->data;
++	end = p + cfg->size;
++	while (p < end) {
++		const char *eol = memchr(p, '\n', end - p) ?: end;
++
++		if (eol - p > n && !memcmp(p, name, n) && p[n] == '=') {
++			len = min_t(size_t, eol - p - n - 1, sizeof(num) - 1);
++			memcpy(num, p + n + 1, len);
++			num[len] = '\0';
++			return kstrtou32(strim(num), 0, val);
++		}
++		p = eol + 1;
++	}
++
++	return -ENOENT;
++}
++
++/*
++ * What Samsung's Android sends at power-up, for this chip's options: the
++ * chip id, the A-die's, LTE coexistence, Bluetooth's power from Wi-Fi's,
++ * the RF calibration, coexistence defaults, FM over the common interface,
++ * the time.
++ */
++static int wmt_configure(struct mtk_connsys *conn)
++{
++	static const u8 ok_02[] = { 0x02, 0x02, 0x01, 0x00, 0x00 };
++	static const u8 ok_10[] = { 0x02, 0x10, 0x01, 0x00, 0x00 };
++	static const u8 a_die[] = { 0x01, 0x02, 0x01, 0x00, 0x12 };
++	static const u8 a_die_evt[] = { 0x02, 0x02, 0x05, 0x00, 0x00 };
++	static const u8 lte[] = { 0x01, 0x10, 0x02, 0x00, 0x15, 0x01 };
++	static const u8 cal[] = { 0x01, 0x14, 0x01, 0x00, 0x01 };
++	static const u8 cal_evt[] = { 0x02, 0x14 };
++	static const u8 strap[] = { 0x01, 0x05, 0x02, 0x00, 0x02, 0x02 };
++	static const u8 strap_evt[] = { 0x02, 0x05, 0x02, 0x00, 0x00, 0x02 };
++	static const u8 utc_evt[] = { 0x02, 0xf0, 0x02, 0x00, 0x02, 0x00 };
++	u8 chip[] = { 0x01, 0x02, 0x05, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00 };
++	u8 tssi[] = { 0x01, 0x02, 0x04, 0x00, 0x10, 0x00, 0x00, 0x00 };
++	u8 coex[] = { 0x01, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	u8 utc[13] = { 0x01, 0xf0, 0x09, 0x00, 0x02 };
++	const struct firmware *cfg = NULL;
++	struct timespec64 now;
++	u32 tssi_mode, tssi_target;
++	unsigned int i;
++	int ret;
++
++	/* as Android: only with the config file are the options sent */
++	if (firmware_request_nowarn(&cfg, conn->data->wmt_cfg, conn->dev))
++		dev_warn(conn->dev, "no %s: chip defaults\n", conn->data->wmt_cfg);
++
++	put_unaligned_le16(conn->data->chip_id, chip + 5);
++	ret = WMT_CMD(conn, "chip id", chip, ok_02, WMT_TIMEOUT_MS);
++	if (ret)
++		goto out;
++
++	ret = WMT_CMD(conn, "A-die", a_die, a_die_evt, WMT_TIMEOUT_MS);
++	if (ret)
++		goto out;
++	dev_info(conn->dev, "A-die: %*ph\n", (int)conn->evt_len - 5, conn->evt + 5);
++
++	if (cfg) {
++		ret = WMT_CMD(conn, "LTE coexistence", lte, ok_10, WMT_TIMEOUT_MS);
++		if (ret)
++			goto out;
++
++		if (!wmt_cfg_value(cfg, "bt_tssi_from_wifi", &tssi_mode) && tssi_mode &&
++		    !wmt_cfg_value(cfg, "bt_tssi_target", &tssi_target)) {
++			tssi[5] = tssi_mode;
++			put_unaligned_le16(tssi_target, tssi + 6);
++			ret = WMT_CMD(conn, "BT TSSI", tssi, ok_02, WMT_TIMEOUT_MS);
++			if (ret)
++				goto out;
++		}
++	}
++
++	ret = WMT_CMD(conn, "RF calibration", cal, cal_evt, WMT_CAL_TIMEOUT_MS);
++	if (ret)
++		goto out;
++	dev_info(conn->dev, "RF calibration: %*ph\n", (int)conn->evt_len,
++		 conn->evt);
++
++	/* VCN28 was on for the calibration's eFuse reads only */
++	if (conn->co_clock && conn->vcn28_on) {
++		regulator_disable(conn->vcn28);
++		conn->vcn28_on = false;
++	}
++
++	if (cfg) {
++		/* Bluetooth control, time ratios, BLE scan ratios: 0, 0, 0 */
++		for (i = 0; i < 3; i++) {
++			coex[4] = 0x1e + i;
++			ret = WMT_CMD(conn, "coexistence", coex, ok_10,
++				      WMT_TIMEOUT_MS);
++			if (ret)
++				goto out;
++		}
++	}
++
++	ret = WMT_CMD(conn, "FM strap", strap, strap_evt, WMT_TIMEOUT_MS);
++	if (ret)
++		goto out;
++
++	ktime_get_real_ts64(&now);
++	put_unaligned_le32(now.tv_sec, utc + 5);
++	put_unaligned_le32(now.tv_nsec / NSEC_PER_USEC, utc + 9);
++	ret = WMT_CMD(conn, "time", utc, utc_evt, WMT_TIMEOUT_MS);
++out:
++	release_firmware(cfg);
++	return ret;
++}
++
++static void btif_close(struct mtk_connsys *conn)
++{
++	if (!conn->btif_open)
++		return;
++
++	writel(0, conn->btif + BTIF_IER);
++	disable_irq(conn->btif_irq);
++	clk_disable_unprepare(conn->btif_clk);
++	conn->btif_open = false;
++	if (conn->rx_overruns || conn->rx_errors)
++		dev_warn(conn->dev, "STP: %u bytes lost, %u bad packets\n",
++			 conn->rx_overruns, conn->rx_errors);
++}
++
++static int btif_open(struct mtk_connsys *conn)
++{
++	int ret;
++
++	ret = clk_prepare_enable(conn->btif_clk);
++	if (ret)
++		return ret;
++
++	writel(0, conn->btif + BTIF_IER);
++	writel(0, conn->btif + BTIF_FAKELCR);
++	btif_rmw(conn, BTIF_HANDSHAKE, 0, BTIF_HANDSHAKE_EN);
++	btif_rmw(conn, BTIF_FIFOCTRL, 0, BTIF_FIFOCTRL_CLR_RX);
++	btif_rmw(conn, BTIF_FIFOCTRL, BTIF_FIFOCTRL_CLR_RX, 0);
++	btif_rmw(conn, BTIF_FIFOCTRL, 0, BTIF_FIFOCTRL_CLR_TX);
++	btif_rmw(conn, BTIF_FIFOCTRL, BTIF_FIFOCTRL_CLR_TX, 0);
++	writel(FIELD_PREP(BTIF_TRI_LVL_TX, BTIF_TX_LEVEL) |
++	       FIELD_PREP(BTIF_TRI_LVL_RX, 1), conn->btif + BTIF_TRI_LVL);
++	/* no DMA */
++	writel(BTIF_DMA_EN_AUTORST, conn->btif + BTIF_DMA_EN);
++
++	kfifo_reset(&conn->rx_fifo);
++	conn->rx_overruns = 0;
++	conn->rx_errors = 0;
++	conn->lte_coex_msgs = 0;
++	stp_reset(conn, false);
++	conn->btif_open = true;
++	enable_irq(conn->btif_irq);
++	writel(BTIF_IER_RXFEN, conn->btif + BTIF_IER);
++
++	return 0;
++}
++
++/*
++ * The MCU running its ROM, WMT brings the block up as Android does: over
++ * BTIF in mandatory mode the chip id, the firmware patch and a WMT reset,
++ * then STP full mode and the configuration. Wi-Fi's MAC is then the Wi-Fi
++ * driver's, over the AXI bus: WMT itself sends nothing more for Wi-Fi.
++ */
++static int mtk_connsys_wmt_start(struct mtk_connsys *conn)
++{
++	static const u8 reset[] = { 0x01, 0x07, 0x01, 0x00, 0x04 };
++	static const u8 reset_evt[] = { 0x02, 0x07, 0x01, 0x00, 0x00 };
++	u32 id, hw, fw;
++	int ret;
++
++	ret = btif_open(conn);
++	if (ret)
++		return ret;
++
++	ret = wmt_read_reg(conn, WMT_GEN_HCR, &id);
++	if (!ret)
++		ret = wmt_read_reg(conn, WMT_GEN_HVR, &hw);
++	if (!ret)
++		ret = wmt_read_reg(conn, WMT_GEN_FVR, &fw);
++	if (ret)
++		goto err;
++	dev_info(conn->dev, "WMT: hw code %04x, hw %04x, fw %04x\n",
++		 id & 0xffff, hw & 0xffff, fw & 0xffff);
++
++	ret = wmt_download_patch(conn);
++	if (!ret)
++		ret = WMT_CMD(conn, "WMT reset", reset, reset_evt, WMT_TIMEOUT_MS);
++	if (!ret)
++		ret = wmt_full_mode(conn);
++	if (!ret)
++		ret = wmt_configure(conn);
++	if (ret)
++		goto err;
++
++	dev_info(conn->dev, "WMT on, STP full mode\n");
++	return 0;
++
++err:
++	dev_err(conn->dev, "WMT start failed: %d, pc %08x\n", ret,
++		conn_read(conn, CONN_HIF_ON_CPUPCR));
++	return ret;
++}
++
++static void mtk_connsys_power_off(struct mtk_connsys *conn)
++{
++	unsigned int i;
++
++	/* a function is turned off before its user's put */
++	for (i = 0; i < MTK_CONNSYS_FUNC_NUM; i++)
++		if (WARN_ON(conn->func_rx[i]))
++			WRITE_ONCE(conn->func_rx[i], NULL);
++	/* and its callback is not running once BTIF's interrupt is off */
++	btif_close(conn);
++	reset_control_assert(conn->mcu_rst);
++	pm_runtime_put_sync(conn->pd_dev);
++	if (conn->vcn28_on)
++		regulator_disable(conn->vcn28);
++	conn->vcn28_on = false;
++	pinctrl_select_state(conn->pinctrl, conn->pins_off);
++	regulator_disable(conn->vcn33);
++	regulator_disable(conn->vcn18);
++	conn->level = CONNSYS_OFF;
++}
++
++static int mtk_connsys_power_on(struct mtk_connsys *conn)
++{
++	int ret;
++
++	ret = regulator_enable(conn->vcn18);
++	if (ret)
++		return ret;
++	ret = regulator_enable(conn->vcn33);
++	if (ret)
++		goto err_vcn18;
++	ret = pinctrl_select_state(conn->pinctrl, conn->pins_on);
++	if (ret)
++		goto err_vcn33;
++	usleep_range(150, 200);
++	ret = regulator_enable(conn->vcn28);
++	if (ret)
++		goto err_pins;
++	conn->vcn28_on = true;
++
++	ret = reset_control_assert(conn->mcu_rst);
++	if (ret)
++		goto err_vcn28;
++	ret = mtk_connsys_check_remap(conn);
++	if (ret)
++		goto err_vcn28;
++
++	ret = pm_runtime_resume_and_get(conn->pd_dev);
++	if (ret)
++		goto err_vcn28;
++	usleep_range(10, 20);
++
++	ret = mtk_connsys_check_bus(conn);
++	if (ret)
++		goto err_domain;
++
++	ret = mtk_connsys_read_versions(conn);
++	if (ret)
++		goto err_domain;
++
++	conn->level = CONNSYS_POWERED;
++	return 0;
++
++err_domain:
++	reset_control_assert(conn->mcu_rst);
++	pm_runtime_put_sync(conn->pd_dev);
++err_vcn28:
++	regulator_disable(conn->vcn28);
++	conn->vcn28_on = false;
++err_pins:
++	pinctrl_select_state(conn->pinctrl, conn->pins_off);
++err_vcn33:
++	regulator_disable(conn->vcn33);
++err_vcn18:
++	regulator_disable(conn->vcn18);
++	return ret;
++}
++
++static int __mtk_connsys_set_level(struct mtk_connsys *conn,
++				   enum mtk_connsys_level level)
++{
++	int ret = 0;
++
++	if (level == conn->level)
++		goto out;
++
++	if (conn->level != CONNSYS_OFF)
++		mtk_connsys_power_off(conn);
++	if (level == CONNSYS_OFF)
++		goto out;
++
++	ret = mtk_connsys_power_on(conn);
++	if (ret || level == CONNSYS_POWERED)
++		goto out;
++
++	ret = mtk_connsys_boot_mcu(conn);
++	if (!ret && level == CONNSYS_WMT)
++		ret = mtk_connsys_wmt_start(conn);
++	if (!ret || conn->keep_on_error)
++		conn->level = level;
++	else
++		mtk_connsys_power_off(conn);
++	if (ret && conn->keep_on_error)
++		dev_warn(conn->dev, "left powered for debugging\n");
++out:
++	return ret;
++}
++
++static int mtk_connsys_set_level(struct mtk_connsys *conn,
++				 enum mtk_connsys_level level)
++{
++	int ret;
++
++	mutex_lock(&conn->lock);
++	if (conn->users && level != CONNSYS_WMT)
++		ret = -EBUSY;
++	else
++		ret = __mtk_connsys_set_level(conn, level);
++	mutex_unlock(&conn->lock);
++
++	return ret;
++}
++
++static struct platform_driver mtk_connsys_driver;
++
++/**
++ * mtk_connsys_get() - Bring CONNSYS up for one of its functions
++ * @dev: the function's device, a child of the CONNSYS device
++ *
++ * Powers the block, starts its MCU and configures it over WMT, unless a
++ * user did already. Its window and EMI region are then usable until
++ * mtk_connsys_put().
++ *
++ * Return: the block, or an ERR_PTR().
++ */
++struct mtk_connsys *mtk_connsys_get(struct device *dev)
++{
++	struct mtk_connsys *conn;
++	int ret = 0;
++
++	if (!dev->parent || dev->parent->driver != &mtk_connsys_driver.driver)
++		return ERR_PTR(-ENODEV);
++	conn = dev_get_drvdata(dev->parent);
++	if (!conn)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	mutex_lock(&conn->lock);
++	if (!conn->users && conn->level != CONNSYS_WMT)
++		ret = __mtk_connsys_set_level(conn, CONNSYS_WMT);
++	if (!ret)
++		conn->users++;
++	mutex_unlock(&conn->lock);
++
++	return ret ? ERR_PTR(ret) : conn;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_get);
++
++/**
++ * mtk_connsys_put() - Release CONNSYS from one of its functions
++ * @conn: the block, from mtk_connsys_get()
++ *
++ * The last user's put powers the block off.
++ */
++void mtk_connsys_put(struct mtk_connsys *conn)
++{
++	mutex_lock(&conn->lock);
++	if (!WARN_ON(!conn->users) && !--conn->users)
++		__mtk_connsys_set_level(conn, CONNSYS_OFF);
++	mutex_unlock(&conn->lock);
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_put);
++
++/**
++ * mtk_connsys_regs() - The AP's window into the block, 1 MiB at 0x18000000
++ * @conn: the block, from mtk_connsys_get()
++ *
++ * Return: the mapping, valid while the block is held.
++ */
++void __iomem *mtk_connsys_regs(struct mtk_connsys *conn)
++{
++	return conn->base;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_regs);
++
++/**
++ * mtk_connsys_emi_write() - Copy into the block's EMI region
++ * @conn: the block, from mtk_connsys_get()
++ * @addr: where, as the MCU sees it (from 0xf0000000)
++ * @data: what
++ * @len: its length
++ *
++ * Return: 0, or -EINVAL outside the region.
++ */
++int mtk_connsys_emi_write(struct mtk_connsys *conn, u32 addr,
++			  const void *data, size_t len)
++{
++	u32 offset = addr - CONN_EMI_FW_BASE;
++
++	if (addr < CONN_EMI_FW_BASE || offset >= conn->emi_size ||
++	    len > conn->emi_size - offset)
++		return -EINVAL;
++
++	memcpy(conn->emi + offset, data, len);
++	/* in DRAM before the MCU is told to look */
++	wmb();
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_emi_write);
++
++/*
++ * The Wi-Fi MAC's device, made from the "wifi" child node on request
++ * only (debugfs, for now): its driver brings the block up as it probes.
++ */
++static int mtk_connsys_wifi_get(void *data, u64 *val)
++{
++	struct mtk_connsys *conn = data;
++
++	*val = !!READ_ONCE(conn->wifi);
++	return 0;
++}
++
++static int mtk_connsys_bt_create(struct mtk_connsys *conn);
++static void mtk_connsys_bt_destroy(struct mtk_connsys *conn);
++
++/*
++ * Under wifi_lock: the Wi-Fi device made. Its probe returns once its
++ * firmware runs, or fails: then the device goes again.
++ */
++static int mtk_connsys_wifi_create(struct mtk_connsys *conn)
++{
++	struct device_node *np;
++
++	np = of_get_child_by_name(conn->dev->of_node, "wifi");
++	if (np)
++		conn->wifi = of_platform_device_create(np, NULL, conn->dev);
++	of_node_put(np);
++	if (!conn->wifi)
++		return -ENODEV;
++	if (device_is_bound(&conn->wifi->dev))
++		return 0;
++
++	of_platform_device_destroy(&conn->wifi->dev, NULL);
++	conn->wifi = NULL;
++	return -EIO;
++}
++
++static void mtk_connsys_wifi_destroy(struct mtk_connsys *conn)
++{
++	if (!conn->wifi)
++		return;
++
++	of_platform_device_destroy(&conn->wifi->dev, NULL);
++	conn->wifi = NULL;
++}
++
++/*
++ * Under wifi_lock, the Wi-Fi device gone: the whole block from cold.
++ * Bluetooth's device goes too (closing its controller lets the block go),
++ * the block powers off with its last user, Wi-Fi comes up first and
++ * Bluetooth's device is made again (its stack opens it anew).
++ */
++static int mtk_connsys_wifi_cold(struct mtk_connsys *conn)
++{
++	unsigned int users;
++	bool bt;
++	int ret;
++
++	mutex_lock(&conn->bt_lock);
++	bt = !!conn->bt;
++	mtk_connsys_bt_destroy(conn);
++
++	mutex_lock(&conn->lock);
++	users = conn->users;
++	if (!users)
++		__mtk_connsys_set_level(conn, CONNSYS_OFF);
++	mutex_unlock(&conn->lock);
++
++	if (users) {
++		dev_err(conn->dev, "no cold restart: %u users still hold the block\n",
++			users);
++		ret = -EBUSY;
++	} else {
++		ret = mtk_connsys_wifi_create(conn);
++	}
++
++	if (bt && mtk_connsys_bt_create(conn))
++		dev_err(conn->dev, "Bluetooth device not made again\n");
++	mutex_unlock(&conn->bt_lock);
++
++	dev_info(conn->dev, "whole block restarted: Wi-Fi %s, Bluetooth %s\n",
++		 ret ? "failed" : "up", !bt ? "was off" : conn->bt ? "made again" : "lost");
++
++	return ret;
++}
++
++/*
++ * Under wifi_lock, the Wi-Fi device gone: made again. Beside Bluetooth,
++ * holding the block, its firmware starts on a block that stayed on (a
++ * warm start); if that fails, or @cold, the whole block restarts.
++ */
++static int mtk_connsys_wifi_start(struct mtk_connsys *conn, bool cold)
++{
++	bool warm;
++	int ret;
++
++	mutex_lock(&conn->lock);
++	warm = conn->users;
++	mutex_unlock(&conn->lock);
++
++	if (warm && cold)
++		return mtk_connsys_wifi_cold(conn);
++
++	ret = mtk_connsys_wifi_create(conn);
++	if (ret != -EIO || !warm)
++		return ret;
++
++	dev_warn(conn->dev, "Wi-Fi did not start beside Bluetooth: restarting the whole block\n");
++	return mtk_connsys_wifi_cold(conn);
++}
++
++static int mtk_connsys_wifi_set(void *data, u64 val)
++{
++	struct mtk_connsys *conn = data;
++	int ret = 0;
++
++	mutex_lock(&conn->wifi_lock);
++	if (val && !conn->wifi)
++		ret = conn->sleeping ? -EBUSY : mtk_connsys_wifi_start(conn, false);
++	else if (!val)
++		mtk_connsys_wifi_destroy(conn);
++	mutex_unlock(&conn->wifi_lock);
++
++	return ret;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(mtk_connsys_wifi_fops, mtk_connsys_wifi_get,
++			 mtk_connsys_wifi_set, "%llu\n");
++
++/*
++ * The phone's Wi-Fi calibration ("NVRAM": its MAC address, transmit power),
++ * written by userspace before the Wi-Fi device is made: it lives in a
++ * partition of the phone, not with the firmware. For now through debugfs.
++ */
++static ssize_t mtk_connsys_wifi_nvram_write(struct file *file,
++					    const char __user *buf,
++					    size_t count, loff_t *ppos)
++{
++	struct mtk_connsys *conn = file->private_data;
++	ssize_t ret;
++
++	mutex_lock(&conn->nvram_lock);
++	if (!conn->wifi_nvram)
++		conn->wifi_nvram = devm_kzalloc(conn->dev, WIFI_NVRAM_MAX,
++						GFP_KERNEL);
++	if (!conn->wifi_nvram) {
++		ret = -ENOMEM;
++	} else {
++		if (!*ppos)
++			conn->wifi_nvram_len = 0;
++		ret = simple_write_to_buffer(conn->wifi_nvram, WIFI_NVRAM_MAX,
++					     ppos, buf, count);
++		if (ret > 0)
++			conn->wifi_nvram_len = max_t(size_t, conn->wifi_nvram_len,
++						     *ppos);
++	}
++	mutex_unlock(&conn->nvram_lock);
++
++	return ret;
++}
++
++static const struct file_operations mtk_connsys_wifi_nvram_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = mtk_connsys_wifi_nvram_write,
++	.llseek = default_llseek,
++};
++
++/**
++ * mtk_connsys_wifi_nvram() - The phone's Wi-Fi calibration, if given
++ * @conn: the block, from mtk_connsys_get()
++ * @buf: where to copy it
++ * @len: the room there
++ *
++ * Return: the length copied; 0 when there is none.
++ */
++size_t mtk_connsys_wifi_nvram(struct mtk_connsys *conn, void *buf, size_t len)
++{
++	mutex_lock(&conn->nvram_lock);
++	len = min(len, conn->wifi_nvram_len);
++	if (len)
++		memcpy(buf, conn->wifi_nvram, len);
++	mutex_unlock(&conn->nvram_lock);
++
++	return len;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_wifi_nvram);
++
++static void mtk_connsys_wifi_stop(void *data)
++{
++	struct mtk_connsys *conn = data;
++
++	mutex_lock(&conn->wifi_lock);
++	conn->sleeping = true;
++	mutex_unlock(&conn->wifi_lock);
++
++	cancel_work_sync(&conn->restart_work);
++	cancel_work_sync(&conn->resume_work);
++}
++
++static void mtk_connsys_wifi_remove(void *data)
++{
++	struct mtk_connsys *conn = data;
++
++	/* no device made, no restart asked for, from here on */
++	mutex_lock(&conn->wifi_lock);
++	conn->sleeping = true;
++	mtk_connsys_wifi_destroy(conn);
++	mutex_unlock(&conn->wifi_lock);
++
++	cancel_work_sync(&conn->restart_work);
++	cancel_work_sync(&conn->resume_work);
++}
++
++static void mtk_connsys_restart_work(struct work_struct *work)
++{
++	struct mtk_connsys *conn = container_of(work, struct mtk_connsys,
++						restart_work);
++	bool cold;
++	int ret;
++
++	mutex_lock(&conn->wifi_lock);
++	/* gone meanwhile (by userspace, a sleep): left so */
++	if (conn->sleeping || !conn->wifi ||
++	    &conn->wifi->dev != READ_ONCE(conn->restart_dev))
++		goto out;
++
++	cold = conn->last_restart &&
++	       time_before(jiffies, conn->last_restart + WIFI_RESTART_WINDOW);
++	conn->last_restart = jiffies ?: 1;
++	dev_warn(conn->dev, "Wi-Fi restart%s\n",
++		 cold ? ", the second within 10 minutes: the whole block" : "");
++
++	mtk_connsys_wifi_destroy(conn);
++	ret = mtk_connsys_wifi_start(conn, cold);
++	if (ret)
++		dev_err(conn->dev, "Wi-Fi not restarted: %d\n", ret);
++out:
++	mutex_unlock(&conn->wifi_lock);
++}
++
++/**
++ * mtk_connsys_wifi_restart() - Restart the Wi-Fi device, for its watchdog
++ * @conn: the block, from mtk_connsys_get()
++ * @dev: the Wi-Fi device asking
++ *
++ * Asynchronous: the device is removed and made again by a work of the
++ * block's (beside Bluetooth, the whole block from cold if needed). At
++ * most three times in ten minutes; the second within ten minutes restarts
++ * the whole block. Callable from any process context of the device's,
++ * also from its own works: nothing is waited for here.
++ *
++ * Return: 0 when the restart is queued, -EBUSY when refused.
++ */
++int mtk_connsys_wifi_restart(struct mtk_connsys *conn, struct device *dev)
++{
++	if (!__ratelimit(&conn->restart_rs)) {
++		dev_warn(conn->dev, "Wi-Fi restart refused: %u in 10 minutes already\n",
++			 WIFI_RESTART_BURST);
++		return -EBUSY;
++	}
++
++	WRITE_ONCE(conn->restart_dev, dev);
++	queue_work(system_unbound_wq, &conn->restart_work);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_wifi_restart);
++
++/**
++ * mtk_connsys_wifi_keep - whether the Wi-Fi device may stay over a sleep
++ * @conn: the block
++ * @dev: the Wi-Fi device
++ * @keep: true while it is connected and asked to wake the system
++ *
++ * Read when the next system sleep begins: kept, the device stays, the
++ * block stays powered, and the device's interrupt wakes the system;
++ * otherwise the device is removed for the sleep, as without this call.
++ * Called by the Wi-Fi driver from any context; nothing is taken here.
++ */
++void mtk_connsys_wifi_keep(struct mtk_connsys *conn, struct device *dev,
++			   bool keep)
++{
++	if (READ_ONCE(conn->wifi_keep) != keep)
++		dev_dbg(dev, "kept over a sleep: %s\n", keep ? "yes" : "no");
++	WRITE_ONCE(conn->wifi_keep, keep);
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_wifi_keep);
++
++/**
++ * mtk_connsys_powered_asleep - whether the block stays powered over this sleep
++ * @conn: the block
++ *
++ * True from the start of a system sleep (the PM notifier) to its end when
++ * the Wi-Fi device is kept: the block stays as it is, and so may another
++ * function (Bluetooth) that its driver leaves on.
++ */
++bool mtk_connsys_powered_asleep(struct mtk_connsys *conn)
++{
++	bool kept;
++
++	mutex_lock(&conn->wifi_lock);
++	kept = conn->sleeping && conn->wifi_kept;
++	mutex_unlock(&conn->wifi_lock);
++
++	return kept;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_powered_asleep);
++
++/**
++ * mtk_connsys_func_on() - Turn one of the block's functions on
++ * @conn: the block, from mtk_connsys_get()
++ * @func: which: its STP channel and WMT function
++ * @rx: called with each STP packet the function receives, from the BTIF
++ *	interrupt's thread (it may sleep, briefly; it must not send)
++ * @priv: for @rx
++ *
++ * WMT's FUNC_CTRL: the MCU starts the function's core, whose ROM patch is
++ * already in EMI. Its packets then pass through mtk_connsys_send() and
++ * @rx until mtk_connsys_func_off().
++ *
++ * Return: 0, -EBUSY if the function is on already, or an error of WMT's.
++ */
++int mtk_connsys_func_on(struct mtk_connsys *conn, enum mtk_connsys_func func,
++			mtk_connsys_rx_t rx, void *priv)
++{
++	static const u8 evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
++	u8 cmd[] = { 0x01, 0x06, 0x02, 0x00, func, 0x01 };
++	int ret;
++
++	if (func >= MTK_CONNSYS_FUNC_NUM || !rx)
++		return -EINVAL;
++
++	mutex_lock(&conn->lock);
++	if (!conn->users || conn->level != CONNSYS_WMT) {
++		ret = -ENODEV;
++	} else if (conn->func_rx[func]) {
++		ret = -EBUSY;
++	} else {
++		/* set first: the function may speak as soon as it is on */
++		conn->func_priv[func] = priv;
++		WRITE_ONCE(conn->func_rx[func], rx);
++		ret = WMT_CMD(conn, "function on", cmd, evt, WMT_TIMEOUT_MS);
++		if (ret) {
++			WRITE_ONCE(conn->func_rx[func], NULL);
++			synchronize_irq(conn->btif_irq);
++		} else {
++			dev_info(conn->dev, "function %u on\n", func);
++		}
++	}
++	mutex_unlock(&conn->lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_func_on);
++
++/**
++ * mtk_connsys_func_off() - Turn a function off
++ * @conn: the block, from mtk_connsys_get()
++ * @func: the function, turned on by mtk_connsys_func_on()
++ *
++ * Once it returns, the function's receive callback is not running and is
++ * not called again.
++ */
++void mtk_connsys_func_off(struct mtk_connsys *conn, enum mtk_connsys_func func)
++{
++	static const u8 evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
++	u8 cmd[] = { 0x01, 0x06, 0x02, 0x00, func, 0x00 };
++
++	if (func >= MTK_CONNSYS_FUNC_NUM)
++		return;
++
++	mutex_lock(&conn->lock);
++	if (conn->func_rx[func]) {
++		if (conn->level == CONNSYS_WMT &&
++		    WMT_CMD(conn, "function off", cmd, evt, WMT_TIMEOUT_MS))
++			dev_warn(conn->dev, "function %u: no clean off\n", func);
++		WRITE_ONCE(conn->func_rx[func], NULL);
++		synchronize_irq(conn->btif_irq);
++		dev_info(conn->dev, "function %u off; %u LTE coexistence messages dropped\n",
++			 func, conn->lte_coex_msgs);
++	}
++	mutex_unlock(&conn->lock);
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_func_off);
++
++/**
++ * mtk_connsys_send() - Send a packet on a function's STP channel
++ * @conn: the block, from mtk_connsys_get()
++ * @func: the function, on
++ * @data: the packet (for Bluetooth: H4, the packet type first)
++ * @len: its length, at most 2048
++ *
++ * The caller holds the block (mtk_connsys_get()) and has turned the
++ * function on: the block cannot power off under it. Sleeps until the MCU
++ * acknowledges the packet.
++ *
++ * Return: 0, -ENODEV if the function is off, or an error of STP's.
++ */
++int mtk_connsys_send(struct mtk_connsys *conn, enum mtk_connsys_func func,
++		     const void *data, size_t len)
++{
++	if (func >= MTK_CONNSYS_FUNC_NUM)
++		return -EINVAL;
++	if (!READ_ONCE(conn->func_rx[func]))
++		return -ENODEV;
++
++	/* a function's STP channel is its WMT number (Bluetooth: 0) */
++	return stp_send(conn, func, data, len);
++}
++EXPORT_SYMBOL_GPL(mtk_connsys_send);
++
++/*
++ * The Bluetooth controller's device, made from the "bluetooth" child node
++ * on request only (debugfs, for now): its driver holds the block while
++ * the controller is open. Its probe and remove take lock: bt_lock is
++ * never taken with lock held, and is taken after wifi_lock (a cold
++ * restart of Wi-Fi's).
++ */
++static int mtk_connsys_bt_get(void *data, u64 *val)
++{
++	struct mtk_connsys *conn = data;
++
++	*val = !!READ_ONCE(conn->bt);
++	return 0;
++}
++
++/* under bt_lock */
++static int mtk_connsys_bt_create(struct mtk_connsys *conn)
++{
++	struct device_node *np;
++
++	if (conn->bt)
++		return 0;
++
++	np = of_get_child_by_name(conn->dev->of_node, "bluetooth");
++	if (np)
++		conn->bt = of_platform_device_create(np, NULL, conn->dev);
++	of_node_put(np);
++
++	return conn->bt ? 0 : -ENODEV;
++}
++
++/* under bt_lock */
++static void mtk_connsys_bt_destroy(struct mtk_connsys *conn)
++{
++	if (!conn->bt)
++		return;
++
++	of_platform_device_destroy(&conn->bt->dev, NULL);
++	conn->bt = NULL;
++}
++
++static int mtk_connsys_bt_set(void *data, u64 val)
++{
++	struct mtk_connsys *conn = data;
++	int ret = 0;
++
++	mutex_lock(&conn->bt_lock);
++	if (val)
++		ret = mtk_connsys_bt_create(conn);
++	else
++		mtk_connsys_bt_destroy(conn);
++	mutex_unlock(&conn->bt_lock);
++
++	return ret;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(mtk_connsys_bt_fops, mtk_connsys_bt_get,
++			 mtk_connsys_bt_set, "%llu\n");
++
++static void mtk_connsys_bt_remove(void *data)
++{
++	mtk_connsys_bt_set(data, 0);
++}
++
++static int mtk_connsys_level_get(void *data, u64 *val)
++{
++	struct mtk_connsys *conn = data;
++
++	*val = READ_ONCE(conn->level);
++	return 0;
++}
++
++static int mtk_connsys_level_set(void *data, u64 val)
++{
++	if (val > CONNSYS_WMT)
++		return -EINVAL;
++
++	return mtk_connsys_set_level(data, val);
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(mtk_connsys_level_fops, mtk_connsys_level_get,
++			 mtk_connsys_level_set, "%llu\n");
++
++static int mtk_connsys_state_show(struct seq_file *s, void *unused)
++{
++	struct mtk_connsys *conn = s->private;
++	unsigned int i;
++	u32 clk;
++
++	mutex_lock(&conn->lock);
++
++	seq_printf(s, "level: %d\n", conn->level);
++	if (conn->level == CONNSYS_OFF)
++		goto out;
++
++	seq_printf(s, "ip version: %08x\n", conn_read(conn, CONN_TOP_IP_VER));
++	seq_printf(s, "hw version: %08x\n", conn_read(conn, CONN_MCU_HW_VER));
++	seq_printf(s, "fw version: %08x\n", conn_read(conn, CONN_MCU_FW_VER));
++	seq_printf(s, "rom state: %08x\n", conn_read(conn, CONN_MCU_ROM_STATE));
++	for (i = 0; i < 4; i++)
++		seq_printf(s, "mcu pc: %08x\n", conn_read(conn, CONN_HIF_ON_CPUPCR));
++	seq_printf(s, "mcu 0x16c: %08x\n", conn_read(conn, CONN_MCU_DBG));
++	if (conn->btif_open)
++		seq_printf(s, "stp: %s mode, tx seq %u, rx seq %u, %u bytes lost, %u bad packets, %u LTE coexistence messages\n",
++			   conn->stp_full ? "full" : "mandatory", conn->txseq,
++			   conn->rxseq, conn->rx_overruns, conn->rx_errors,
++			   conn->lte_coex_msgs);
++
++	/* the register is also the Wi-Fi driver's own/release one */
++	if (conn->users)
++		goto out;
++	conn_write(conn, CONN_HIF_ON_CLK_DBG, CONN_HIF_ON_CLK_DBG_SEL);
++	usleep_range(1000, 1100);
++	clk = conn_read(conn, CONN_HIF_ON_CLK_DBG);
++	seq_printf(s, "clocks: %08x (hclk %d, osc %d, sleep %d)\n", clk,
++		   !!(clk & CONN_HIF_ON_CLK_HCLK), !!(clk & CONN_HIF_ON_CLK_OSC),
++		   !!(clk & CONN_HIF_ON_CLK_SLEEP));
++out:
++	mutex_unlock(&conn->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mtk_connsys_state);
++
++static void mtk_connsys_debugfs_init(struct mtk_connsys *conn)
++{
++	struct dentry *dir;
++
++	dir = debugfs_create_dir(dev_name(conn->dev), NULL);
++	debugfs_create_file_unsafe("level", 0600, dir, conn,
++				   &mtk_connsys_level_fops);
++	debugfs_create_file("state", 0400, dir, conn, &mtk_connsys_state_fops);
++	debugfs_create_bool("keep_on_error", 0600, dir, &conn->keep_on_error);
++	debugfs_create_bool("trace", 0600, dir, &conn->trace);
++	debugfs_create_file_unsafe("wifi", 0600, dir, conn, &mtk_connsys_wifi_fops);
++	debugfs_create_file("wifi_nvram", 0200, dir, conn,
++			    &mtk_connsys_wifi_nvram_fops);
++	debugfs_create_file_unsafe("bt", 0600, dir, conn, &mtk_connsys_bt_fops);
++}
++
++static void mtk_connsys_debugfs_remove(void *data)
++{
++	struct mtk_connsys *conn = data;
++
++	debugfs_lookup_and_remove(dev_name(conn->dev), NULL);
++}
++
++static void mtk_connsys_shut_down(void *data)
++{
++	mtk_connsys_set_level(data, CONNSYS_OFF);
++}
++
++/*
++ * Before the domain goes on or off, whoever asks: the MCU held, and on
++ * the way up the MCU's view of DRAM checked. Called under genpd's lock:
++ * no conn->lock here.
++ */
++static int mtk_connsys_pd_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct mtk_connsys *conn = container_of(nb, struct mtk_connsys, pd_nb);
++	int ret;
++
++	if (action != GENPD_NOTIFY_PRE_ON && action != GENPD_NOTIFY_PRE_OFF)
++		return NOTIFY_DONE;
++
++	ret = reset_control_assert(conn->mcu_rst);
++	if (!ret && action == GENPD_NOTIFY_PRE_ON)
++		ret = mtk_connsys_check_remap(conn);
++	if (ret)
++		dev_err(conn->dev, "CONN power %s refused: %d\n",
++			action == GENPD_NOTIFY_PRE_ON ? "up" : "down", ret);
++
++	return notifier_from_errno(ret);
++}
++
++static void mtk_connsys_release_pd_parent(struct device *dev)
++{
++	of_node_put(dev->of_node);
++	kfree(dev);
++}
++
++static void mtk_connsys_put_domain(void *data)
++{
++	struct mtk_connsys *conn = data;
++
++	if (conn->pd_nb.notifier_call)
++		dev_pm_genpd_remove_notifier(conn->pd_dev);
++	dev_pm_domain_detach(conn->pd_dev, false);
++	device_unregister(conn->pd_parent);
++}
++
++/*
++ * Attach to the CONN domain without powering it: a virtual device for the
++ * "power" child node, made on a device of no bus, which no driver binds.
++ */
++static int mtk_connsys_get_domain(struct mtk_connsys *conn)
++{
++	struct device *dev = conn->dev;
++	struct device *parent;
++	struct device_node *np;
++	int ret;
++
++	np = of_get_child_by_name(dev->of_node, "power");
++	if (!np)
++		return dev_err_probe(dev, -ENODEV, "no power node\n");
++
++	parent = kzalloc_obj(*parent);
++	if (!parent) {
++		of_node_put(np);
++		return -ENOMEM;
++	}
++	parent->parent = dev;
++	parent->of_node = np;
++	parent->release = mtk_connsys_release_pd_parent;
++	dev_set_name(parent, "%s:power", dev_name(dev));
++	ret = device_register(parent);
++	if (ret) {
++		put_device(parent);
++		return ret;
++	}
++
++	conn->pd_dev = dev_pm_domain_attach_by_id(parent, 0);
++	if (IS_ERR_OR_NULL(conn->pd_dev)) {
++		ret = conn->pd_dev ? PTR_ERR(conn->pd_dev) : -ENODEV;
++		device_unregister(parent);
++		return dev_err_probe(dev, ret, "no power domain\n");
++	}
++	conn->pd_parent = parent;
++
++	ret = devm_add_action_or_reset(dev, mtk_connsys_put_domain, conn);
++	if (ret)
++		return ret;
++
++	/* before anything can power the domain up */
++	conn->pd_nb.notifier_call = mtk_connsys_pd_notify;
++	ret = dev_pm_genpd_add_notifier(conn->pd_dev, &conn->pd_nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "no power notifier\n");
++
++	return 0;
++}
++
++static int mtk_connsys_get_emi(struct mtk_connsys *conn)
++{
++	struct device *dev = conn->dev;
++	struct resource res;
++	int ret;
++
++	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
++	if (ret)
++		return dev_err_probe(dev, ret, "no EMI region\n");
++
++	/* the remap register holds the region's address in 16 MiB units */
++	if (!IS_ALIGNED(res.start, SZ_16M) || resource_size(&res) > SZ_16M)
++		return dev_err_probe(dev, -EINVAL, "EMI region %pR unusable\n",
++				     &res);
++
++	conn->emi_base = res.start;
++	conn->emi_size = resource_size(&res);
++	conn->emi = devm_memremap(dev, res.start, conn->emi_size, MEMREMAP_WC);
++	if (IS_ERR(conn->emi))
++		return PTR_ERR(conn->emi);
++
++	/* whatever an earlier system left there must not reach the MCU */
++	memset(conn->emi, 0, conn->emi_size);
++
++	return 0;
++}
++
++/*
++ * Before a system sleep, tasks still running: the Wi-Fi device goes, as
++ * through debugfs (its interface disappears, its connection ends), so
++ * that it holds the block no more and the block can go off; after the
++ * sleep (or a sleep that failed) it is made again, its firmware loaded
++ * anew, by a work: the resume does not wait for the firmware. The block
++ * itself goes off in mtk_connsys_suspend().
++ *
++ * Unless the device is kept (wifi_sleep, and its driver's
++ * mtk_connsys_wifi_keep()): then it stays, connected, through suspend to
++ * idle, the block powered; its driver arms the wake.
++ */
++static bool wifi_sleep = true;
++module_param(wifi_sleep, bool, 0644);
++MODULE_PARM_DESC(wifi_sleep,
++		 "Over suspend to idle, a connected Wi-Fi device asked to wake the system stays (default); off: removed as for any sleep");
++
++static void mtk_connsys_resume_work(struct work_struct *work)
++{
++	struct mtk_connsys *conn = container_of(work, struct mtk_connsys,
++						resume_work);
++	bool resume;
++	int ret;
++
++	mutex_lock(&conn->wifi_lock);
++	if (!conn->sleeping) {
++		resume = conn->wifi_resume;
++		conn->wifi_resume = false;
++		if (resume && !conn->wifi) {
++			ret = mtk_connsys_wifi_start(conn, false);
++			if (ret)
++				dev_warn(conn->dev, "Wi-Fi device not made again: %d\n",
++					 ret);
++		}
++	}
++	mutex_unlock(&conn->wifi_lock);
++}
++
++static int mtk_connsys_pm_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct mtk_connsys *conn = container_of(nb, struct mtk_connsys, pm_nb);
++	bool resume;
++
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++		/* the last resume's work done, a restart done or dropped */
++		flush_work(&conn->resume_work);
++		cancel_work_sync(&conn->restart_work);
++		mutex_lock(&conn->wifi_lock);
++		conn->sleeping = true;
++		conn->wifi_kept = action == PM_SUSPEND_PREPARE && conn->wifi &&
++				  READ_ONCE(wifi_sleep) &&
++				  READ_ONCE(conn->wifi_keep);
++		conn->wifi_resume = !!conn->wifi && !conn->wifi_kept;
++		if (conn->wifi_kept) {
++			dev_dbg(conn->dev, "Wi-Fi device kept, connected, over the sleep\n");
++		} else if (conn->wifi) {
++			dev_info(conn->dev, "Wi-Fi device removed for the system sleep\n");
++			mtk_connsys_wifi_destroy(conn);
++		}
++		mutex_unlock(&conn->wifi_lock);
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++		mutex_lock(&conn->wifi_lock);
++		conn->sleeping = false;
++		conn->wifi_kept = false;
++		resume = conn->wifi_resume;
++		mutex_unlock(&conn->wifi_lock);
++		if (resume)
++			queue_work(system_unbound_wq, &conn->resume_work);
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static void mtk_connsys_pm_notify_remove(void *data)
++{
++	struct mtk_connsys *conn = data;
++
++	unregister_pm_notifier(&conn->pm_nb);
++}
++
++static int mtk_connsys_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mtk_connsys *conn;
++	int ret;
++
++	conn = devm_kzalloc(dev, sizeof(*conn), GFP_KERNEL);
++	if (!conn)
++		return -ENOMEM;
++
++	/*
++	 * Nothing says the MCU's reset is held (after a system reset it is
++	 * not): hold it before anything else, in case the domain is on.
++	 */
++	conn->mcu_rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(conn->mcu_rst))
++		return dev_err_probe(dev, PTR_ERR(conn->mcu_rst),
++				     "no MCU reset\n");
++	ret = reset_control_assert(conn->mcu_rst);
++	if (ret)
++		return ret;
++
++	conn->dev = dev;
++	conn->data = of_device_get_match_data(dev);
++	conn->co_clock = of_property_read_bool(dev->of_node, "mediatek,co-clock");
++	conn->level = CONNSYS_OFF;
++	ret = devm_mutex_init(dev, &conn->lock);
++	if (!ret)
++		ret = devm_mutex_init(dev, &conn->wifi_lock);
++	if (!ret)
++		ret = devm_mutex_init(dev, &conn->nvram_lock);
++	if (!ret)
++		ret = devm_mutex_init(dev, &conn->bt_lock);
++	if (ret)
++		return ret;
++
++	/* mapped, never touched but with the domain on */
++	conn->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(conn->base))
++		return PTR_ERR(conn->base);
++
++	/* the AP's side, never touched but with its clock on */
++	conn->btif = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(conn->btif))
++		return PTR_ERR(conn->btif);
++	conn->btif_clk = devm_clk_get(dev, "btif");
++	if (IS_ERR(conn->btif_clk))
++		return dev_err_probe(dev, PTR_ERR(conn->btif_clk), "no BTIF clock\n");
++	INIT_KFIFO(conn->rx_fifo);
++	mutex_init(&conn->tx_lock);
++	mutex_init(&conn->stp_lock);
++	INIT_WORK(&conn->resume_work, mtk_connsys_resume_work);
++	INIT_WORK(&conn->restart_work, mtk_connsys_restart_work);
++	ratelimit_state_init(&conn->restart_rs, WIFI_RESTART_WINDOW,
++			     WIFI_RESTART_BURST);
++	ratelimit_set_flags(&conn->restart_rs, RATELIMIT_MSG_ON_RELEASE);
++	spin_lock_init(&conn->evt_lock);
++	init_waitqueue_head(&conn->wq);
++	conn->btif_irq = platform_get_irq(pdev, 0);
++	if (conn->btif_irq < 0)
++		return conn->btif_irq;
++	ret = devm_request_threaded_irq(dev, conn->btif_irq, btif_irq,
++					btif_thread, IRQF_NO_AUTOEN,
++					dev_name(dev), conn);
++	if (ret)
++		return ret;
++
++	conn->infracfg = syscon_regmap_lookup_by_phandle(dev->of_node,
++							 "mediatek,infracfg");
++	if (IS_ERR(conn->infracfg))
++		return dev_err_probe(dev, PTR_ERR(conn->infracfg),
++				     "no INFRACFG\n");
++
++	conn->vcn18 = devm_regulator_get(dev, "vcn18");
++	if (IS_ERR(conn->vcn18))
++		return PTR_ERR(conn->vcn18);
++	conn->vcn28 = devm_regulator_get(dev, "vcn28");
++	if (IS_ERR(conn->vcn28))
++		return PTR_ERR(conn->vcn28);
++	conn->vcn33 = devm_regulator_get(dev, "vcn33");
++	if (IS_ERR(conn->vcn33))
++		return PTR_ERR(conn->vcn33);
++
++	conn->pinctrl = devm_pinctrl_get(dev);
++	if (IS_ERR(conn->pinctrl))
++		return dev_err_probe(dev, PTR_ERR(conn->pinctrl), "no pins\n");
++	conn->pins_off = pinctrl_lookup_state(conn->pinctrl,
++					      PINCTRL_STATE_DEFAULT);
++	if (IS_ERR(conn->pins_off))
++		return dev_err_probe(dev, PTR_ERR(conn->pins_off),
++				     "no default pin state\n");
++	conn->pins_on = pinctrl_lookup_state(conn->pinctrl, "active");
++	if (IS_ERR(conn->pins_on))
++		return dev_err_probe(dev, PTR_ERR(conn->pins_on),
++				     "no active pin state\n");
++
++	ret = mtk_connsys_get_emi(conn);
++	if (ret)
++		return ret;
++	mtk_connsys_set_remap(conn);
++
++	ret = mtk_connsys_get_domain(conn);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, conn);
++
++	ret = devm_add_action_or_reset(dev, mtk_connsys_shut_down, conn);
++	if (!ret)
++		ret = devm_add_action_or_reset(dev, mtk_connsys_wifi_remove, conn);
++	if (!ret)
++		ret = devm_add_action_or_reset(dev, mtk_connsys_bt_remove, conn);
++	/* before Bluetooth's removal: no cold restart may make it again */
++	if (!ret)
++		ret = devm_add_action_or_reset(dev, mtk_connsys_wifi_stop, conn);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "EMI region %pa, %zu KiB\n", &conn->emi_base,
++		 conn->emi_size / SZ_1K);
++
++	mtk_connsys_debugfs_init(conn);
++	ret = devm_add_action_or_reset(dev, mtk_connsys_debugfs_remove, conn);
++	if (ret)
++		return ret;
++
++	conn->pm_nb.notifier_call = mtk_connsys_pm_notify;
++	ret = register_pm_notifier(&conn->pm_nb);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, mtk_connsys_pm_notify_remove, conn);
++}
++
++/*
++ * The domain goes off over a system sleep: so does the block. Its users
++ * let it go first (the Wi-Fi device is gone by mtk_connsys_pm_notify(),
++ * Bluetooth releases it in its own suspend); one still holding it fails
++ * the sleep rather than lose the block under it.
++ *
++ * A kept Wi-Fi device holds it through suspend to idle: the block stays
++ * as it is (Bluetooth may stay on too), and so does the domain (in the
++ * wake path, an active-wakeup domain: genpd leaves it on).
++ */
++static int mtk_connsys_suspend(struct device *dev)
++{
++	struct mtk_connsys *conn = dev_get_drvdata(dev);
++	bool kept;
++	int ret;
++
++	/* sleeping and wifi_kept settled by the notifier, before any suspend */
++	mutex_lock(&conn->wifi_lock);
++	kept = conn->wifi_kept;
++	mutex_unlock(&conn->wifi_lock);
++	if (kept) {
++		/* this SoC has no deeper sleep; refused all the same */
++		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
++			dev_err(dev, "Wi-Fi kept, but not for suspend to idle\n");
++			return -EBUSY;
++		}
++		device_set_awake_path(conn->pd_dev);
++		dev_info(dev, "powered over the sleep: Wi-Fi stays connected\n");
++		return 0;
++	}
++
++	if (READ_ONCE(conn->level) != CONNSYS_OFF)
++		dev_info(dev, "powered off for the system sleep\n");
++
++	ret = mtk_connsys_set_level(conn, CONNSYS_OFF);
++	if (ret == -EBUSY)
++		dev_err(dev, "still held over the system sleep\n");
++
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mtk_connsys_pm_ops, mtk_connsys_suspend, NULL);
++
++static const char * const mt6768_rom_patches[] = {
++	"soc1_0_ram_mcu_1a_1_hdr.bin",
++	"soc1_0_ram_wifi_1a_1_hdr.bin",
++	"soc1_0_ram_bt_1a_1_hdr.bin",
++};
++
++static const struct mtk_connsys_data mt6768_connsys_data = {
++	.ip_ver = 0x10020501,
++	.chip_id = 0x6768,
++	.mcu_patch = "soc1_0_patch_mcu_1a_1_hdr.bin",
++	.wmt_cfg = "WMT_SOC.cfg",
++	.rom_patches = mt6768_rom_patches,
++	.num_rom_patches = ARRAY_SIZE(mt6768_rom_patches),
++};
++
++static const struct of_device_id mtk_connsys_of_match[] = {
++	{ .compatible = "mediatek,mt6768-connsys", .data = &mt6768_connsys_data },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mtk_connsys_of_match);
++
++static struct platform_driver mtk_connsys_driver = {
++	.probe = mtk_connsys_probe,
++	.driver = {
++		.name = "mtk-connsys",
++		.of_match_table = mtk_connsys_of_match,
++		.pm = pm_sleep_ptr(&mtk_connsys_pm_ops),
++	},
++};
++module_platform_driver(mtk_connsys_driver);
++
++MODULE_FIRMWARE("soc1_0_ram_mcu_1a_1_hdr.bin");
++MODULE_FIRMWARE("soc1_0_ram_wifi_1a_1_hdr.bin");
++MODULE_FIRMWARE("soc1_0_ram_bt_1a_1_hdr.bin");
++MODULE_FIRMWARE("soc1_0_patch_mcu_1a_1_hdr.bin");
++MODULE_DESCRIPTION("MediaTek CONNSYS power and MCU start");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/soc/mediatek/mtk-connsys.h b/include/linux/soc/mediatek/mtk-connsys.h
+new file mode 100644
+index 000000000..20b2de65f
+--- /dev/null
++++ b/include/linux/soc/mediatek/mtk-connsys.h
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MediaTek CONNSYS: what the drivers of its functions (Wi-Fi first) get
++ * from the block's own driver.
++ */
++
++#ifndef __SOC_MEDIATEK_MTK_CONNSYS_H
++#define __SOC_MEDIATEK_MTK_CONNSYS_H
++
++#include <linux/err.h>
++#include <linux/types.h>
++
++struct device;
++struct mtk_connsys;
++
++/* The functions with an STP channel of their own: the channel, WMT's number */
++enum mtk_connsys_func {
++	MTK_CONNSYS_FUNC_BT = 0,
++	MTK_CONNSYS_FUNC_NUM,
++};
++
++typedef void (*mtk_connsys_rx_t)(void *priv, const u8 *data, size_t len);
++
++#if IS_ENABLED(CONFIG_MTK_CONNSYS)
++struct mtk_connsys *mtk_connsys_get(struct device *dev);
++void mtk_connsys_put(struct mtk_connsys *conn);
++void __iomem *mtk_connsys_regs(struct mtk_connsys *conn);
++int mtk_connsys_emi_write(struct mtk_connsys *conn, u32 addr,
++			  const void *data, size_t len);
++size_t mtk_connsys_wifi_nvram(struct mtk_connsys *conn, void *buf, size_t len);
++int mtk_connsys_func_on(struct mtk_connsys *conn, enum mtk_connsys_func func,
++			mtk_connsys_rx_t rx, void *priv);
++void mtk_connsys_func_off(struct mtk_connsys *conn, enum mtk_connsys_func func);
++int mtk_connsys_send(struct mtk_connsys *conn, enum mtk_connsys_func func,
++		     const void *data, size_t len);
++int mtk_connsys_wifi_restart(struct mtk_connsys *conn, struct device *dev);
++void mtk_connsys_wifi_keep(struct mtk_connsys *conn, struct device *dev,
++			   bool keep);
++bool mtk_connsys_powered_asleep(struct mtk_connsys *conn);
++#else
++static inline struct mtk_connsys *mtk_connsys_get(struct device *dev)
++{
++	return ERR_PTR(-ENODEV);
++}
++
++static inline void mtk_connsys_put(struct mtk_connsys *conn)
++{
++}
++
++static inline void __iomem *mtk_connsys_regs(struct mtk_connsys *conn)
++{
++	return NULL;
++}
++
++static inline int mtk_connsys_emi_write(struct mtk_connsys *conn, u32 addr,
++					const void *data, size_t len)
++{
++	return -ENODEV;
++}
++
++static inline size_t mtk_connsys_wifi_nvram(struct mtk_connsys *conn,
++					    void *buf, size_t len)
++{
++	return 0;
++}
++
++static inline int mtk_connsys_func_on(struct mtk_connsys *conn,
++				      enum mtk_connsys_func func,
++				      mtk_connsys_rx_t rx, void *priv)
++{
++	return -ENODEV;
++}
++
++static inline void mtk_connsys_func_off(struct mtk_connsys *conn,
++					enum mtk_connsys_func func)
++{
++}
++
++static inline int mtk_connsys_send(struct mtk_connsys *conn,
++				   enum mtk_connsys_func func,
++				   const void *data, size_t len)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_connsys_wifi_restart(struct mtk_connsys *conn,
++					   struct device *dev)
++{
++	return -ENODEV;
++}
++
++static inline void mtk_connsys_wifi_keep(struct mtk_connsys *conn,
++					 struct device *dev, bool keep)
++{
++}
++
++static inline bool mtk_connsys_powered_asleep(struct mtk_connsys *conn)
++{
++	return false;
++}
++#endif
++
++#endif /* __SOC_MEDIATEK_MTK_CONNSYS_H */
+-- 
+2.53.0
+

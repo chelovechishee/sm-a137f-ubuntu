@@ -1,0 +1,326 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-user-dirs: the person's folders (Pictures, Documents, Downloads ...)
+# follow a change of the language, with everything in them.
+#
+# The folders' names are in the language of the first session
+# (xdg-user-dirs-update: ~/.config/user-dirs.dirs, the language in
+# ~/.config/user-dirs.locale). After a switch of the language GNOME's
+# xdg-user-dirs-gtk-update offers to "update the names": it makes NEW,
+# EMPTY folders, points user-dirs.dirs at them and leaves the files in the
+# old ones (its own dialog says "existing content will not be moved"). The
+# photos, the documents and the downloads seem gone; the camera, the
+# screenshots and the browser write into the new folders from then on.
+#
+# Here (a13-user-dirs.service, with each session, before
+# xdg-user-dirs-update and that dialog): when the session's language is
+# not the folders' language, each folder that gets a new name is RENAMED
+# (one rename: every file, folder and mount inside stays as it was, only
+# the path changes), then user-dirs.dirs points at it and user-dirs.locale
+# records the language, so the dialog has nothing to offer. Nothing asks:
+# the folders simply follow the language, as the rest of the phone does.
+#   - The new name taken already: an empty folder there is removed first
+#     (an earlier "update the names" made it); a folder with files gets the
+#     old one's entries whose names are free in it, the rest stay in the
+#     old folder (nothing is ever overwritten), and the old folder stays
+#     while anything is left in it. A file or a link of that name: the
+#     folder keeps its old name.
+#   - A mount point in a folder (WhatsApp's photos, a13-waydroid-received)
+#     moves with its folder; only when files are merged one by one it stays
+#     where it is, and its own service puts it where the folder now is.
+#   - GNOME's Screenshots and Screencasts folders (inside Pictures and
+#     Videos, named in the language) follow too.
+#   - The bookmarks of Files and of the file chooser
+#     (~/.config/gtk-3.0/bookmarks) that pointed into a renamed folder point
+#     into its new place.
+#   - The session's language is checked against the one AccountsService
+#     gives the person (the one GDM starts the session in): while the two
+#     differ (the session's environment not set yet), nothing is done.
+#
+# Logs folder types and counts, never file names.
+import gettext
+import json
+import locale
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+HOME = os.path.realpath(os.environ.get('HOME') or pwd.getpwuid(os.getuid()).pw_dir)
+CONFIG = os.environ.get('XDG_CONFIG_HOME') or os.path.join(HOME, '.config')
+DIRS = os.path.join(CONFIG, 'user-dirs.dirs')
+LOCALE_FILE = os.path.join(CONFIG, 'user-dirs.locale')
+BOOKMARKS = os.path.join(CONFIG, 'gtk-3.0', 'bookmarks')
+LOCALE_DIRS = ('/usr/share/locale-langpack', '/usr/share/locale')
+# GNOME Shell's folders for screenshots and screencasts: (the XDG folder,
+# the English name, gettext domain)
+SHELL_FOLDERS = (('PICTURES', 'Screenshots', 'gnome-shell'),
+                 ('VIDEOS', 'Screencasts', 'gnome-shell'))
+
+
+def say(text):
+    print(f'a13-user-dirs: {text}', flush=True)
+
+
+def session_locale():
+    """The language of messages, as xdg-user-dirs takes it: setlocale's
+    name without the encoding (ru_RU.UTF-8 -> ru_RU; C when unset or not
+    installed)."""
+    try:
+        name = locale.setlocale(locale.LC_MESSAGES, '')
+    except locale.Error:
+        name = 'C'
+    return re.sub(r'\.[^@]*', '', name or 'C')
+
+
+def accounts_locale():
+    """The person's language as AccountsService keeps it ('' when unset or
+    unknown), without the encoding."""
+    try:
+        path = subprocess.run(
+            ['gdbus', 'call', '--system', '--dest', 'org.freedesktop.Accounts',
+             '--object-path', '/org/freedesktop/Accounts', '--method',
+             'org.freedesktop.Accounts.FindUserById', str(os.getuid())],
+            capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"objectpath '([^']+)'", path)
+        if not m:
+            return ''
+        out = subprocess.run(
+            ['gdbus', 'call', '--system', '--dest', 'org.freedesktop.Accounts',
+             '--object-path', m.group(1), '--method', 'org.freedesktop.DBus.Properties.Get',
+             'org.freedesktop.Accounts.User', 'Language'],
+            capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"<'([^']*)'>", out)
+        return re.sub(r'\.[^@]*', '', m.group(1)) if m else ''
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def parse_dirs(path):
+    """{TYPE: absolute path} of a user-dirs.dirs file."""
+    out = {}
+    try:
+        with open(path, encoding='utf-8', errors='surrogateescape') as f:
+            for line in f:
+                m = re.match(r'\s*XDG_(\w+)_DIR="(.*)"\s*$', line)
+                if not m:
+                    continue
+                value = m.group(2).replace('\\"', '"')
+                if value.startswith('$HOME'):
+                    value = HOME + value[5:]
+                elif not value.startswith('/'):
+                    continue
+                out[m.group(1)] = os.path.normpath(value)
+    except OSError:
+        pass
+    return out
+
+
+def wanted_dirs():
+    """The folders xdg-user-dirs would name in the session's language, from
+    its own dry run (it writes nothing of the person's then)."""
+    fd, tmp = tempfile.mkstemp(prefix='a13-user-dirs.', dir=os.environ.get('XDG_RUNTIME_DIR'))
+    os.close(fd)
+    try:
+        subprocess.run(['xdg-user-dirs-update', '--force', '--dummy-output', tmp],
+                       capture_output=True, timeout=30, check=True)
+        return parse_dirs(tmp)
+    finally:
+        os.unlink(tmp)
+
+
+def is_dir(path):
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def in_home(path):
+    return path.startswith(HOME + '/') and '/' not in path[len(HOME) + 1:]
+
+
+def move_folder(old, new):
+    """old's contents to new. Returns (the folder to use: new or old, the
+    entries left in old)."""
+    if not is_dir(old):
+        # gone (the person removed it) or not a folder: left to xdg-user-dirs
+        return old, 0
+    if not os.path.lexists(new):
+        os.rename(old, new)
+        return new, 0
+    if not is_dir(new):
+        return old, 0
+    try:
+        # an empty folder an earlier "update the names" made
+        os.rmdir(new)
+        os.rename(old, new)
+        return new, 0
+    except OSError:
+        pass
+    left = 0
+    for entry in os.listdir(old):
+        target = os.path.join(new, entry)
+        if os.path.lexists(target):
+            left += 1
+            continue
+        try:
+            os.rename(os.path.join(old, entry), target)
+        except OSError:
+            # a mount point (EBUSY): its service moves it
+            left += 1
+    if not left:
+        try:
+            os.rmdir(old)
+        except OSError:
+            left = 1
+    return new, left
+
+
+def translated(domain, text, loc):
+    if loc in ('C', 'POSIX', ''):
+        return text
+    langs = [loc, loc.split('@')[0], loc.split('_')[0]]
+    for d in LOCALE_DIRS:
+        try:
+            return gettext.translation(domain, d, languages=langs).gettext(text)
+        except OSError:
+            continue
+    return text
+
+
+def to_uri(path):
+    return 'file://' + urllib.parse.quote(path, safe="/!$&'()*+,:=@~-._")
+
+
+def from_uri(uri):
+    if not uri.startswith('file://'):
+        return None
+    return urllib.parse.unquote(uri[7:], errors='surrogateescape')
+
+
+def repoint_bookmarks(moved):
+    """Bookmarks into an old folder point into its new place."""
+    try:
+        with open(BOOKMARKS, encoding='utf-8', errors='surrogateescape') as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return 0
+    changed = 0
+    out = []
+    # the most specific first (a subfolder that moved on its own)
+    moved = sorted(moved, key=lambda m: -len(m[0]))
+    for line in lines:
+        uri, sep, label = line.partition(' ')
+        path = from_uri(uri)
+        if path:
+            for old, new in moved:
+                if path == old or path.startswith(old + '/'):
+                    line = to_uri(new + path[len(old):]) + sep + label
+                    changed += 1
+                    break
+        out.append(line)
+    if changed:
+        tmp = BOOKMARKS + '.a13-tmp'
+        with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
+            f.write('\n'.join(out) + '\n')
+        os.replace(tmp, BOOKMARKS)
+    return changed
+
+
+def write_locale(loc):
+    tmp = LOCALE_FILE + '.a13-tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(loc)
+    os.replace(tmp, LOCALE_FILE)
+
+
+def main():
+    if sys.argv[1:] not in ([], ['--dry-run']):
+        sys.exit('usage: a13-user-dirs [--dry-run]')
+    dry = sys.argv[1:] == ['--dry-run']
+    try:
+        with open(LOCALE_FILE, encoding='utf-8') as f:
+            old_loc = f.read().strip()
+    except FileNotFoundError:
+        # the first session: xdg-user-dirs-update makes the folders
+        return
+    new_loc = session_locale()
+    if not old_loc or old_loc == new_loc:
+        return
+    acc = accounts_locale()
+    if acc and acc != new_loc:
+        say(f'the session says {new_loc}, AccountsService {acc}: folders left as they are')
+        return
+    if not os.path.isfile(DIRS):
+        return
+    # as xdg-user-dirs-gtk: a language without names for the folders
+    # (its translations not installed yet) changes nothing, and is not
+    # recorded, so the names follow once they are there
+    if not (new_loc in ('C', 'POSIX') or new_loc.startswith('en_US')) and \
+            translated('xdg-user-dirs', 'Desktop', new_loc) == 'Desktop':
+        say(f'no folder names for {new_loc}: folders left as they are')
+        return
+    have = parse_dirs(DIRS)
+    want = wanted_dirs()
+    plan = [(t, have[t], want[t]) for t in sorted(want)
+            if t in have and have[t] != want[t]
+            and in_home(have[t]) and in_home(want[t])]
+    if dry:
+        print(json.dumps({'from': old_loc, 'to': new_loc,
+                          'folders': {t: [os.path.basename(o), os.path.basename(n)]
+                                      for t, o, n in plan}}, ensure_ascii=False))
+        return
+    moved, kept, left_total = [], [], 0
+    for t, old, new in plan:
+        try:
+            use, left = move_folder(old, new)
+        except OSError as e:
+            say(f'{t}: {e.strerror}: keeps its name')
+            kept.append(t)
+            continue
+        left_total += left
+        if use == old:
+            kept.append(t)
+            continue
+        if left:
+            say(f'{t}: {left} entries of the old folder had names taken in the new one: '
+                'they stay in the old folder')
+        try:
+            subprocess.run(['xdg-user-dirs-update', '--set', t, use], check=True,
+                           capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            # user-dirs.dirs still names the old folder: back to it
+            if not left:
+                try:
+                    os.rename(use, old)
+                    say(f'{t}: user-dirs.dirs not written: keeps its name')
+                    kept.append(t)
+                    continue
+                except OSError:
+                    pass
+            say(f'{t}: user-dirs.dirs not written')
+            kept.append(t)
+            continue
+        moved.append((old, use))
+        # GNOME Shell's subfolders, named in the language
+        for xdg, name, domain in SHELL_FOLDERS:
+            if xdg != t:
+                continue
+            a, b = translated(domain, name, old_loc), translated(domain, name, new_loc)
+            if a != b and '/' not in a + b:
+                try:
+                    sub, _ = move_folder(os.path.join(use, a), os.path.join(use, b))
+                    if sub == os.path.join(use, b) and os.path.isdir(sub):
+                        moved.append((os.path.join(old, a), sub))
+                except OSError as e:
+                    say(f'{t}: {name}: {e.strerror}')
+    marks = repoint_bookmarks(moved)
+    write_locale(new_loc)
+    say(f'{old_loc} -> {new_loc}: {len(moved)} folder(s) renamed with their contents'
+        + (f', {len(kept)} kept their names' if kept else '')
+        + (f', {marks} bookmark(s) moved' if marks else ''))
+
+
+if __name__ == '__main__':
+    main()

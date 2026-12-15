@@ -1,0 +1,120 @@
+From 86a32d30111670bfe43688735ce835e7910922f3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:34 +0000
+Subject: [PATCH 38/84] drm/panfrost: optionally unprepare the clocks in
+ runtime suspend
+
+GPU_PM_RT disables the clocks in runtime suspend but keeps them
+prepared. With GPU_PM_RT_UNPREPARE they are unprepared too: a clock from
+a controller that itself needs runtime PM (and sits in a power domain)
+stays prepared otherwise, and the controller and its domain with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/panfrost/panfrost_device.c | 46 +++++++++++++++++++++-
+ drivers/gpu/drm/panfrost/panfrost_device.h |  6 ++-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
+index d0a23c51b..941d67f5a 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c
+@@ -428,15 +428,53 @@ void panfrost_device_reset(struct panfrost_device *pfdev, bool enable_job_int)
+ 		panfrost_jm_enable_interrupts(pfdev);
+ }
+ 
++static int panfrost_clks_prepare(struct panfrost_device *pfdev)
++{
++	int ret;
++
++	ret = clk_prepare(pfdev->clock);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare(pfdev->bus_clock);
++	if (ret)
++		goto err_bus_clk;
++
++	ret = clk_prepare(pfdev->bus_ace_clock);
++	if (ret)
++		goto err_bus_ace_clk;
++
++	return 0;
++
++err_bus_ace_clk:
++	clk_unprepare(pfdev->bus_clock);
++err_bus_clk:
++	clk_unprepare(pfdev->clock);
++	return ret;
++}
++
++static void panfrost_clks_unprepare(struct panfrost_device *pfdev)
++{
++	clk_unprepare(pfdev->bus_ace_clock);
++	clk_unprepare(pfdev->bus_clock);
++	clk_unprepare(pfdev->clock);
++}
++
+ static int panfrost_device_runtime_resume(struct device *dev)
+ {
+ 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_UNPREPARE)) {
++		ret = panfrost_clks_prepare(pfdev);
++		if (ret)
++			return ret;
++	}
++
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+ 		ret = reset_control_deassert(pfdev->rstc);
+ 		if (ret)
+-			return ret;
++			goto err_reset;
+ 
+ 		ret = clk_enable(pfdev->clock);
+ 		if (ret)
+@@ -465,6 +503,9 @@ static int panfrost_device_runtime_resume(struct device *dev)
+ err_clk:
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+ 		reset_control_assert(pfdev->rstc);
++err_reset:
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_UNPREPARE))
++		panfrost_clks_unprepare(pfdev);
+ 	return ret;
+ }
+ 
+@@ -488,6 +529,9 @@ static int panfrost_device_runtime_suspend(struct device *dev)
+ 		reset_control_assert(pfdev->rstc);
+ 	}
+ 
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_UNPREPARE))
++		panfrost_clks_unprepare(pfdev);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+index 1fe1554f2..7d5bc72e6 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -43,11 +43,15 @@ enum panfrost_drv_comp_bits {
+  * @GPU_PM_VREG_OFF: Allow turning off regulators during system suspend
+  * @GPU_PM_RT: Allow disabling clocks and asserting the reset control during
+  *  system runtime suspend
++ * @GPU_PM_RT_UNPREPARE: With GPU_PM_RT, also unprepare the clocks during
++ *  runtime suspend, so that a clock controller which needs runtime PM (and
++ *  the power domain it sits in) can suspend too
+  */
+ enum panfrost_gpu_pm {
+ 	GPU_PM_CLK_DIS,
+ 	GPU_PM_VREG_OFF,
+-	GPU_PM_RT
++	GPU_PM_RT,
++	GPU_PM_RT_UNPREPARE,
+ };
+ 
+ /**
+-- 
+2.53.0
+

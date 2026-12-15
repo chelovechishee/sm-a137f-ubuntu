@@ -1,0 +1,104 @@
+Description: drives: MMC names and SD cards
+ An mmcblk device was always "eMMC" with no model (MMC and SD cards have
+ device/name, not device/model). The model now falls back to device/name,
+ and an SD card (device/type "SD") is flash storage, not eMMC.
+Author: SM-T510 and SM-A137F ports
+Forwarded: no
+Last-Update: 2026-12-14
+---
+ src/utils/drive.rs | 64 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/src/utils/drive.rs b/src/utils/drive.rs
+index f2322d2..42c4408 100644
+--- a/src/utils/drive.rs
++++ b/src/utils/drive.rs
+@@ -246,7 +246,7 @@ impl Drive {
+         if self.block_device.starts_with("nvme") {
+             Ok(DriveType::Nvme)
+         } else if self.block_device.starts_with("mmc") {
+-            Ok(DriveType::Emmc)
++            Ok(Self::mmc_drive_type(&self.sysfs_path))
+         } else if self.block_device.starts_with("fd") {
+             Ok(DriveType::Floppy)
+         } else if self.block_device.starts_with("sr") {
+@@ -276,6 +276,16 @@ impl Drive {
+         }
+     }
+ 
++    /// eMMC chips and SD cards both are mmcblk devices: the card's type (device/type: "MMC", "SD", "SDIO") tells
++    /// them apart. An SD card is flash storage like a USB stick; the hardware partitions of an eMMC chip
++    /// (mmcblkXbootY) have no type file of their own and stay eMMC.
++    fn mmc_drive_type(sysfs_path: &Path) -> DriveType {
++        match read_parsed::<String>(sysfs_path.join("device/type")).as_deref() {
++            Ok("SD") => DriveType::Flash,
++            _ => DriveType::Emmc,
++        }
++    }
++
+     /// Returns, whether the drive is removable
+     ///
+     /// # Errors
+@@ -320,6 +330,13 @@ impl Drive {
+     /// reading or parsing
+     pub fn model(&self) -> Result<String> {
+         read_parsed(self.sysfs_path.join("device/model"))
++            // MMC and SD cards have their product name in "name" instead
++            .or_else(|_| {
++                read_parsed::<String>(self.sysfs_path.join("device/name"))
++                    .ok()
++                    .filter(|name| !name.trim().is_empty())
++                    .context("no name")
++            })
+             .context("unable to parse model sysfs file")
+     }
+ 
+@@ -475,3 +492,48 @@ impl Drive {
+         ThemedIcon::new("unknown-drive-type-symbolic").into()
+     }
+ }
++
++#[cfg(test)]
++mod test {
++    use super::{Drive, DriveType};
++    use std::fs;
++
++    #[test]
++    fn mmc_drives() {
++        let root = std::env::temp_dir().join(format!("resources-test-mmc-{}", std::process::id()));
++        // the tablet: eMMC, its boot partitions (the device of the eMMC, no type file) and an SD card
++        let emmc = root.join("mmc0/mmc0:0001");
++        let sd = root.join("mmc1/mmc1:aaaa");
++        fs::create_dir_all(&emmc).unwrap();
++        fs::create_dir_all(&sd).unwrap();
++        fs::write(emmc.join("type"), "MMC\n").unwrap();
++        fs::write(emmc.join("name"), "BJTD4R\n").unwrap();
++        fs::write(sd.join("type"), "SD\n").unwrap();
++        fs::write(sd.join("name"), "SL08G\n").unwrap();
++
++        let block = root.join("block");
++        for (name, device) in [
++            ("mmcblk0", &emmc),
++            ("mmcblk1", &sd),
++            ("mmcblk0boot0", &root.join("mmc0/mmc0:0001/block/mmcblk0")),
++        ] {
++            fs::create_dir_all(block.join(name)).unwrap();
++            fs::create_dir_all(device).unwrap();
++            std::os::unix::fs::symlink(device, block.join(name).join("device")).unwrap();
++        }
++
++        let drive = Drive::from_sysfs(block.join("mmcblk0"));
++        assert_eq!(drive.drive_type, DriveType::Emmc);
++        assert_eq!(drive.model.as_deref(), Some("BJTD4R"));
++
++        let drive = Drive::from_sysfs(block.join("mmcblk1"));
++        assert_eq!(drive.drive_type, DriveType::Flash);
++        assert_eq!(drive.model.as_deref(), Some("SL08G"));
++
++        let drive = Drive::from_sysfs(block.join("mmcblk0boot0"));
++        assert_eq!(drive.drive_type, DriveType::Emmc);
++        assert_eq!(drive.model, None);
++
++        fs::remove_dir_all(root).unwrap();
++    }
++}

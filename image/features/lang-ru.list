@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "lang-ru" of the release image: one package a13-feature-lang-ru of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-lang-ru), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# Russian: Ubuntu's language packs, the spelling and hyphenation, and our
+# translations (the a13-phone extension's ru .mo, the +a13 Settings
+# panels', Compass's), ~60-80 MB. Not the first run's: it is in the image
+# (image/locale-release), so the first run speaks Russian before this is in. The first run asks for it
+# when Russian is chosen (a13-lang-pack installs it once online). The
+# keyboard's Russian layout needs nothing more.
+language-pack-ru
+language-pack-gnome-ru
+hunspell-ru
+hyphen-ru
+# with the feature office also: libreoffice-l10n-ru libreoffice-help-ru mythes-ru
+# Later: the keyboard's Russian word list and the assistant's Russian facts.
+# No model: the owner's fine-tuned model never ships.

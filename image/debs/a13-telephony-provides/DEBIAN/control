@@ -1,0 +1,17 @@
+Package: a13-telephony-provides
+Version: 1.0
+Section: misc
+Priority: optional
+Architecture: all
+Maintainer: SM-A137F port <root@localhost>
+Provides: modemmanager, callaudiod
+Conflicts: modemmanager, callaudiod
+Replaces: modemmanager, callaudiod
+Description: ModemManager and callaudiod, as the SM-A137F port provides them
+ The port's own services take the D-Bus names of ModemManager
+ (org.freedesktop.ModemManager1: a13-mm, over a13-ril) and of callaudiod
+ (org.mobian_project.CallAudio: a13-callaudio), so that GNOME Calls and
+ Chatty work with the phone's modem. This empty package satisfies their
+ dependencies on the real services and keeps those away: ModemManager
+ would probe the CCCI ports with AT commands, and both would clash with
+ the names.

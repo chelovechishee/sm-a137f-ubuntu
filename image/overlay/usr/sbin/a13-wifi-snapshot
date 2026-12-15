@@ -1,0 +1,136 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-wifi-snapshot: the Wi-Fi's state in one file, for when wlan0 is
+# connected but traffic does not go (run by a13-wifi-watchdog before it acts,
+# or by hand: sudo a13-wifi-snapshot [--out FILE] [--why TEXT] [--log-group]).
+#
+# Reads only, every command under a time limit, about 25 s in all. It sends
+# three broadcast pings into the LAN between two reads of the driver's RX
+# counters (the AP sends a broadcast back into the BSS, so on a healthy link
+# the broadcast counter grows by them) and listens 10 s for ARP on wlan0.
+# --log-group also clears the driver's TX/RX counters after reading them,
+# so that the next 4 group frames are logged with their descriptors (the
+# kernel log is read 10 s later): a write to debugfs, off by default.
+set -u
+IF=${WIFI_IF:-wlan0}
+OUT=
+WHY=
+LOGGROUP=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--out) OUT=$2; shift ;;
+	--why) WHY=$2; shift ;;
+	--log-group) LOGGROUP=1 ;;
+	*) echo "usage: a13-wifi-snapshot [--out FILE] [--why TEXT] [--log-group]" >&2; exit 2 ;;
+	esac
+	shift
+done
+[ "$(id -u)" = 0 ] || { echo "a13-wifi-snapshot: needs root" >&2; exit 1; }
+if [ -n "$OUT" ]; then
+	umask 077
+	exec > "$OUT" 2>&1
+fi
+
+t() { timeout -k 2 "$@"; }
+sec() { printf '\n==== %s\n' "$*"; }
+
+PHY=$(cat /sys/class/net/$IF/phy80211/name 2>/dev/null)
+MT=/sys/kernel/debug/ieee80211/$PHY/mt76
+GW=$(ip -4 route show default dev $IF 2>/dev/null | awk '/via/ {print $3; exit}')
+BC=$(ip -4 addr show dev $IF 2>/dev/null | awk '/ brd / {print $4; exit}')
+
+sec "a13-wifi-snapshot $(date -Is) uptime $(cut -d' ' -f1 /proc/uptime) s; kernel $(uname -r)"
+[ -n "$WHY" ] && echo "why: $WHY"
+echo "interface $IF, $PHY, gateway ${GW:-none}, broadcast ${BC:-none}"
+
+sec NetworkManager
+t 8 nmcli -t general
+t 8 nmcli -t radio
+t 8 nmcli -f GENERAL,WIFI-PROPERTIES,IP4,DHCP4 device show $IF
+t 8 nmcli -t -f NAME,UUID,DEVICE,ACTIVE connection show --active
+
+sec wpa_supplicant
+t 5 wpa_cli -i $IF status 2>&1 | grep -v -E '^(psk|passphrase)='
+t 5 wpa_cli -i $IF signal_poll
+
+sec "iw: link, station, power save"
+t 5 iw dev $IF link | grep -v -E 'SSID'
+t 5 iw dev $IF station dump
+t 5 iw dev $IF get power_save
+
+sec "addresses, routes, neighbours"
+t 5 ip -s -s link show dev $IF
+t 5 ip -4 addr show dev $IF
+t 5 ip -4 route show table all | grep -v -E '^(local|broadcast) '
+t 5 ip rule
+t 5 ip -s neigh show dev $IF
+for k in rp_filter arp_ignore arp_announce arp_filter arp_accept; do
+	printf '%s: all %s, %s %s\n' $k \
+		"$(cat /proc/sys/net/ipv4/conf/all/$k 2>/dev/null)" $IF \
+		"$(cat /proc/sys/net/ipv4/conf/$IF/$k 2>/dev/null)"
+done
+cat /proc/net/stat/arp_cache 2>/dev/null
+grep -E '^(Ip|Icmp|Udp):' /proc/net/snmp 2>/dev/null
+
+sec "driver: module parameters"
+for p in /sys/module/mt76*/parameters/mt6768_*; do
+	[ -r "$p" ] && echo "${p##*/} $(cat "$p")"
+done
+
+if [ -d "$MT" ]; then
+	sec "driver: data path (mt6768_dp)"
+	t 5 cat $MT/mt6768_dp
+	sec "driver: RX path, first read (mt6768_rxpath)"
+	t 5 cat $MT/mt6768_rxpath
+	sec "broadcast pings (3) and ping of the gateway"
+	[ -n "$BC" ] && t 8 ping -n -q -b -c 3 -i 0.5 -W 1 -I $IF "$BC" 2>&1
+	[ -n "$GW" ] && t 8 ping -n -q -c 3 -i 0.5 -W 1 -I $IF "$GW" 2>&1
+	sleep 1
+	sec "driver: RX path, second read"
+	t 5 cat $MT/mt6768_rxpath
+	sec "driver: TX (mt6768_tx), RX (mt6768_rx), queues"
+	t 5 cat $MT/mt6768_tx
+	t 5 cat $MT/mt6768_rx
+	for f in xmit-queues ampdu_stat queues rx-queues; do
+		[ -r $MT/$f ] && { echo "-- $f"; t 5 cat $MT/$f; }
+	done
+else
+	sec "no driver debugfs ($MT)"
+fi
+
+sec "ARP seen on $IF for 10 s (received; ours sent are marked)"
+t 15 python3 -I - "$IF" <<'EOF'
+import select, socket, struct, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+s.bind((sys.argv[1], 0x0806))
+end = time.monotonic() + 10
+kinds = {0: 'to us', 1: 'broadcast', 2: 'multicast', 3: 'to another host', 4: 'SENT'}
+n = 0
+while True:
+    left = end - time.monotonic()
+    if left <= 0 or not select.select([s], [], [], left)[0]:
+        break
+    data, addr = s.recvfrom(128)
+    if len(data) < 42:
+        continue
+    op, spa, tpa = struct.unpack('!6xH6x4s6x4s', data[14:42])
+    n += 1
+    print('%4.1f s %-15s %-7s from %s for %s' % (10 - left,
+          kinds.get(addr[2], addr[2]), {1: 'request', 2: 'reply'}.get(op, op),
+          socket.inet_ntoa(spa), socket.inet_ntoa(tpa)))
+print('%d ARP frames' % n)
+EOF
+
+if [ "$LOGGROUP" = 1 ] && [ -w $MT/mt6768_rxpath ]; then
+	sec "next group frames (counters cleared, kernel log after 10 s)"
+	echo 1 > $MT/mt6768_rxpath
+	[ -n "$BC" ] && t 8 ping -n -q -b -c 3 -i 0.5 -W 1 -I $IF "$BC" >/dev/null 2>&1
+	sleep 8
+	t 5 journalctl -k -q --since "-15 s" -o short-precise | grep -E 'RX path' | tail -20
+fi
+
+sec "kernel log, 30 min (Wi-Fi)"
+t 10 journalctl -k -q --since "-30 min" -o short-precise | grep -E 'mt6768-wmac|wlan0|mt76|cfg80211|ieee80211|connsys' | tail -80
+sec "NetworkManager and wpa_supplicant, 30 min"
+t 10 journalctl -q --since "-30 min" -o short-precise -u NetworkManager -u wpa_supplicant | tail -60
+exit 0

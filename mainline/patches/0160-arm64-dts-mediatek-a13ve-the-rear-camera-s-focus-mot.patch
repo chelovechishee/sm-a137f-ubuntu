@@ -1,0 +1,85 @@
+From a83290afeebf3fa7a52d18b7bd01e5655d6f9b8b Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 19:14:18 +0000
+Subject: [PATCH 160/174] arm64: dts: mediatek: a13ve: the rear camera's focus
+ motor
+
+I2C1 (GPIO81 SDA1, GPIO84 SCL1, 400 kHz) with the rear module's FP5529
+at 0x0c (0x18 as Samsung writes the address) on VLDO28, the motor's
+supply, and the S5KJN1's lens-focus pointing at it, so the lens becomes
+the sensor's ancillary entity in the camera's media graph. The module's
+calibration EEPROM at 0x50 is left out.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/lens/mtk/main/common/fp5529af/FP5529AF.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 32 +++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 4b0433e42..d77781f92 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -523,8 +523,8 @@ cam_main_i2c: i2c-cam-main {
+ 		 * MCLK0 (GPIO99) from camtg_sel at 26 MHz, as Samsung runs it,
+ 		 * at its 8 mA drive; reset GPIO102. Its supplies as Samsung's
+ 		 * camera power table has them, the focus motor's (VLDO28)
+-		 * among them, which the sensor's power-up includes. The motor
+-		 * itself (on I2C1) is left out. Its link goes to CSI2.
++		 * among them, which the sensor's power-up includes. Its lens
++		 * moves by the motor on I2C1. Its link goes to CSI2.
+ 		 */
+ 		camera@2d {
+ 			compatible = "samsung,s5kjn1";
+@@ -536,6 +536,7 @@ camera@2d {
+ 			assigned-clock-parents = <&clk26m>;
+ 			reset-gpios = <&pio 102 GPIO_ACTIVE_LOW>;
+ 			afvdd-supply = <&mt6358_vldo28_reg>;
++			lens-focus = <&cam_main_vcm>;
+ 			vdda-supply = <&cam_main_avdd>;
+ 			vddd-supply = <&cam_main_dvdd>;
+ 			vddio-supply = <&cam_dovdd>;
+@@ -760,6 +761,25 @@ &i2c0 {
+ 	status = "okay";
+ };
+ 
++/*
++ * The rear camera module's bus: its focus motor's driver, a Fitipower
++ * FP5529 (Samsung's lens table pairs the S5KJN1 with it), at 0x0c (0x18
++ * as Samsung writes the address), on the motor's own supply. The module's
++ * calibration EEPROM at 0x50 is left out.
++ */
++&i2c1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c1_pins>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	cam_main_vcm: camera-lens@c {
++		compatible = "fitipower,fp5529";
++		reg = <0x0c>;
++		vdd-supply = <&mt6358_vldo28_reg>;
++	};
++};
++
+ /* the LCD's backlight and bias supplies */
+ &i2c2 {
+ 	pinctrl-names = "default";
+@@ -1293,6 +1313,14 @@ pins-bus {
+ 		};
+ 	};
+ 
++	i2c1_pins: i2c1-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO81__FUNC_SDA1>,
++				 <PINMUX_GPIO84__FUNC_SCL1>;
++			bias-pull-up;
++		};
++	};
++
+ 	i2c2_pins: i2c2-pins {
+ 		pins-bus {
+ 			pinmux = <PINMUX_GPIO103__FUNC_SCL2>,
+-- 
+2.53.0
+

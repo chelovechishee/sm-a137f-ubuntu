@@ -1,0 +1,19 @@
+# The modem, on either kernel: a13-mdinit starts MD1 and serves its file
+# system (the NVRAM working copy in /var/lib/a13-md) for as long as the MD
+# runs. Never under a timeout or a restart: killing a13-mdinit kills the
+# FS server, and a second MD start in one boot is untested.
+[Unit]
+Description=The modem: started and its NVRAM served by a13-mdinit
+Requires=a13-vendor.service nvdata.mount
+After=a13-vendor.service nvdata.mount local-fs.target
+ConditionPathExists=/dev/ccci_fs
+
+[Service]
+# the one-time NVRAM working copy (from nvdata, protect1/2, nvcfg)
+ExecStartPre=/usr/sbin/a13-modem-seed
+ExecStart=/usr/bin/a13-mdinit -r /var/lib/a13-md
+Restart=no
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

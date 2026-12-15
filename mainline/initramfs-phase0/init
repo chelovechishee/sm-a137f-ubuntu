@@ -1,0 +1,35 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SM-A137F mainline, stage 0: report what came up, touch nothing, then
+# restart into Samsung's kernel (a plain restart boots the boot partition).
+# Output goes to /dev/kmsg: the screen (fbcon) and the ramoops console both
+# take it from there, and Samsung's kernel shows that console afterwards as
+# /sys/fs/pstore/console-ramoops-0.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+exec >/dev/kmsg 2>&1
+
+say() { echo "A13: $*"; }
+
+say "=== mainline stage 0: $(uname -r) ==="
+say "cmdline: $(cat /proc/cmdline)"
+say "cpus online: $(cat /sys/devices/system/cpu/online)"
+say "watchdog: $(cat /sys/class/watchdog/watchdog0/identity 2>/dev/null) $(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)"
+say "mem: $(grep MemTotal /proc/meminfo)"
+for d in /sys/bus/platform/devices/*; do
+	[ -e "$d/driver" ] || continue
+	echo "${d##*/}=$(basename "$(readlink "$d/driver")")"
+done | tr '\n' ' ' | sed 's/^/A13: bound: /'
+echo
+mkdir -p /pstore
+mount -t pstore pstore /pstore 2>/dev/null && say "pstore: $(ls /pstore | tr '\n' ' ')"
+
+for t in 90 60 30; do
+	say "restart into Samsung's kernel in $t s"
+	sleep 30
+done
+say "=== stage 0 done: restart ==="
+sync
+reboot -f

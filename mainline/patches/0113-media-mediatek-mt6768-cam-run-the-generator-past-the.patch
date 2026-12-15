@@ -1,0 +1,186 @@
+From 48907818449d430e741bbe5631f707596944b84f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 22:30:00 +0000
+Subject: [PATCH 113/131] media: mediatek: mt6768-cam: run the generator past
+ the TG's window, RAW8 as the default
+
+From the test-pattern generator, CAMSV finished frames only where its
+DMA took fewer lines than the frame the TG saw. With the generator's
+frame, the TG's window and the DMA's lines all the same height, the TG
+stalled in its first frame (no byte written, the packer never busy) or
+the DMA wrote every line but the frame's last 64 bytes and never
+finished one (error status 0x8280), whatever the lengths of the three
+lines: a generator line longer than the window, a window longer than
+the DMA's line, a DMA line up to 64 bytes short, 255 blank pixels after
+each line, none of it helped. Two runs were clean, at RAW8 and RAW14:
+the generator 1440 lines tall with the TG's window and the DMA at 720
+(254 frames a second, every frame done in an interrupt of its own before
+the next frame starts, no error), and the DMA one line short of a
+720-line window (only one frame in two finished, at the next frame's
+start). The vendor's own test harness
+runs the generator at 7936x4000 and crops it with the TG.
+
+So run the generator 8 lines taller than the format, the TG's window
+and the DMA at the format's size: the line after the window is the
+event the DMA needs, and 8 lines give it time to close the frame
+before the next starts, for 1% of the frame rate. The lines keep the
+format's width: a longer line, in the generator or in the TG's window,
+did not help. The tpg_pad parameter (on by default, read at stream
+start) turns the extra lines off.
+
+Whether a sensor's vertical blanking does what the generator's extra
+lines do is not known (the generator's own blank lines did not); a
+TODO marks where the sensor path may need the same.
+
+With RAW8 running, make it the default again: V4L2_PIX_FMT_SGRBG8 is
+read by any userspace, where the 14-bit bit stream needs its own
+unpacking, and it takes 8/14 of the memory bandwidth.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 65 ++++++++++++++-----
+ 1 file changed, 48 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 9f4dfa057..5270e00bd 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -8,12 +8,20 @@
+  * the mux, CAMSV's timing generator (TG), its packer, its DMA, its interrupt
+  * and the buffer handling before any sensor is involved.
+  *
+- * CAMSV's packer writes pixels as a little-endian bit stream, not in the
+- * MIPI order: RAW14 as V4L2_PIX_FMT_MTISP_SGRBG14, RAW10 as
+- * V4L2_PIX_FMT_MTISP_SGRBG10, RAW8 as bytes. From the test-pattern
+- * generator only the 14-bit mode has run so far: with the vendor's
+- * settings for 8 and 10 bits the TG stalls at the first line and the DMA
+- * writes nothing (why is not known yet), so RAW14 is the default.
++ * CAMSV's packer writes RAW8 as bytes (V4L2_PIX_FMT_SGRBG8, the default:
++ * any userspace reads it), and wider pixels as a little-endian bit stream,
++ * not in the MIPI order: RAW14 as V4L2_PIX_FMT_MTISP_SGRBG14, RAW10 as
++ * V4L2_PIX_FMT_MTISP_SGRBG10.
++ *
++ * The DMA must not take the last line of the frame the TG sees. With the
++ * generator's frame, the TG's window and the DMA's lines all the same
++ * height, the TG stalls in its first frame (nothing written) or the DMA
++ * holds back the frame's last 64 bytes and never finishes one, at any
++ * line length and with the generator's own blank lines and pixels in
++ * place. With the generator taller than the TG's window (as the vendor's
++ * test harness runs it: 7936x4000, cropped by the TG) every frame
++ * finishes, at every depth. So the generator runs a few lines past the
++ * window; the image keeps the format's size.
+  *
+  * All the blocks sit in the CAM power domain behind the camsys gates. A
+  * register access with the domain or a gate off stalls the bus, so every
+@@ -263,6 +271,10 @@ static bool fbc = true;
+ module_param(fbc, bool, 0644);
+ MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control (read at stream start)");
+ 
++static bool tpg_pad = true;
++module_param(tpg_pad, bool, 0644);
++MODULE_PARM_DESC(tpg_pad, "run the test-pattern generator a few lines past the TG's window (read at stream start)");
++
+ #define MTK_CAM_MIN_W			64
+ #define MTK_CAM_MIN_H			64
+ #define MTK_CAM_MAX_W			4096
+@@ -278,6 +290,19 @@ MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control
+ #define MTK_CAM_TPG_DUMMYPXL		0x28
+ #define MTK_CAM_TPG_VSYNC		4
+ #define MTK_CAM_TPG_CLK_DIV		8
++/*
++ * The generator's lines past the TG's window. One is the event the DMA
++ * needs; eight give it more time to close the frame before the next one
++ * starts, for 1% of the frame rate at 720 lines.
++ *
++ * A sensor's frame is followed by vertical blanking, but the generator's
++ * own blank lines (TM_VSYNC) were not enough, so it is not known whether
++ * SENINF passes a sensor's blanking on as lines the TG counts.
++ * TODO: check on the sensor path; if a frame stalls there the same way,
++ * grab fewer lines than the sensor sends (a mode a few lines taller than
++ * the image, or the TG's window short of the frame).
++ */
++#define MTK_CAM_TPG_PAD_LINES		8
+ 
+ enum {
+ 	MTK_SENINF_PAD_SINK,
+@@ -302,18 +327,18 @@ struct mtk_cam_format {
+ /* the first is the default */
+ static const struct mtk_cam_format mtk_cam_formats[] = {
+ 	{
++		.fourcc = V4L2_PIX_FMT_SGRBG8,
++		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
++		.bpp = 8,
++		.pak_mode = CAMSV_PAK_8BIT,
++		.tg_fmt = CAMSV_FMT_TG_RAW8,
++	}, {
+ 		/* 4 pixels in 7 bytes, the packer's bit stream */
+ 		.fourcc = V4L2_PIX_FMT_MTISP_SGRBG14,
+ 		.code = MEDIA_BUS_FMT_SGRBG14_1X14,
+ 		.bpp = 14,
+ 		.pak_mode = CAMSV_PAK_14BIT,
+ 		.tg_fmt = CAMSV_FMT_TG_RAW14,
+-	}, {
+-		.fourcc = V4L2_PIX_FMT_SGRBG8,
+-		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
+-		.bpp = 8,
+-		.pak_mode = CAMSV_PAK_8BIT,
+-		.tg_fmt = CAMSV_FMT_TG_RAW8,
+ 	}, {
+ 		/* not the MIPI packing: the packer's bit stream */
+ 		.fourcc = V4L2_PIX_FMT_MTISP_SGRBG10,
+@@ -386,6 +411,7 @@ struct mtk_cam {
+ 
+ 	/* the stream's settings and the interrupt guard, under irqlock */
+ 	bool fbc;		/* the fbc parameter, read at stream start */
++	bool pad;		/* the tpg_pad parameter, read at stream start */
+ 	bool storm;		/* the budget ran out: interrupts off */
+ 	u32 int_en;		/* the sources armed now */
+ 	u32 int_en_all;		/* the sources armed at a frame start */
+@@ -546,10 +572,12 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
+ 	/*
+ 	 * Called from the video node's streaming paths, which hold the
+ 	 * device powered. With no sensor yet the generator takes the
+-	 * video node's size.
++	 * video node's size, a few lines taller: the TG's window ends
++	 * before the generator's frame does.
+ 	 */
+ 	if (enable)
+-		mtk_seninf_start_tpg(cam, cam->fmt.width, cam->fmt.height,
++		mtk_seninf_start_tpg(cam, cam->fmt.width, cam->fmt.height +
++				     (cam->pad ? MTK_CAM_TPG_PAD_LINES : 0),
+ 				     cam->test_pattern->val);
+ 	else
+ 		mtk_seninf_stop(cam);
+@@ -723,6 +751,7 @@ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ 	mtk_cam_mask(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_PIX_MODE, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_TG_GRAB_PXL,
+ 		   FIELD_PREP(CAMSV_TG_GRAB_END, cam->fmt.width));
++	/* the image's lines: the generator's last lines fall outside */
+ 	mtk_cam_wr(cam, c, CAMSV_TG_GRAB_LIN, FIELD_PREP(CAMSV_TG_GRAB_END, h));
+ 
+ 	/* the top: the format and the packer, double buffered from here on */
+@@ -1284,6 +1313,7 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	cam->sequence = 0;
+ 	memset(&cam->stats, 0, sizeof(cam->stats));
+ 	cam->fbc = READ_ONCE(fbc);
++	cam->pad = READ_ONCE(tpg_pad);
+ 	cam->storm = false;
+ 	cam->frame_errors = 0;
+ 	cam->bad_frames = 0;
+@@ -1298,9 +1328,10 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (ret)
+ 		goto err_camsv;
+ 
+-	dev_info(cam->dev, "streaming %ux%u %p4cc, %s\n", cam->fmt.width,
+-		 cam->fmt.height, &cam->fmt.pixelformat,
+-		 cam->fbc ? "buffers through the FBC" : "buffers by base address");
++	dev_info(cam->dev, "streaming %ux%u %p4cc, %s, generator %u lines past the window\n",
++		 cam->fmt.width, cam->fmt.height, &cam->fmt.pixelformat,
++		 cam->fbc ? "buffers through the FBC" : "buffers by base address",
++		 cam->pad ? MTK_CAM_TPG_PAD_LINES : 0);
+ 	return 0;
+ 
+ err_camsv:
+-- 
+2.53.0
+

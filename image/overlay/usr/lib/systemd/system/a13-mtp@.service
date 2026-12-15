@@ -1,0 +1,56 @@
+# The photos to a computer over USB (MTP) for the user %i: umtp-responder
+# (umtprd) as that user, on a FunctionFS function that a13-mtp adds to the
+# USB gadget of the initramfs (next to the network and the console) and
+# takes out again when this stops. a13-mtp-share@%i comes first (the checks,
+# the FunctionFS mount, the shared folders: made before this unit's mount
+# namespace, which sees no later mounts) and goes after it. Started by
+# a13-mtp-notify («Передать фото», polkit rule 50-a13-mtp.rules); stopped by
+# it, by a13-mtp-guard@%i (the phone locked, the cable out) or by umtprd's
+# end. Not enabled: nothing is shared until the person asks, and nothing
+# after a reboot.
+[Unit]
+Description=Photos to a computer over USB (MTP) for %i
+Requires=a13-mtp-share@%i.service
+After=a13-mtp-share@%i.service
+Wants=a13-mtp-guard@%i.service
+ConditionPathIsDirectory=/sys/kernel/config/usb_gadget/g1
+
+[Service]
+Type=simple
+User=%i
+ExecStart=/usr/bin/umtprd -conf /run/a13-mtp/umtprd.conf
+ExecStartPost=+/usr/sbin/a13-mtp attach
+ExecStop=+/usr/sbin/a13-mtp detach
+# (umtprd's end alone takes the whole gadget off its UDC: bound again here)
+ExecStopPost=+/usr/sbin/a13-mtp detach
+TimeoutStartSec=30
+TimeoutStopSec=15
+Restart=no
+SyslogIdentifier=a13-mtp
+UMask=0022
+# umtprd sees the shared folders under /run/a13-mtp/share only (bind
+# mounts made by a13-mtp prepare); no home, no network, no devices
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/a13-mtp
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

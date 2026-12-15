@@ -1,0 +1,271 @@
+Ubuntu for the Samsung Galaxy A13 (SM-A137F): notices
+=====================================================
+
+Our own work is under the GNU General Public License, version 2 or (at
+your option) any later version (LICENSE). REUSE.toml and the licence line
+of each file say which licence a file has; the kernel patches keep the
+licence each file they add states (README.md, "Licence"). The licence
+texts are in LICENSES/.
+
+
+1. Where the kernel's hardware data come from
+---------------------------------------------
+
+The SM-A137F has no public documentation. Clock, pin and power-domain
+tables, operating points, thermal calibration and NTC tables, the panel's
+initialisation sequence, camera sensor settings, charger constants and the
+CONNSYS and modem sequences in our kernel patches (mainline/patches) were
+taken, as values, from the source Samsung publishes for this phone under
+the GNU GPL version 2 (Samsung Open Source Release Center, SM-A137F:
+Kernel.tar.gz and Platform.tar.gz), which holds MediaTek's, Samsung's and
+Awinic's GPL drivers; a few values come from this phone's own stock boot
+log. The code around those values is our own, written for mainline Linux.
+Each patch names its sources in "Data-Source:" lines. MediaTek's Wi-Fi
+firmware command layouts come from its gen4m driver (GPL-2.0 OR
+BSD-3-Clause), renamed in mt76's style.
+
+
+2. Interoperability
+-------------------
+
+a13-ril, a13-speechd, a13-sphparam and the camera driver's register
+sequence talk to Samsung's and MediaTek's closed firmware and file
+formats. The message formats, register sequences and file layouts they use
+were learned by observing the phone and by reading the vendor's Android
+libraries, only to make our own independent programs work with that
+hardware and firmware. No vendor code, table or comment was copied.
+
+
+3. What this repository and our images do not contain
+-----------------------------------------------------
+
+No firmware, library or data file of Samsung or MediaTek. The phone's own
+firmware (modem, CONNSYS Wi-Fi/Bluetooth/GNSS, touch controller, amplifier
+tuning, speech parameters) and its factory calibration stay on the phone
+and are used in place; the touch controller's firmware is copied from the
+phone's own stock boot image at install time. The boot and recovery images
+take LK's stock DTB (and the recovery DTBO) from the phone's own images
+when they are made (mainline/make-boot.sh).
+
+Samsung, Galaxy and MediaTek are trademarks of their owners; this project
+is not affiliated with them.
+
+
+4. Third-party parts the build fetches
+--------------------------------------
+
+None of these is in the repository. The build fetches them at fixed
+versions, commits or checksums (image/README.md, "What it fetches"), or
+takes them from Ubuntu's packages on the build machine; they end up in
+the owner's image, in packages of our apt repository, in our boot image or
+in assets of our GitHub release, as listed.
+
+Linux 7.3
+  From: cdn.kernel.org, linux-7.3.tar.xz (mainline/build-kernel.sh), with
+        mainline/patches and mainline/configs/a13.fragment
+  In:   the boot image: release asset boot-kernel.gz; package a13-kernel
+  Licence: GPL-2.0-only (the kernel's COPYING); the files our patches
+  add keep the licence each one states. No firmware is built in. The source is kernel.org's
+  linux-7.3 with the patches of this repository at the release's tag.
+
+BusyBox
+  From: Ubuntu's busybox-static 1:1.37.0-7ubuntu1, arm64 (its
+        /bin/busybox, "BusyBox v1.37.0 (Ubuntu 1:1.37.0-7ubuntu1)"),
+        copied unchanged by mainline/make-boot.sh
+  In:   the initramfs of the boot image: release asset
+        boot-ramdisk.cpio.gz; package a13-kernel
+  Licence: GPL-2.0-only. Copyright Erik Andersen, Rob Landley, Denys
+  Vlasenko and others. The source is Ubuntu's source package busybox of
+  that version (archive.ubuntu.com, or `apt source busybox=1:1.37.0-7ubuntu1`).
+
+The GNU C Library, linked statically into some of our programs
+  From: the build machine's aarch64 cross toolchain (Ubuntu's
+        libc6-dev-arm64-cross, glibc 2.43); gcc -static
+  In:   the charging screen a13-charger in the initramfs (release asset
+        boot-ramdisk.cpio.gz; package a13-kernel), and a13-ril,
+        a13-speechd, a13-mm, a13-mdinit, a13-lpmap, a13-callaudio,
+        a13-gnssd, fb-test, fb-pan and touch-paint (package a13-support
+        and the image). a13-reboot and a13-crng in the initramfs are built
+        without any C library (-nostdlib).
+  Licence: LGPL-2.1-or-later (glibc, LICENSES/LGPL-2.1-or-later.txt), with
+  libgcc under the GCC Runtime Library Exception. Our programs' sources
+  (tools/, mainline/make-boot.sh and pkg/build-system.sh say how they are
+  built) are in this repository, so each program can be linked again
+  with a changed C library; glibc's source is Ubuntu's source package
+  glibc (archive.ubuntu.com, or `apt source glibc`).
+
+llama.cpp (llama-server)
+  From: github.com/ggml-org/llama.cpp, commit
+        15fcfc7357f8de73671d39e7d8c594e1beb3052d (pkg/assistant/build.sh)
+  In:   the owner's image; package a13-feature-assistant
+  Licence: MIT. Copyright (c) 2023-2026 The ggml authors
+
+whisper.cpp (whisper-cli, and the library in our a13-asr)
+  From: github.com/ggml-org/whisper.cpp, commit
+        79b11911d9d38c4be2fc7dc8b4efeff3324c090f (pkg/assistant/build.sh)
+  In:   the owner's image; package a13-asr
+  Licence: MIT. Copyright (c) 2023-2026 The ggml authors
+
+The keyboard's word list, words.a13w
+  From: word frequencies and n-gram counts derived by
+        pkg/a13-words/data/build-data.sh from Tatoeba (tatoeba.org,
+        Russian and English sentences, CC BY 2.0 FR, by the Tatoeba
+        contributors), the Mozilla Common Voice Sentence Collector
+        (Russian, CC0 1.0) and the Russian Wikipedia (dump of 2026-11-02,
+        CC BY-SA 4.0, by the Wikipedia contributors); text tokenised,
+        lower-cased, counted and pruned, no sentence stored
+        (pkg/a13-words/LICENSES.md)
+  In:   the owner's image; package a13-words-ru
+  Licence: CC-BY-SA-4.0, https://creativecommons.org/licenses/by-sa/4.0/
+
+Adwaita Sans, as glyph bitmaps
+  From: the font of the image (Ubuntu's Adwaita fonts, GNOME
+        adwaita-fonts), rasterised by tools/a13-charger-font.c when the
+        boot image is made
+  In:   the charging screen (a13-charger) in our boot image: release
+        asset boot-ramdisk.cpio.gz; package a13-kernel
+  Licence: OFL-1.1 (its text: part 7 below; also in a13-kernel's
+  copyright file, and on the phone with the font). Copyright (c) 2016 The Inter Project Authors
+  (https://github.com/rsms/inter); Copyright (c) 2025 Jamie Gravendeel;
+  Copyright (c) 2025 Florian Muellner. No Reserved Font Name is declared.
+
+No AI model of any kind is shipped: no language model, no speech
+recognition model, no face model. Everyone is free to use the models they
+want; the assistant, voice input and face unlock use the person's own
+files, added in Settings.
+
+Google Chrome is in no release image and no package of ours; only the
+dev image build (A13_PROFILE=owner) installs it, from Google's own
+repository, under Google's terms. It is not redistributed by this project.
+
+Ubuntu's packages in the images keep their own licences
+(/usr/share/doc/PACKAGE/copyright on the phone).
+
+
+5. Our own build products
+-------------------------
+
+image/overlay/usr/share/a13/chrome-ext/a13-browsing.crx is the
+browser extension "A13 phone identity", packed by image/chrome/pack.sh
+from image/chrome/a13-browsing/ (GPL-2.0-or-later, as REUSE.toml says);
+it holds no third-party code. Only the dev image has it
+(image/owner-only.list). The key that signs it is not in the
+repository.
+
+
+6. The MIT licence text (for the parts above marked MIT)
+--------------------------------------------------------
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+7. The SIL Open Font License 1.1 text (for Adwaita Sans above)
+--------------------------------------------------------------
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Notifications
+Name[ru]=Уведомления
+Comment=All notifications by day
+Comment[ru]=Все уведомления по дням
+Icon=preferences-system-notifications
+Exec=gdbus call --session --dest org.a13.Notifications --object-path /org/a13/Notifications --method org.a13.Notifications.ShowHistory
+StartupNotify=false
+Categories=Utility;

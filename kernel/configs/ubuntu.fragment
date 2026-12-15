@@ -1,0 +1,40 @@
+# Ubuntu 24.04 (systemd 255) on Samsung's 4.19 kernel: Samsung's
+# a13ve_defconfig plus what systemd, udev, logind and the desktop expect;
+# Android's own security modules off.
+
+# /dev, udev, mounts
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_FHANDLE=y
+CONFIG_AUTOFS_FS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_BINFMT_MISC=y
+
+# IPC that Android never used
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_MQUEUE=y
+
+# cgroups and namespaces for systemd's units and sandboxing, flatpak/snap
+CONFIG_CGROUP_PIDS=y
+CONFIG_CGROUP_DEVICE=y
+CONFIG_USER_NS=y
+CONFIG_CHECKPOINT_RESTORE=y
+CONFIG_SCHED_AUTOGROUP=y
+
+# file manager and desktop search watch with fanotify; systemd hashes with AF_ALG
+CONFIG_FANOTIFY=y
+CONFIG_CRYPTO_USER_API_HASH=y
+
+# Samsung's checks of Android's processes and files
+# CONFIG_SECURITY_DEFEX is not set
+# CONFIG_SECURITY_DSMS is not set
+
+# a fixed release, 4.19.191-a13: the out-of-tree modules (Wi-Fi) and
+# /lib/modules stay valid across our patches
+CONFIG_LOCALVERSION="-a13"
+# CONFIG_LOCALVERSION_AUTO is not set
+
+# KMS for Wayland: a13fb, a DRM device over mtkfb (kernel patch 0005)
+CONFIG_DRM=y
+CONFIG_DRM_A13FB=y

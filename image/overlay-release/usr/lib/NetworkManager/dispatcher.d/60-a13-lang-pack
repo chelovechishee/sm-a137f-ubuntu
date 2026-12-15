@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# A network is up: a pending language package can come now (a13-lang-pack)
+case $2 in
+up)
+	[ -s /run/a13-lang-pack/pending ] && systemctl start --no-block a13-lang-pack.service ;;
+esac
+exit 0

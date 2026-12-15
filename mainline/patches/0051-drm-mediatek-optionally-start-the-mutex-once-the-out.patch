@@ -1,0 +1,86 @@
+From 3271f543f25935da8991ef2d11682ad4efb54723 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:36 +0000
+Subject: [PATCH 51/84] drm/mediatek: optionally start the mutex once the
+ output is on
+
+Where the panel's setup takes over from a bootloader's display (the
+MT6768), the pipeline starts only once the output is on: the mutex with
+the first update after the bridges and the panel, as the vendor kernel
+does it, rather than at the crtc's hardware init. No frame is in flight
+meanwhile. Opted into by the SoC's data (mutex_after_output).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_crtc.c    | 19 ++++++++++++++++++-
+ drivers/gpu/drm/mediatek/mtk_drm_drv.h |  3 +++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+index 53413cc70..30f386cbf 100644
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -41,6 +41,8 @@
+ struct mtk_crtc {
+ 	struct drm_crtc			base;
+ 	bool				enabled;
++	/* the mutex waits for the output: see mtk_crtc_ddp_hw_init() */
++	bool				mutex_pending;
+ 
+ 	bool				pending_needs_vblank;
+ 	struct drm_pending_vblank_event	*event;
+@@ -402,7 +404,16 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 	}
+ 	if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+ 		mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+-	mtk_mutex_enable(mtk_crtc->mutex);
++	/*
++	 * Where the panel's setup takes over from a bootloader's display
++	 * (MT6768), the pipeline starts only once the output is on: the
++	 * mutex with the first update, after the bridges and the panel, as
++	 * the vendor kernel does it. No frame is in flight meanwhile.
++	 */
++	if (((struct mtk_drm_private *)dev->dev_private)->data->mutex_after_output)
++		mtk_crtc->mutex_pending = true;
++	else
++		mtk_mutex_enable(mtk_crtc->mutex);
+ 
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+@@ -825,6 +836,7 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
+ 		plane_state->pending.config = true;
+ 	}
+ 	mtk_crtc->pending_planes = true;
++	mtk_crtc->mutex_pending = false;
+ 
+ 	mtk_crtc_update_config(mtk_crtc, false);
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+@@ -876,6 +888,11 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+ 	int i;
+ 
++	if (mtk_crtc->mutex_pending) {
++		mtk_crtc->mutex_pending = false;
++		mtk_mutex_enable(mtk_crtc->mutex);
++	}
++
+ 	if (crtc->state->color_mgmt_changed)
+ 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.h b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+index d48da019a..7f6b41635 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+@@ -50,6 +50,9 @@ struct mtk_mmsys_driver_data {
+ 	u16 max_width;
+ 	u16 min_width;
+ 	u16 min_height;
++
++	/* the mutex starts only once the output is on (mtk_crtc.c) */
++	bool mutex_after_output;
+ };
+ 
+ struct mtk_drm_private {
+-- 
+2.53.0
+

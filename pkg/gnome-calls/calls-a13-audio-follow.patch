@@ -1,0 +1,150 @@
+Description: Calls for the SM-A137F: the speaker and mute toggles follow
+ the call audio service
+ - libcall-ui's call display set the speaker and mute toggles only when
+   they were pressed in it; a change made elsewhere (the lock screen's
+   call card asks the same service, org.mobian_project.CallAudio, served
+   by a13-callaudio) was not shown, and a display opened mid-call showed
+   both off whatever the call's sound was.
+ - Now each display keeps a proxy of that service (not started by it) and
+   sets its toggles from SpeakerState and MicState at its start and at
+   each change, with the toggles' handlers held, so nothing is asked of
+   the service again.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-11
+
+--- a/subprojects/libcall-ui/src/cui-call-display.c
++++ b/subprojects/libcall-ui/src/cui-call-display.c
+@@ -75,8 +75,15 @@
+ 
+   gboolean                needs_cam_reset; /* cam = Call Audio Mode */
+   gboolean                update_status_time;
++
++  /* SM-A137F: the call audio service, followed (a13_audio_follow) */
++  GDBusProxy             *a13_audio;
++  GCancellable           *a13_cancel;
+ };
+ 
++#define A13_AUDIO_NAME  "org.mobian_project.CallAudio"
++#define A13_AUDIO_PATH  "/org/mobian_project/CallAudio"
++
+ G_DEFINE_TYPE (CuiCallDisplay, cui_call_display, ADW_TYPE_BIN);
+ 
+ 
+@@ -158,6 +165,85 @@
+ }
+ 
+ 
++/*
++ * SM-A137F: the speaker and mute toggles show the call audio service's
++ * state, whoever changed it (the lock screen's call card changes it too,
++ * and the service's mode change at a call's end puts both back). A
++ * toggle set here does not ask the service again: its handler is held.
++ */
++static void
++a13_audio_show (CuiCallDisplay  *self,
++                GtkToggleButton *button,
++                GCallback        handler,
++                gboolean         on)
++{
++  if (gtk_toggle_button_get_active (button) == on)
++    return;
++
++  g_signal_handlers_block_by_func (button, handler, self);
++  gtk_toggle_button_set_active (button, on);
++  g_signal_handlers_unblock_by_func (button, handler, self);
++}
++
++
++static void
++a13_audio_follow (CuiCallDisplay *self)
++{
++  g_autoptr (GVariant) speaker = NULL;
++  g_autoptr (GVariant) mic = NULL;
++
++  if (!self->a13_audio)
++    return;
++
++  /* 0 off, 1 on; anything else (unknown) leaves the toggle as it is */
++  speaker = g_dbus_proxy_get_cached_property (self->a13_audio, "SpeakerState");
++  if (speaker && g_variant_is_of_type (speaker, G_VARIANT_TYPE_UINT32) &&
++      g_variant_get_uint32 (speaker) <= 1)
++    a13_audio_show (self, self->speaker, G_CALLBACK (speaker_toggled_cb),
++                    g_variant_get_uint32 (speaker) == 1);
++
++  mic = g_dbus_proxy_get_cached_property (self->a13_audio, "MicState");
++  if (mic && g_variant_is_of_type (mic, G_VARIANT_TYPE_UINT32) &&
++      g_variant_get_uint32 (mic) <= 1)
++    a13_audio_show (self, self->mute, G_CALLBACK (mute_toggled_cb),
++                    g_variant_get_uint32 (mic) == 0);
++}
++
++
++static void
++a13_audio_changed (GDBusProxy     *proxy,
++                   GVariant       *changed,
++                   GStrv           invalidated,
++                   CuiCallDisplay *self)
++{
++  a13_audio_follow (self);
++}
++
++
++static void
++a13_audio_ready (GObject      *source,
++                 GAsyncResult *res,
++                 gpointer      user_data)
++{
++  g_autoptr (GError) error = NULL;
++  GDBusProxy *proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
++  CuiCallDisplay *self;
++
++  if (!proxy) {
++    if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++      g_debug ("call audio not followed: %s", error->message);
++    return;
++  }
++
++  self = CUI_CALL_DISPLAY (user_data);
++  self->a13_audio = proxy;
++  /* (the properties are loaded again when the service starts later) */
++  g_signal_connect (proxy, "g-properties-changed",
++                    G_CALLBACK (a13_audio_changed), self);
++  a13_audio_follow (self);
++}
++
++
+ static void
+ hide_dial_pad_clicked_cb (CuiCallDisplay *self)
+ {
+@@ -474,6 +560,12 @@
+     self->call = NULL;
+   }
+ 
++  g_cancellable_cancel (self->a13_cancel);
++  g_clear_object (&self->a13_cancel);
++  if (self->a13_audio)
++    g_signal_handlers_disconnect_by_data (self->a13_audio, self);
++  g_clear_object (&self->a13_audio);
++
+   G_OBJECT_CLASS (cui_call_display_parent_class)->dispose (object);
+ }
+ 
+@@ -554,6 +646,17 @@
+     gtk_widget_set_sensitive (GTK_WIDGET (self->speaker), FALSE);
+     gtk_widget_set_sensitive (GTK_WIDGET (self->mute), FALSE);
+   }
++
++  self->a13_cancel = g_cancellable_new ();
++  g_dbus_proxy_new_for_bus (G_BUS_TYPE_SESSION,
++                            G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
++                            NULL,
++                            A13_AUDIO_NAME,
++                            A13_AUDIO_PATH,
++                            A13_AUDIO_NAME,
++                            self->a13_cancel,
++                            a13_audio_ready,
++                            self);
+ }
+ 
+ /**

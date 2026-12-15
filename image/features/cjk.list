@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "cjk" of the release image: one package a13-feature-cjk of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-cjk), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# Chinese, Japanese and Korean characters in Noto Sans and Serif CJK, ~60 MB
+# download, ~90 MB on disk (Ubuntu's minimal desktop recommends them:
+# packages-release.txt drops them by name, "-", with no pin). Without
+# them the image still shows these characters, plainer, in Droid Sans
+# Fallback (fonts-droid-fallback, which ghostscript brings for printing).
+fonts-noto-cjk
+# The release generates en_US and ru_RU only (build-rootfs.sh), so no
+# account can be in Chinese, Japanese or Korean today and a13-lang-pack has
+# nothing to ask for; once there is an a13-lang-zh, -ja or -ko, it
+# depends on a13-feature-cjk, and a13-lang-pack brings both.

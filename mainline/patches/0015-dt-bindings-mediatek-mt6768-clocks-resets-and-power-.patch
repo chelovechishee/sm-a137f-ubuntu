@@ -1,0 +1,219 @@
+From db01aacd6571c492fca6c8a7c36f138b292f87fa Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:32 +0000
+Subject: [PATCH 15/84] dt-bindings: mediatek: mt6768: clocks, resets and power
+ domains
+
+The ids the MT6768's device tree needs beyond its basic clocks: the gates
+of mmsys, mfgcfg (the GPU's) and audsys, MCUSYS's muxes of the two CPU
+clusters and the CCI, and topckgen's three "ARMPLL divider" sources,
+numbered after all of the vendor's clocks so that none of those moves.
+
+The resets: the TOPRGU watchdog's (CONNSYS and its MCU among them) and
+infracfg_ao's (the thermal controller). The SPM's power domains; those of
+the CPUs, the DRAM and the infrastructure are the firmware's and get no
+number. The compatibles of the power controller, its SCPSYS syscon and
+the watchdog.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768.c
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), include/dt-bindings/clock/mt6768-clk.h
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768-pg.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/mfd/mediatek,mt8195-scpsys.yaml  |  1 +
+ .../power/mediatek,power-controller.yaml      |  2 +
+ .../bindings/watchdog/mediatek,mtk-wdt.yaml   |  1 +
+ .../dt-bindings/clock/mediatek,mt6768-clk.h   | 68 ++++++++++++++++++-
+ .../dt-bindings/power/mediatek,mt6768-power.h | 23 +++++++
+ .../reset/mediatek,mt6768-resets.h            | 15 ++++
+ 6 files changed, 108 insertions(+), 2 deletions(-)
+ create mode 100644 include/dt-bindings/power/mediatek,mt6768-power.h
+ create mode 100644 include/dt-bindings/reset/mediatek,mt6768-resets.h
+
+diff --git a/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml b/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml
+index 9f073d0c2..1b0305fea 100644
+--- a/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml
++++ b/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml
+@@ -19,6 +19,7 @@ properties:
+   compatible:
+     items:
+       - enum:
++          - mediatek,mt6768-scpsys
+           - mediatek,mt6795-scpsys
+           - mediatek,mt6893-scpsys
+           - mediatek,mt8167-scpsys
+diff --git a/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml b/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml
+index d03e4a925..824ee8852 100644
+--- a/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml
++++ b/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml
+@@ -24,6 +24,7 @@ properties:
+   compatible:
+     enum:
+       - mediatek,mt6735-power-controller
++      - mediatek,mt6768-power-controller
+       - mediatek,mt6795-power-controller
+       - mediatek,mt6858-power-controller
+       - mediatek,mt6893-power-controller
+@@ -103,6 +104,7 @@ $defs:
+       reg:
+         description: |
+           Power domain index. Valid values are defined in:
++              "include/dt-bindings/power/mediatek,mt6768-power.h" - for MT6768 type power domain.
+               "include/dt-bindings/power/mt6795-power.h" - for MT8167 type power domain.
+               "include/dt-bindings/power/mediatek,mt6858-power.h" - for MT6858 type power domain.
+               "include/dt-bindings/power/mediatek,mt6893-power.h" - for MT6893 type power domain.
+diff --git a/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml b/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml
+index 953629cb9..9652d4690 100644
+--- a/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml
++++ b/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml
+@@ -36,6 +36,7 @@ properties:
+               - mediatek,mt2701-wdt
+               - mediatek,mt6572-wdt
+               - mediatek,mt6582-wdt
++              - mediatek,mt6768-wdt
+               - mediatek,mt6797-wdt
+               - mediatek,mt7622-wdt
+               - mediatek,mt7623-wdt
+diff --git a/include/dt-bindings/clock/mediatek,mt6768-clk.h b/include/dt-bindings/clock/mediatek,mt6768-clk.h
+index 7e5a338c5..5ac51ed67 100644
+--- a/include/dt-bindings/clock/mediatek,mt6768-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6768-clk.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+ /*
+- * MediaTek MT6768 clocks: topckgen, infracfg_ao, pericfg, apmixedsys.
++ * MediaTek MT6768 clocks: topckgen, infracfg_ao, pericfg, apmixedsys,
++ * audsys, mmsys, mcusys.
+  */
+ 
+ #ifndef _DT_BINDINGS_CLK_MT6768_H
+@@ -131,7 +132,10 @@
+ #define CLK_TOP_MPLL_52M_EN                      121
+ #define CLK_TOP_F_UFS_MP_SAP_CFG_EN              122
+ #define CLK_TOP_F_BIST2FPC_EN                    123
+-#define CLK_TOP_NR_CLK                           124
++#define CLK_TOP_ARMPLL_DIVIDER_PLL0              124
++#define CLK_TOP_ARMPLL_DIVIDER_PLL1              125
++#define CLK_TOP_ARMPLL_DIVIDER_PLL2              126
++#define CLK_TOP_NR_CLK                           127
+ 
+ /* INFRACFG_AO */
+ #define CLK_IFR_TOPAXI_DISABLE                   0
+@@ -249,4 +253,64 @@
+ #define CLK_APMIXED_MIPID0_26M                   19
+ #define CLK_APMIXED_NR_CLK                       20
+ 
++/* MMSYS: the multimedia subsystem's gates, one per bit of CG_CON0 */
++#define CLK_MM_MDP_RDMA0                         0
++#define CLK_MM_MDP_CCORR0                        1
++#define CLK_MM_MDP_RSZ0                          2
++#define CLK_MM_MDP_RSZ1                          3
++#define CLK_MM_MDP_TDSHP0                        4
++#define CLK_MM_MDP_WROT0                         5
++#define CLK_MM_MDP_WDMA0                         6
++#define CLK_MM_DISP_OVL0                         7
++#define CLK_MM_DISP_OVL0_2L                      8
++#define CLK_MM_DISP_RSZ0                         9
++#define CLK_MM_DISP_RDMA0                        10
++#define CLK_MM_DISP_WDMA0                        11
++#define CLK_MM_DISP_COLOR0                       12
++#define CLK_MM_DISP_CCORR0                       13
++#define CLK_MM_DISP_AAL0                         14
++#define CLK_MM_DISP_GAMMA0                       15
++#define CLK_MM_DISP_DITHER0                      16
++#define CLK_MM_DSI0                              17
++#define CLK_MM_FAKE_ENG                          18
++#define CLK_MM_SMI_COMMON                        19
++#define CLK_MM_SMI_LARB0                         20
++#define CLK_MM_SMI_COMM0                         21
++#define CLK_MM_SMI_COMM1                         22
++#define CLK_MM_CAM_MDP                           23
++#define CLK_MM_SMI_IMG                           24
++#define CLK_MM_SMI_CAM                           25
++#define CLK_MM_SMI_VENC                          26
++#define CLK_MM_SMI_VDEC                          27
++#define CLK_MM_IMG_DL_RELAY                      28
++#define CLK_MM_IMG_DL_ASYNC_TOP                  29
++#define CLK_MM_DIG_DSI                           30
++#define CLK_MM_F26M_HRTWT                        31
++#define CLK_MM_NR_CLK                            32
++
++/* MFGCFG */
++#define CLK_MFGCFG_BG3D                          0
++#define CLK_MFGCFG_NR_CLK                        1
++
++/* AUDSYS: the audio subsystem's own gates, in the AFE's registers */
++#define CLK_AUD_AFE                              0
++#define CLK_AUD_22M                              1
++#define CLK_AUD_24M                              2
++#define CLK_AUD_APLL_TUNER                       3
++#define CLK_AUD_ADC                              4
++#define CLK_AUD_DAC                              5
++#define CLK_AUD_DAC_PREDIS                       6
++#define CLK_AUD_TML                              7
++#define CLK_AUD_I2S1_BCLK                        8
++#define CLK_AUD_I2S2_BCLK                        9
++#define CLK_AUD_I2S3_BCLK                        10
++#define CLK_AUD_I2S4_BCLK                        11
++#define CLK_AUD_NR_CLK                           12
++
++/* MCUSYS: the clock sources of the CPU clusters and of the CCI */
++#define CLK_MCU_MP0_SEL                          0
++#define CLK_MCU_MP1_SEL                          1
++#define CLK_MCU_BUS_SEL                          2
++#define CLK_MCU_NR_CLK                           3
++
+ #endif /* _DT_BINDINGS_CLK_MT6768_H */
+diff --git a/include/dt-bindings/power/mediatek,mt6768-power.h b/include/dt-bindings/power/mediatek,mt6768-power.h
+new file mode 100644
+index 000000000..3dd9c522a
+--- /dev/null
++++ b/include/dt-bindings/power/mediatek,mt6768-power.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: (GPL-2.0 OR MIT) */
++/*
++ * The MT6768's power domains, as its SCPSYS (the SPM) switches them.
++ * The CPUs' and the DRAM and infrastructure domains are left to the
++ * firmware and have no number here.
++ */
++
++#ifndef _DT_BINDINGS_POWER_MT6768_POWER_H
++#define _DT_BINDINGS_POWER_MT6768_POWER_H
++
++#define MT6768_POWER_DOMAIN_MD1		0
++#define MT6768_POWER_DOMAIN_CONN	1
++#define MT6768_POWER_DOMAIN_DIS		2
++#define MT6768_POWER_DOMAIN_MFG_ASYNC	3
++#define MT6768_POWER_DOMAIN_MFG		4
++#define MT6768_POWER_DOMAIN_MFG_CORE0	5
++#define MT6768_POWER_DOMAIN_MFG_CORE1	6
++#define MT6768_POWER_DOMAIN_ISP		7
++#define MT6768_POWER_DOMAIN_CAM		8
++#define MT6768_POWER_DOMAIN_VENC	9
++#define MT6768_POWER_DOMAIN_VDEC	10
++
++#endif /* _DT_BINDINGS_POWER_MT6768_POWER_H */
+diff --git a/include/dt-bindings/reset/mediatek,mt6768-resets.h b/include/dt-bindings/reset/mediatek,mt6768-resets.h
+new file mode 100644
+index 000000000..daff2b2e4
+--- /dev/null
++++ b/include/dt-bindings/reset/mediatek,mt6768-resets.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++
++#ifndef _DT_BINDINGS_RESET_MEDIATEK_MT6768_RESETS_H
++#define _DT_BINDINGS_RESET_MEDIATEK_MT6768_RESETS_H
++
++/* TOPRGU software resets (WDT_SWSYSRST) */
++#define MT6768_TOPRGU_CONNSYS_SW_RST		9
++#define MT6768_TOPRGU_CONN_MCU_SW_RST		12
++
++#define MT6768_TOPRGU_SW_RST_NUM		23
++
++/* infracfg_ao software resets (INFRA_GLOBALCON_RST0) */
++#define MT6768_INFRACFG_AO_THERM_SW_RST		0
++
++#endif /* _DT_BINDINGS_RESET_MEDIATEK_MT6768_RESETS_H */
+-- 
+2.53.0
+

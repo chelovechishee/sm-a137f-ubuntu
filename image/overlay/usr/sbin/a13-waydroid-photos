@@ -1,0 +1,680 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-waydroid-photos mount | umount | watch | received | received-off:
+# the phone's photos for the Android apps in Waydroid (WhatsApp's attach ->
+# Gallery), and WhatsApp's received photos for the person, read-only.
+#
+# Android keeps its shared storage in the person's home
+# (~/.local/share/waydroid/data/media/0 = Android's /storage/emulated/0).
+#
+# mount / umount / watch (a13-waydroid-photos.service, with the container):
+# before Waydroid's container starts, folders of the person's are bound into
+# Android's storage, so that Android's MediaProvider (and so every app's
+# gallery) finds them:
+#   - READ-ONLY, always. Android cannot change, move or delete a photo of
+#     the person's, and nothing that empties Waydroid's data (rm -rf of
+#     ~/.local/share/waydroid, a fresh `waydroid init`, an app's "delete")
+#     can reach the photos through the bind: the kernel refuses (EROFS).
+#   - a plain bind, not a recursive one: a folder mounted inside a shared
+#     folder (WhatsApp's photos, below) is not seen through it again.
+#   - Android reads the files by their mode bits (the person's files are
+#     0644 in 0755 folders: readable by any uid); it never owns them.
+# The folders (A13_WA_PHOTOS in /etc/default/a13-waydroid-photos), each
+# "HOST:ANDROID": HOST under the person's XDG folder (PICTURES/..., VIDEOS/...),
+# ANDROID under Android's /storage/emulated/0.
+# New photos: Android's MediaProvider scans the shared storage when Android
+# starts; a photo taken while it runs is unknown to it until someone asks.
+# `watch` (the service's main process) watches the shared host folders
+# (inotify, no polling: no wake-ups while nothing changes) and, a moment
+# after a file is written, moved in or removed, asks MediaProvider to scan
+# exactly that file (the MEDIA_SCANNER_SCAN_FILE broadcast; a removed file
+# leaves its index). Only while the container RUNS; changes made while it is
+# frozen or stopped are picked up by the next scan request or Android's start.
+#
+# received / received-off (a13-waydroid-received.service, from boot on, not
+# tied to Waydroid): the other way, the photos WhatsApp received
+# (A13_WA_RECEIVED: Android's "WhatsApp Images" -> Pictures/WhatsApp) as a
+# folder of the person's:
+#   - a read-only bind of Android's folder on the host's disk: nothing of
+#     Waydroid has to run for it, a Waydroid restart does not touch it, and
+#     a photo WhatsApp saves shows up at once (the same files);
+#   - idmapped: Android's files belong to MediaProvider's uid and media_rw
+#     (often mode 0660); in this mount the folder's owner and group are the
+#     person's, so the person reads them; still read-only, nobody can change
+#     or delete WhatsApp's files through it (EROFS);
+#   - not in Shotwell's library although inside Pictures (Shotwell watches
+#     Pictures for new files): the folder's name is listed in Pictures/.hidden,
+#     and Shotwell (like every GIO program) skips a hidden folder. Files does
+#     not list it in Pictures either, so it gets a bookmark of its own in
+#     the side bar of Files and of the file chooser (the photo picker), made
+#     once, with the folder;
+#   - kept right: inotify on Android's folder (gone or replaced: the view
+#     follows) or, while it does not exist yet, on its nearest existing
+#     parent (made: the view appears); no polling.
+#   - follows the person's Pictures: when user-dirs.dirs changes (a switch
+#     of the language, a13-user-dirs), the view is made in the folder it
+#     names now. The views are found by what they show (Android's folder,
+#     from mountinfo), not by the path the folders have now: a view left in
+#     an old folder is taken away there (and its empty folder and bookmark
+#     with it), and received-off takes away every one of them.
+#
+# Never reads a photo's contents: only names, owners and inotify events.
+# The log names folders and counts, not file names.
+import ctypes
+import ctypes.util
+import os
+import pwd
+import re
+import select
+import struct
+import subprocess
+import sys
+import time
+import urllib.parse
+
+CONF = '/etc/default/a13-waydroid-photos'
+DEFAULTS = {
+    # Snapshot's photos and videos, GNOME's screenshots
+    'A13_WA_PHOTOS': 'PICTURES/Camera:DCIM/Camera VIDEOS/Camera:Movies/Camera '
+                     'PICTURES/Screenshots:Pictures/Screenshots',
+    # WhatsApp's received photos for the person ("ANDROID|HOST", '' = off)
+    'A13_WA_RECEIVED': 'Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images|PICTURES/WhatsApp',
+}
+WAYDROID_DATA = '.local/share/waydroid/data/media/0'
+STORAGE = '/storage/emulated/0'
+LXC = ['lxc-attach', '-P', '/var/lib/waydroid/lxc', '-n', 'waydroid', '--clear-env',
+       '--set-var', 'PATH=/system/bin:/system/xbin:/vendor/bin', '--']
+SETTLE_S = 2.0
+# GNOME's names of the screenshot folder, by language
+SCREENSHOTS = ('Screenshots', 'Снимки экрана')
+
+
+def say(text):
+    print(f'a13-waydroid-photos: {text}', flush=True)
+
+
+def config():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            for line in f:
+                m = re.match(r'\s*(A13_WA_\w+)=(.*)$', line)
+                if m:
+                    conf[m.group(1)] = m.group(2).strip().strip('"\'')
+    except OSError:
+        pass
+    return conf
+
+
+def people():
+    """(passwd entry, Android's storage on the host) of each person with Waydroid."""
+    for p in pwd.getpwall():
+        if 1000 <= p.pw_uid < 60000:
+            data = os.path.join(p.pw_dir, WAYDROID_DATA)
+            if os.path.isdir(data):
+                yield p, data
+
+
+def xdg_dir(person, key):
+    """The person's XDG folder (PICTURES, VIDEOS) from user-dirs.dirs."""
+    try:
+        with open(os.path.join(person.pw_dir, '.config/user-dirs.dirs')) as f:
+            for line in f:
+                m = re.match(rf'XDG_{key}_DIR="(.*)"', line.strip())
+                if m:
+                    return m.group(1).replace('$HOME', person.pw_dir)
+    except OSError:
+        pass
+    return os.path.join(person.pw_dir, key.capitalize())
+
+
+def host_path(person, spec):
+    key, _, rest = spec.partition('/')
+    base = xdg_dir(person, key)
+    path = os.path.join(base, rest)
+    if os.path.basename(rest) == 'Screenshots' and not os.path.isdir(path):
+        for name in SCREENSHOTS:
+            if os.path.isdir(os.path.join(base, name)):
+                return os.path.join(base, name)
+    return path
+
+
+def pairs(conf, person, data):
+    """[(host folder, folder inside Android's storage on the host, Android path)]"""
+    out = []
+    for item in conf['A13_WA_PHOTOS'].split():
+        host, _, android = item.partition(':')
+        if host and android:
+            out.append((host_path(person, host), os.path.join(data, android),
+                        f'{STORAGE}/{android}'))
+    return out
+
+
+def unescape(field):
+    """mountinfo writes a space, a tab, a newline and a backslash as \\ooo."""
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), field)
+
+
+def mounts(with_root=False):
+    """[(mount point, its options)] in mount order, or with the mounted
+    folder's path in its file system: [(point, options, root)]."""
+    with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as f:
+        out = [(unescape(fields[4]), fields[5].split(','), unescape(fields[3]))
+               for fields in (line.split() for line in f)]
+    return out if with_root else [m[:2] for m in out]
+
+
+def mount_points():
+    return {point for point, _ in mounts()}
+
+
+def mounted(path):
+    return os.path.realpath(path) in mount_points()
+
+
+def make_dir(path, like):
+    """Make `path` (and its missing parents) owned and moded as `like`."""
+    st = os.stat(like)
+    missing = []
+    p = path
+    while not os.path.isdir(p):
+        missing.append(p)
+        p = os.path.dirname(p)
+    for d in reversed(missing):
+        os.mkdir(d)
+        os.chown(d, st.st_uid, st.st_gid)
+        os.chmod(d, st.st_mode & 0o7777)
+
+
+def run(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode:
+        say(f'{cmd[0]}: {(p.stderr or p.stdout).strip()}')
+    return p.returncode == 0
+
+
+def do_mount():
+    conf = config()
+    for person, data in people():
+        for host, target, android in pairs(conf, person, data):
+            if not os.path.isdir(host) or mounted(target):
+                continue
+            make_dir(target, data)
+            # the bind, then read-only (a bind takes the options in a second step)
+            if run(['mount', '--bind', host, target]) and \
+                    run(['mount', '-o', 'remount,bind,ro', target]):
+                say(f'{person.pw_name}: {os.path.relpath(host, person.pw_dir)} -> '
+                    f'{android} (read-only)')
+            elif mounted(target):
+                run(['umount', target])
+
+
+def do_umount():
+    conf = config()
+    for person, data in people():
+        for _, t, _ in pairs(conf, person, data):
+            if mounted(t):
+                run(['umount', '-l', t])
+
+
+# --- watch ---------------------------------------------------------------
+IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO, IN_DELETE = 0x8, 0x40, 0x80, 0x200
+IN_ONLYDIR, IN_IGNORED = 0x01000000, 0x8000
+EVENT = struct.Struct('iIII')
+
+
+def container_running():
+    try:
+        p = subprocess.run(['lxc-info', '-P', '/var/lib/waydroid/lxc', '-n', 'waydroid', '-sH'],
+                           capture_output=True, text=True, timeout=5)
+        return p.stdout.strip() == 'RUNNING'
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def scan(paths):
+    """Ask MediaProvider to scan these Android paths (cmd: no app_process)."""
+    ok = 0
+    for path in paths:
+        uri = 'file://' + path.replace('%', '%25').replace(' ', '%20')
+        try:
+            p = subprocess.run(LXC + ['/system/bin/cmd', 'activity', 'broadcast', '-a',
+                                      'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', uri],
+                               capture_output=True, text=True, timeout=15)
+            ok += p.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return ok
+
+
+def do_watch():
+    libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC)
+    if fd < 0:
+        say('no inotify: new photos appear in Android only at its next start')
+        return
+    conf = config()
+    watches = {}
+    for person, data in people():
+        for host, _, android in pairs(conf, person, data):
+            if os.path.isdir(host):
+                wd = libc.inotify_add_watch(fd, host.encode(), IN_CLOSE_WRITE | IN_MOVED_TO |
+                                            IN_MOVED_FROM | IN_DELETE | IN_ONLYDIR)
+                if wd >= 0:
+                    watches[wd] = android
+    say(f'watching {len(watches)} folder(s) for new photos')
+    pending, due = set(), None
+    while True:
+        timeout = None if due is None else max(0.0, due - time.monotonic())
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if ready:
+            buf = os.read(fd, 65536)
+            i = 0
+            while i < len(buf):
+                wd, mask, _, length = EVENT.unpack_from(buf, i)
+                name = buf[i + EVENT.size:i + EVENT.size + length].rstrip(b'\0').decode(
+                    errors='surrogateescape')
+                i += EVENT.size + length
+                if mask & IN_IGNORED or wd not in watches or not name or name.startswith('.'):
+                    continue
+                pending.add(f'{watches[wd]}/{name}')
+            if pending:
+                due = time.monotonic() + SETTLE_S
+            continue
+        if pending and container_running():
+            n = scan(sorted(pending))
+            say(f'MediaProvider asked to scan {n} of {len(pending)} changed file(s)')
+        # (stopped or frozen: Android's start, or the next change, scans them)
+        pending.clear()
+        due = None
+
+
+# --- received: WhatsApp's received photos for the person -------------------
+IN_CREATE, IN_DELETE_SELF, IN_MOVE_SELF = 0x100, 0x400, 0x800
+HIDDEN = '.hidden'
+# GIO keeps a folder's .hidden for a few seconds: a new name in it counts
+# only after that, so the view's folder is made later than its line
+HIDDEN_CACHE_S = 6
+
+
+def homes():
+    """The people's passwd entries (with a home of their own)."""
+    for p in pwd.getpwall():
+        if 1000 <= p.pw_uid < 60000 and p.pw_dir.startswith('/home/') and \
+                os.path.isdir(p.pw_dir):
+            yield p
+
+
+def views_mounted(conf, person):
+    """Every mount point in the person's home that shows Android's folder of
+    the view, wherever the person's folders are named now (a folder renamed
+    takes its mounts along; a view made before a switch of the language
+    stays in the old folder). Found by the folder a mount shows (its path
+    in its file system ends in Android's path; '//deleted' when Android's
+    folder was replaced since), the newest mount first."""
+    spec = conf['A13_WA_RECEIVED']
+    if not spec or '|' not in spec:
+        return []
+    android = spec.split('|', 1)[0].strip().strip('/')
+    if not android:
+        return []
+    tail = '/' + os.path.join(WAYDROID_DATA, android)
+    home = person.pw_dir.rstrip('/') + '/'
+    out = []
+    for point, _, root in reversed(mounts(with_root=True)):
+        if root.endswith('//deleted'):
+            root = root[:-len('//deleted')]
+        if point.startswith(home) and root.endswith(tail) and point not in out:
+            out.append(point)
+    return out
+
+
+def received_view(conf, person):
+    """(Android's folder on the host, the person's folder that holds the view,
+    the view) or None. ANDROID under Android's /storage/emulated/0, HOST
+    under the person's XDG folder."""
+    spec = conf['A13_WA_RECEIVED']
+    if not spec or '|' not in spec:
+        return None
+    android, host = (s.strip().strip('/') for s in spec.split('|', 1))
+    key, _, name = host.partition('/')
+    if not android or not name or '/' in name:
+        return None
+    base = xdg_dir(person, key)
+    return (os.path.join(person.pw_dir, WAYDROID_DATA, android), base,
+            os.path.join(base, name))
+
+
+UNCHANGED, CHANGED, FAILED = 0, 2, 1
+
+
+def as_person(person, work):
+    """work() (UNCHANGED or CHANGED) in a child with the person's ids: files
+    in the home are made by their owner, and a link planted there leads
+    nowhere the person could not write anyway. FAILED on an error."""
+    pid = os.fork()
+    if pid == 0:
+        code = FAILED
+        try:
+            os.setgroups([])
+            os.setgid(person.pw_gid)
+            os.setuid(person.pw_uid)
+            os.umask(0o022)
+            code = work()
+        except OSError as e:
+            say(f'{person.pw_name}: {e.strerror} ({e.__class__.__name__})')
+        except Exception as e:
+            say(f'{person.pw_name}: {e!r}')
+        finally:
+            os._exit(code)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+def hide(base, name):
+    """name listed in base/.hidden (the lines already there kept)."""
+    path = os.path.join(base, HIDDEN)
+    try:
+        with open(path, encoding='utf-8', errors='surrogateescape') as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    if name in lines:
+        return UNCHANGED
+    lines.append(name)
+    tmp = path + '.a13-tmp'
+    with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write('\n'.join(line for line in lines if line) + '\n')
+    os.replace(tmp, path)
+    return CHANGED
+
+
+def make_view_dir(view, home):
+    os.mkdir(view, 0o755)
+    # no file of the person's goes under the view by mistake
+    os.chmod(view, 0o555)
+    # a bookmark in the side bar of Files and of the file chooser
+    marks = os.path.join(home, '.config', 'gtk-3.0', 'bookmarks')
+    uri = 'file://' + urllib.parse.quote(view)
+    try:
+        with open(marks, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    if not any(line.split(' ', 1)[0] == uri for line in lines):
+        os.makedirs(os.path.dirname(marks), exist_ok=True)
+        with open(marks, 'a', encoding='utf-8') as f:
+            f.write(uri + '\n')
+    return CHANGED
+
+
+def mark_uri(path):
+    return 'file://' + urllib.parse.quote(path)
+
+
+def bookmark_follows(home, view, old_views):
+    """The bookmark of the view points at it where it is now: a bookmark of
+    an old view, or of a folder of the view's name that is gone (one folder
+    below the home: the view before the folders were renamed), points at
+    the view; nothing else is changed, nothing is added."""
+    marks = os.path.join(home, '.config', 'gtk-3.0', 'bookmarks')
+    try:
+        with open(marks, encoding='utf-8', errors='surrogateescape') as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return UNCHANGED
+    uri = mark_uri(view)
+    name = os.path.basename(view)
+    out, changed, have = [], False, False
+    for line in lines:
+        mark, sep, label = line.partition(' ')
+        if mark.startswith('file://'):
+            path = urllib.parse.unquote(mark[7:], errors='surrogateescape')
+            if path == view:
+                if have:
+                    changed = True
+                    continue
+                have = True
+            elif path in old_views or (
+                    os.path.basename(path) == name and
+                    os.path.dirname(os.path.dirname(path)) == home and
+                    not os.path.lexists(path)):
+                changed = True
+                if have:
+                    continue
+                have = True
+                line = uri + sep + label
+        out.append(line)
+    if not changed:
+        return UNCHANGED
+    tmp = marks + '.a13-tmp'
+    with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write('\n'.join(out) + '\n')
+    os.replace(tmp, marks)
+    return CHANGED
+
+
+def drop_view_dir(path):
+    """The folder of an old view, once nothing is mounted on it: removed
+    when it is still what make_view_dir made (empty, mode 0555)."""
+    try:
+        st = os.lstat(path)
+        if os.path.isdir(path) and not os.path.islink(path) and \
+                st.st_mode & 0o777 == 0o555 and not os.listdir(path):
+            os.rmdir(path)
+            return CHANGED
+    except FileNotFoundError:
+        pass
+    return UNCHANGED
+
+
+def take_old_views(conf, person, target):
+    """Views not where the person's Pictures now say: taken away, their
+    empty folders removed, the bookmark moved to the view's place."""
+    old = [p for p in views_mounted(conf, person) if p != target]
+    for point in old:
+        # (views mounted on one another: each umount takes the newest)
+        for _ in range(8):
+            if not mounted(point) or not run(['umount', '-l', point]):
+                break
+        as_person(person, lambda: drop_view_dir(point))
+        say(f'{person.pw_name}: the view of WhatsApp\'s photos in '
+            f'{os.path.relpath(point, person.pw_dir)} taken away (the folders were renamed)')
+    return old
+
+
+def owner(path):
+    st = os.stat(path)
+    return st.st_uid, st.st_gid
+
+
+def read_only(path):
+    path = os.path.realpath(path)
+    # the last mount on a path is the one seen
+    return next((('ro' in options) for point, options in reversed(mounts()) if point == path),
+                False)
+
+
+def keep_view(conf, person):
+    """Make the person's view right now. Returns (the path to watch: Android's
+    folder or, while it does not exist, its nearest existing parent; whether
+    that is Android's folder itself; the folder that holds the view, whose
+    .hidden is watched too)."""
+    view = received_view(conf, person)
+    if not view:
+        return None, False, None
+    source, base, target = view
+    name = os.path.basename(target)
+    old_views = take_old_views(conf, person, target)
+    if not os.path.isdir(base) or os.path.islink(base) or \
+            not os.path.realpath(base).startswith(person.pw_dir + '/'):
+        return None, False, None
+    if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
+        say(f'{person.pw_name}: {os.path.relpath(target, person.pw_dir)} is not a folder: no view')
+        return None, False, None
+
+    # hidden first (Shotwell must never see the folder), then the folder;
+    # no view at all while the line can not be written
+    hidden = as_person(person, lambda: hide(base, name))
+    if hidden == FAILED:
+        if mounted(target):
+            run(['umount', '-l', target])
+        say(f'{person.pw_name}: {HIDDEN} not written: no view (Shotwell would import it)')
+        return None, False, base
+    if not os.path.isdir(target):
+        if hidden == CHANGED:
+            time.sleep(HIDDEN_CACHE_S)
+        if as_person(person, lambda: make_view_dir(target, person.pw_dir)) == CHANGED:
+            say(f'{person.pw_name}: {os.path.relpath(target, person.pw_dir)} made '
+                '(hidden in its folder, a bookmark in Files)')
+        if not os.path.isdir(target):
+            return None, False, base
+
+    here = os.path.isdir(source) and not os.path.islink(source)
+    if mounted(target):
+        # the view must show the folder that is there now (WhatsApp's data
+        # cleared or Waydroid made anew: a new folder in the old one's place)
+        try:
+            st_t, st_s = os.stat(target), os.stat(source) if here else None
+            stale = st_s is None or st_t.st_nlink == 0 or \
+                (st_t.st_dev, st_t.st_ino) != (st_s.st_dev, st_s.st_ino)
+        except OSError:
+            stale = True
+        if stale:
+            run(['umount', '-l', target])
+            say(f'{person.pw_name}: the view of WhatsApp\'s photos taken away '
+                f'({"replaced" if here else "gone"})')
+    if here and not mounted(target):
+        uid, gid = owner(source)
+        # idmapped, the folder's owner and group shown as the person's
+        # (util-linux X-mount.idmap=TYPE:ON-DISK:IN-MOUNT:COUNT, as tried
+        # on the twin: the other order showed nobody:nogroup)
+        idmap = f'u:{uid}:{person.pw_uid}:1 g:{gid}:{person.pw_gid}:1'
+        if run(['mount', '--bind', '-o', f'ro,X-mount.idmap={idmap}', source, target]) and \
+                not read_only(target):
+            run(['mount', '-o', 'remount,bind,ro', target])
+        if mounted(target) and not read_only(target):
+            run(['umount', '-l', target])
+            say(f'{person.pw_name}: the view could not be made read-only: taken away')
+        elif mounted(target):
+            n = sum(1 for e in os.scandir(source) if e.is_file(follow_symlinks=False))
+            say(f'{person.pw_name}: WhatsApp\'s photos -> '
+                f'{os.path.relpath(target, person.pw_dir)} (read-only, Android\'s '
+                f'{uid}:{gid} shown as the person\'s; {n} files)')
+        else:
+            say(f'{person.pw_name}: no idmapped mount: no view of WhatsApp\'s photos')
+    if mounted(target) and as_person(
+            person, lambda: bookmark_follows(person.pw_dir, target, old_views)) == CHANGED:
+        say(f'{person.pw_name}: the bookmark of the view points at '
+            f'{os.path.relpath(target, person.pw_dir)}')
+    if here:
+        return source, True, base
+    p = source
+    while not os.path.isdir(p) and p.startswith(person.pw_dir + '/'):
+        p = os.path.dirname(p)
+    return p, False, base
+
+
+def do_received():
+    libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC)
+    conf = config()
+    if not conf['A13_WA_RECEIVED']:
+        say('A13_WA_RECEIVED is empty: no view of WhatsApp\'s photos')
+        return
+    watches = {}
+
+    def settle():
+        for wd in list(watches):
+            libc.inotify_rm_watch(fd, wd)
+        watches.clear()
+        for person in homes():
+            path, is_source, base = keep_view(conf, person)
+            if fd < 0:
+                continue
+            if path:
+                # Android's folder: gone or moved away; a parent: something made
+                mask = IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR
+                if not is_source:
+                    mask |= IN_CREATE | IN_MOVED_TO
+                wd = libc.inotify_add_watch(fd, path.encode(errors='surrogateescape'), mask)
+                if wd >= 0:
+                    watches[wd] = ('source', path)
+            # the person's folders renamed (user-dirs.dirs written anew)
+            config_dir = os.path.join(person.pw_dir, '.config')
+            if os.path.isdir(config_dir):
+                wd = libc.inotify_add_watch(fd, config_dir.encode(errors='surrogateescape'),
+                                            IN_CLOSE_WRITE | IN_MOVED_TO | IN_ONLYDIR)
+                if wd >= 0:
+                    watches[wd] = ('config', config_dir)
+            if base:
+                wd = libc.inotify_add_watch(fd, base.encode(errors='surrogateescape'),
+                                            IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
+                                            IN_DELETE | IN_ONLYDIR)
+                if wd >= 0:
+                    watches[wd] = ('base', base)
+
+    settle()
+    if fd < 0:
+        say('no inotify: the view is made at start only')
+        return
+    say(f'watching {len(watches)} folder(s) for the view of WhatsApp\'s photos')
+    due = None
+    while True:
+        timeout = None if due is None else max(0.0, due - time.monotonic())
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if ready:
+            buf = os.read(fd, 65536)
+            i = 0
+            while i < len(buf):
+                wd, mask, _, length = EVENT.unpack_from(buf, i)
+                name = buf[i + EVENT.size:i + EVENT.size + length].rstrip(b'\0').decode(
+                    errors='surrogateescape')
+                i += EVENT.size + length
+                # (IN_IGNORED: a watch removed, by settle() itself or after
+                # IN_DELETE_SELF, which came first)
+                if mask & IN_IGNORED or wd not in watches:
+                    continue
+                # in the folder of the view only its .hidden matters
+                if watches[wd][0] == 'base' and name != HIDDEN:
+                    continue
+                if watches[wd][0] == 'config' and name != 'user-dirs.dirs':
+                    continue
+                due = time.monotonic() + SETTLE_S
+            continue
+        due = None
+        settle()
+
+
+def do_received_off():
+    """Every view taken away: the ones the folders' names give now and any
+    left in a folder renamed since (by what they show, not by the path)."""
+    conf = config()
+    for person in homes():
+        view = received_view(conf, person)
+        points = views_mounted(conf, person)
+        if view and view[2] not in points and mounted(view[2]):
+            points.append(view[2])
+        for point in points:
+            for _ in range(8):
+                if not mounted(point) or not run(['umount', '-l', point]):
+                    break
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else ''
+    if action == 'mount':
+        do_mount()
+    elif action == 'umount':
+        do_umount()
+    elif action == 'watch':
+        do_watch()
+    elif action == 'received':
+        do_received()
+    elif action == 'received-off':
+        do_received_off()
+    else:
+        sys.exit('usage: a13-waydroid-photos mount | umount | watch | received | received-off')
+
+
+if __name__ == '__main__':
+    main()

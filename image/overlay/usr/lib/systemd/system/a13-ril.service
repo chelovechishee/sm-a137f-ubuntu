@@ -1,0 +1,22 @@
+# Calls and SMS: a13-ril waits for the modem (md1:4) and 45 s of uptime by
+# itself, then runs the Samsung IPC stack and puts the radio on (low power
+# while the WWAN rfkill "modem" is blocked: airplane mode). The voice of a
+# call is a13-speechd's (/usr/bin, next to a13-ril), with the phone's
+# speech parameters from /var/lib/a13-speech/sph_param.bin when they are
+# there. Incoming SMS are kept in /var/lib/a13-sms until an app has taken
+# them. The desktop's apps reach it through a13-mm (a13-mm.service) on
+# /run/a13-ril/mm.sock, which a13-ril makes itself. When it holds off
+# system sleep: /etc/default/a13-ril.
+[Unit]
+Description=Calls and SMS: the modem's Samsung IPC stack, the radio on (a13-ril)
+Requires=a13-modem.service
+After=a13-modem.service systemd-rfkill.service systemd-logind.service
+
+[Service]
+EnvironmentFile=-/etc/default/a13-ril
+ExecStart=/usr/bin/a13-ril
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

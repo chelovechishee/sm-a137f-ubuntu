@@ -1,0 +1,96 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-gnss-root: assembles the small Android root that Samsung's GNSS
+# daemon (mnld) and its HAL need, from the phone's own partitions: system
+# and system_ext read-only from super (the dynamic linker, bionic, liblog,
+# the VNDK v31 libraries), /vendor read-only (mnld, libmnl, gps.default.so,
+# their libraries), /nvdata read-only (the receiver's calibration). Nothing
+# of Samsung's is copied. Run by a13-gnss-run inside its own mount, network
+# and PID namespaces, where every mount here disappears with the run.
+#   a13-gnss-root ROOT TOOLS STATE
+#     ROOT   where to build it (a tmpfs is mounted there)
+#     TOOLS  our files: a13-gnss-client, libgnss-shim.so, props.txt,
+#            mnl.prop, secgps.conf
+#     STATE  kept between runs: STATE/gps (mnld's own data: ephemeris,
+#            almanac, last position), STATE/nvcfg (its almanac copy)
+# A13_GNSS_NMEA_FIFO (a FIFO's path) puts that FIFO at ROOT/dev/a13-nmea.
+# The device mappers a13gnss-system and a13gnss-system_ext must exist
+# (a13-gnss-run makes them).
+set -eu
+R=$1 T=$2 ST=$3
+[ -e /dev/mapper/a13gnss-system ] && [ -e /dev/mapper/a13gnss-system_ext ] || {
+	echo "a13-gnss-root: no a13gnss-system/-system_ext mappers" >&2; exit 1; }
+mountpoint -q /vendor || { echo "a13-gnss-root: /vendor is not mounted" >&2; exit 1; }
+mountpoint -q /nvdata || { echo "a13-gnss-root: /nvdata is not mounted" >&2; exit 1; }
+[ -c /dev/stpgps ] || { echo "a13-gnss-root: no /dev/stpgps" >&2; exit 1; }
+
+mkdir -p "$R"
+mount -t tmpfs -o mode=755,nosuid,nodev tmpfs "$R"
+P=$R/.parts
+mkdir -p "$P/sys" "$P/sysext"
+mount -t f2fs -o ro /dev/mapper/a13gnss-system "$P/sys"
+mount -t f2fs -o ro /dev/mapper/a13gnss-system_ext "$P/sysext"
+
+cd "$R"
+mkdir -p system vendor odm apex/com.android.runtime apex/com.android.vndk.v31 \
+	dev/socket proc sys tmp linkerconfig gnss sdcard mnt/sdcard \
+	data/vendor/gps data/vendor/log data/misc/gps data/agps_supl \
+	mnt/vendor/nvdata mnt/vendor/nvcfg
+mount --bind -o ro "$P/sys/system" system
+mount --bind -o ro /vendor vendor
+
+# an APEX is a zip with its ext4 image stored uncompressed: mount that part
+apex() {
+	set -- "$1" "$2" $(python3 - "$1" <<'PY'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+i = z.getinfo("apex_payload.img")
+assert i.compress_type == zipfile.ZIP_STORED
+f = open(sys.argv[1], "rb")
+f.seek(i.header_offset)
+n, e = struct.unpack("<HH", f.read(30)[26:30])
+print(i.header_offset + 30 + n + e, i.file_size)
+PY
+)
+	mount -t ext4 -o ro,loop,offset="$3",sizelimit="$4" "$1" "$2"
+}
+apex "$P/sys/system/apex/com.android.runtime.apex" apex/com.android.runtime
+apex "$P/sysext/apex/com.android.vndk.v31.apex" apex/com.android.vndk.v31
+
+# our settings over the vendor's (nothing online; see mnl.prop)
+mount --bind -o ro "$T/mnl.prop" vendor/etc/gnss/mnl.prop
+
+# /dev: only what is needed, the receiver's node included
+mount -t tmpfs -o mode=755,nosuid tmpfs dev
+mkdir -p dev/socket
+for d in null zero random urandom stpgps; do
+	: > "dev/$d"
+	mount --bind "/dev/$d" "dev/$d"
+done
+# the NMEA sentences for GeoClue (a13-location): a FIFO made outside, the
+# client writes it (--nmea-out /dev/a13-nmea), the bridge outside reads it
+if [ -n "${A13_GNSS_NMEA_FIFO:-}" ]; then
+	[ -p "$A13_GNSS_NMEA_FIFO" ] || {
+		echo "a13-gnss-root: $A13_GNSS_NMEA_FIFO is not a FIFO" >&2; exit 1; }
+	: > dev/a13-nmea
+	mount --bind "$A13_GNSS_NMEA_FIFO" dev/a13-nmea
+fi
+mount -t proc -o nosuid,nodev,noexec proc proc
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs sys
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs tmp
+
+# data: mnld's own directory is kept; logs and the rest are thrown away
+mount -t tmpfs -o mode=771,nosuid,nodev tmpfs data
+mkdir -p data/vendor/gps data/vendor/log/gps data/misc/gps data/agps_supl
+mkdir -p "$ST/gps" "$ST/nvcfg"
+chmod 700 "$ST"
+install -m 644 "$T/secgps.conf" "$ST/gps/secgps.conf"
+mount --bind "$ST/gps" data/vendor/gps
+mount --bind -o ro /nvdata mnt/vendor/nvdata
+mount --bind "$ST/nvcfg" mnt/vendor/nvcfg
+mount -t tmpfs -o mode=755,nosuid,nodev,size=16m tmpfs sdcard
+mount -t tmpfs -o mode=755,nosuid,nodev,size=16m tmpfs mnt/sdcard
+
+# our client and shim
+mount --bind -o ro "$T" gnss
+echo "a13-gnss-root: ready at $R"

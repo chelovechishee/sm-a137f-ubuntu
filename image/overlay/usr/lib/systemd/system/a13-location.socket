@@ -1,0 +1,18 @@
+# GeoClue's way to the phone's GPS (a13-location): GeoClue's NMEA source
+# connects here only while an app wants an exact location; the first
+# connection starts a13-location.service, which runs the GNSS session.
+# Only GeoClue (group geoclue) may connect.
+[Unit]
+Description=The phone's GPS for GeoClue (NMEA socket)
+
+[Socket]
+ListenStream=/run/a13-location/nmea.sock
+SocketUser=root
+SocketGroup=geoclue
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

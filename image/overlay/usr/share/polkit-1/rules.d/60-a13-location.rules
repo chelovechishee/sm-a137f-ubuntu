@@ -1,0 +1,13 @@
+// The quick settings' «Геопозиция» (a13-phone@a13, location.js): turned
+// off, it stops a13-location.service (the phone's GPS for GeoClue) at once
+// instead of after its 15 s linger. The person at the phone (an active
+// local session) may stop that one unit, nothing else; starting it stays
+// with its socket (GeoClue's connection).
+polkit.addRule(function (action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "a13-location.service" &&
+        action.lookup("verb") === "stop" &&
+        subject.local && subject.active)
+        return polkit.Result.YES;
+    return polkit.Result.NOT_HANDLED;
+});

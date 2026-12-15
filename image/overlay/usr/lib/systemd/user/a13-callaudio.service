@@ -1,0 +1,22 @@
+# callaudiod's D-Bus service for GNOME Calls (org.mobian_project.CallAudio
+# on the session bus): its loudspeaker and mute buttons, passed on to
+# a13-mm and a13-ril. It also tells the modem when the screen goes off and
+# on. Started with the session (systemctl --global enable) and, should it be
+# missing, by D-Bus activation
+# (/usr/share/dbus-1/services/org.mobian_project.CallAudio.service).
+# Not for system users (the GDM greeter).
+[Unit]
+Description=Call audio for GNOME Calls: the loudspeaker and mute (a13-callaudio)
+PartOf=gnome-session.target
+After=gnome-session.target
+ConditionUser=!@system
+
+[Service]
+Type=dbus
+BusName=org.mobian_project.CallAudio
+ExecStart=/usr/bin/a13-callaudio
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=gnome-session.target

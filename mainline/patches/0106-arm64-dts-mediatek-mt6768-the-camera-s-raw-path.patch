@@ -1,0 +1,49 @@
+From 6765f67743e83a08a81803d2502fcc8d26bd1f26 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 14:59:28 +0000
+Subject: [PATCH 106/131] arm64: dts: mediatek: mt6768: the camera's raw path
+
+SENINF (its common block, four inputs and six muxes), the first CAMSV
+engine (interrupt 258) and SMI larb 3, in the CAM power domain with the
+camsys gates and SENINF's functional clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 64f6e2091..b90dfa761 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -1141,6 +1141,27 @@ camsys: clock-controller@1a000000 {
+ 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+ 		};
+ 
++		/*
++		 * The camera's raw path: SENINF (its common block, four inputs,
++		 * six muxes), the first CAMSV engine, and SMI larb 3, which
++		 * carries their DMA and is set to physical addresses
++		 */
++		camera@1a040000 {
++			compatible = "mediatek,mt6768-camsv";
++			reg = <0 0x1a040000 0 0x8000>,
++			      <0 0x1a050000 0 0x1000>,
++			      <0 0x1a002000 0 0x1000>;
++			reg-names = "seninf", "camsv", "larb";
++			interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&camsys CLK_CAM>, <&camsys CLK_CAMTG>,
++				 <&camsys CLK_CAM_SENINF>, <&camsys CLK_CAMSV0>,
++				 <&camsys CLK_CAM_LARB3>,
++				 <&topckgen CLK_TOP_SENINF_SEL>;
++			clock-names = "cam", "camtg", "seninf", "camsv", "larb",
++				      "seninf-top";
++			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
++		};
++
+ 		/*
+ 		 * The cellular modem, MD1: CCIF0 (the mailboxes to it, the AP's
+ 		 * side and the MD's) and the MD's registers the AP sets up before
+-- 
+2.53.0
+

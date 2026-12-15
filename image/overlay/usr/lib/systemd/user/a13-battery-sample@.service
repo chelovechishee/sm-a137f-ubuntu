@@ -1,0 +1,15 @@
+# «Батарея»: one sample of the battery counters (/usr/lib/a13-battery/
+# batterylib.py): the instance is the reason (timer, screen, app, charger,
+# open). Started by a13-battery-sample.timer and by the a13-phone extension
+# (battery.js) over systemd's D-Bus API; a sample asked for by an event
+# within 20 s of the last one is skipped (but the charger's and the timer's).
+[Unit]
+Description=Battery use by app: a sample (%i)
+ConditionUser=!@system
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/lib/a13-battery/batterylib.py sample %i
+Nice=10
+IOSchedulingClass=idle
+SyslogIdentifier=a13-battery

@@ -1,0 +1,15 @@
+[Unit]
+Description=Wi-Fi: MediaTek's driver with this phone's calibration
+Requires=a13-wmt.service nvdata.mount
+After=a13-wmt.service nvdata.mount
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/a13-wifi on
+ExecStop=/usr/sbin/a13-wifi off
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

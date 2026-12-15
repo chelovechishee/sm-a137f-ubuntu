@@ -1,0 +1,38 @@
+From 231de2496c1b8bdda846932530c99d9b72dac061 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 13:30:06 +0000
+Subject: [PATCH 095/131] dt-bindings: clock: mediatek,mt6768: the camera
+ subsystem's gates
+
+CAMSYS at 0x1a000000 gates SMI larb 3, the ISP, the sensor interface,
+the three CAMSV DMA engines and the CCU. Number its gates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/dt-bindings/clock/mediatek,mt6768-clk.h | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/include/dt-bindings/clock/mediatek,mt6768-clk.h b/include/dt-bindings/clock/mediatek,mt6768-clk.h
+index 5ac51ed67..909afa4d2 100644
+--- a/include/dt-bindings/clock/mediatek,mt6768-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6768-clk.h
+@@ -313,4 +313,16 @@
+ #define CLK_MCU_BUS_SEL                          2
+ #define CLK_MCU_NR_CLK                           3
+ 
++/* CAMSYS: the camera subsystem's gates, inside the CAM power domain */
++#define CLK_CAM_LARB3                            0
++#define CLK_CAM_DFP_VAD                          1
++#define CLK_CAM                                  2
++#define CLK_CAMTG                                3
++#define CLK_CAM_SENINF                           4
++#define CLK_CAMSV0                               5
++#define CLK_CAMSV1                               6
++#define CLK_CAMSV2                               7
++#define CLK_CAM_CCU                              8
++#define CLK_CAM_NR_CLK                           9
++
+ #endif /* _DT_BINDINGS_CLK_MT6768_H */
+-- 
+2.53.0
+

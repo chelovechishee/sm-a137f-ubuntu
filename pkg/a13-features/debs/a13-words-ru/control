@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-words-ru
+Architecture: arm64
+Depends: libc6, libsystemd0
+Description: the keyboard's word suggestions, Russian and English
+ Word suggestions, next-word prediction and typo correction for the
+ on-screen keyboard (a13-words, started by D-Bus on the keyboard's first
+ call), with its word list: 200 000 Russian and 30 000 English words. The
+ word list is CC BY-SA 4.0, see /usr/share/doc/a13-words-ru.

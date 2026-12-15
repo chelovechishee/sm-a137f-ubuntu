@@ -1,0 +1,291 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-mtp: the phone's photos, videos and downloads on a computer over the
+# USB cable (MTP, as an Android phone's «Передача файлов»), for as long as
+# the person lets it: from their tap on «Передать фото» (a13-mtp-notify, in
+# their session) until they lock the phone or the cable comes out.
+#
+# The USB gadget g1 of the initramfs (RNDIS network usb0 + ACM console
+# ttyGS0, boot/initramfs/init) stays as it is at boot. While MTP is on, a
+# FunctionFS function (ffs.mtp) served by umtp-responder (umtprd, run by
+# a13-mtp@USER.service as that user, in a sandbox that sees only the shared
+# folders) is linked into the same configuration after RNDIS and ACM, and
+# the gadget is bound again: the computer sees the phone re-plugged with one
+# more interface (06/01/01, «Still image», MTP), and the network and the
+# console come back as they were. Off: the gadget is bound again without it.
+# Every failure on the way ends in "off", so the network is never left out.
+#
+#   a13-mtp prepare USER   (a13-mtp-share@USER, root) the checks, the FunctionFS
+#                          instance and its mount (owned by USER), the shared
+#                          folders, umtprd's configuration
+#   a13-mtp attach         (ExecStartPost, root) once umtprd has written its
+#                          descriptors: the function into the gadget
+#   a13-mtp detach         (ExecStop) the gadget back as at boot
+#   a13-mtp stop           (a13-mtp-share@USER stops) detach + the mounts and the instance
+#   a13-mtp guard USER     (a13-mtp-guard@USER.service) stops MTP when the
+#                          session locks or leaves the screen, or no computer
+#                          is on the cable for GRACE s
+#   a13-mtp status         on or off, the UDC state, the session
+#   a13-mtp can USER       exit 0 when MTP could start now (a computer on the
+#                          cable, USER's session on the screen and unlocked)
+#
+# Shared (each its own MTP storage, read-write): the user's XDG pictures
+# folder as "Photos" (the camera saves in its Camera folder), videos as
+# "Videos", downloads as "Downloads", in the user's language (user_lang:
+# Russian «Фото», «Видео», «Загрузки»; a13-mtp-notify's card names them
+# the same way). Nothing else of the home: umtprd runs
+# with /home and /root inaccessible (ProtectHome) and sees the three folders
+# only through bind mounts under /run/a13-mtp/share.
+#
+# A computer, not a charger: the UDC is "configured" only after a USB host
+# has enumerated the gadget; a wall charger or a charge-only cable never gets
+# it there. But the UDC does not leave "configured" when the cable comes out
+# (with the T-PHY's forced VBUS MUSB sees only the bus suspend; dummy_hcd's
+# soft disconnect, the same), so the cable itself is the charger's: the
+# SM5714's online (VBUS) and usb_type (BC1.2: SDP or CDP is a computer's
+# port, DCP a wall charger). A13MTP_CHARGER names another power supply (the
+# twin's test_usb); with none, the UDC state alone.
+set -u
+G=${A13MTP_GADGET:-/sys/kernel/config/usb_gadget/g1}
+RUN=${A13MTP_RUN:-/run/a13-mtp}
+GRACE=${A13MTP_GRACE:-5}
+CHARGER=${A13MTP_CHARGER:-/sys/class/power_supply/sm5714-charger}
+FUNC=$G/functions/ffs.mtp
+LINK=$G/configs/c.1/ffs.mtp
+FFS=$RUN/ffs
+SHARE=$RUN/share
+CONF=$RUN/umtprd.conf
+
+log() { echo "a13-mtp: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+udc_name() {	# the UDC the gadget is (or was) bound to
+	local u
+	u=$(cat "$G/UDC" 2>/dev/null)
+	[ -n "$u" ] || u=$(cat "$RUN/udc" 2>/dev/null)
+	[ -n "$u" ] || u=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	echo "$u"
+}
+
+udc_state() { cat "/sys/class/udc/$(udc_name)/state" 2>/dev/null; }
+
+cable_on() {	# VBUS from something that is not a wall charger (DCP)
+	[ -e "$CHARGER/online" ] || return 0
+	[ "$(cat "$CHARGER/online" 2>/dev/null)" = 1 ] || return 1
+	! grep -q '\[DCP\]' "$CHARGER/usb_type" 2>/dev/null
+}
+
+host_on() { [ "$(udc_state)" = configured ] && cable_on; }
+
+# the user's graphical session (loginctl's Display): on seat0, on the
+# screen (Active) and not locked (LockedHint, which GNOME Shell sets with its
+# lock screen)
+session_open() {
+	local s p active=no locked=yes seat= remote=yes
+	s=$(loginctl show-user "$1" -p Display --value 2>/dev/null)
+	[ -n "$s" ] || return 1
+	while IFS='=' read -r k v; do
+		case $k in
+			Active) active=$v ;;
+			LockedHint) locked=$v ;;
+			Seat) seat=$v ;;
+			Remote) remote=$v ;;
+		esac
+	done < <(loginctl show-session "$s" -p Active -p LockedHint -p Seat -p Remote 2>/dev/null)
+	[ "$active" = yes ] && [ "$locked" = no ] && [ "$seat" = seat0 ] && [ "$remote" = no ]
+}
+
+# the user's language, as their session gets it: AccountsService's
+# Language (chosen at the first run or in Settings), else the system's
+# (/etc/default/locale); "ru" or "en" (the languages these names have)
+user_lang() {	# USER
+	local l
+	l=$(sed -n 's/^Language=//p' "/var/lib/AccountsService/users/$1" 2>/dev/null | head -n1)
+	[ -n "$l" ] || l=$(sed -n 's/^LANGUAGE=//p; s/^LANG=//p' /etc/default/locale 2>/dev/null | tr -d '"' | head -n1)
+	case $l in ru*) echo ru ;; *) echo en ;; esac
+}
+
+# a folder of the user's from ~/.config/user-dirs.dirs (KEY: PICTURES,
+# VIDEOS, DOWNLOAD), DEFAULT when it is not set there; only a folder inside
+# the home, never the home itself
+user_dir() {	# HOME KEY DEFAULT
+	local home=$1 key=$2 def=$3 v d
+	v=$(sed -n "s/^XDG_${key}_DIR=\"\(.*\)\"\$/\1/p" "$home/.config/user-dirs.dirs" 2>/dev/null | tail -n1)
+	case $v in
+		'$HOME/'?*) d=$home/${v#\$HOME/} ;;
+		/*) d=$v ;;
+		*) d=$home/$def ;;
+	esac
+	case "/$d/" in */../*|*/./*) d=$home/$def ;; esac
+	case $d in "$home"/?*) ;; *) d=$home/$def ;; esac
+	echo "$d"
+}
+
+# the gadget's device class while MTP is on: EF/02/01 (interface
+# association), so that Windows takes each function (RNDIS, ACM, MTP) as one
+# device; at boot it is 00/00/00, which is put back
+set_class() {	# CLASS SUBCLASS PROTOCOL
+	echo "$1" > "$G/bDeviceClass" && echo "$2" > "$G/bDeviceSubClass" && echo "$3" > "$G/bDeviceProtocol"
+}
+
+bind() {	# the gadget onto its UDC (again)
+	local u
+	u=$(udc_name)
+	[ -n "$(cat "$G/UDC" 2>/dev/null)" ] && return 0
+	[ -n "$u" ] && echo "$u" > "$G/UDC"
+}
+
+unbind() { [ -z "$(cat "$G/UDC" 2>/dev/null)" ] || echo "" > "$G/UDC"; }
+
+detach() {	# the gadget as at boot: RNDIS + ACM, class as saved, bound
+	local saved now
+	saved=$(cat "$RUN/class" 2>/dev/null)
+	now="$(cat "$G/bDeviceClass" "$G/bDeviceSubClass" "$G/bDeviceProtocol" 2>/dev/null | tr '\n' ' ')"
+	if [ -L "$LINK" ] || { [ -n "$saved" ] && [ "$saved" != "$now" ]; }; then
+		[ -f "$RUN/udc" ] || udc_name > "$RUN/udc"
+		unbind
+		rm -f "$LINK"
+		[ -n "$saved" ] && set_class $saved
+	fi
+	bind || log "cannot bind the gadget to $(udc_name)"
+	[ -n "$(cat "$G/UDC" 2>/dev/null)" ]
+}
+
+cleanup() {	# the mounts, the FunctionFS instance, the files of this run
+	local m
+	for m in "$SHARE"/*; do
+		[ -d "$m" ] || continue
+		mountpoint -q "$m" && umount "$m"
+		rmdir "$m" 2>/dev/null
+	done
+	rmdir "$SHARE" 2>/dev/null
+	mountpoint -q "$FFS" && umount "$FFS"
+	rmdir "$FFS" 2>/dev/null
+	[ -d "$FUNC" ] && rmdir "$FUNC"
+	rm -f "$CONF" "$RUN/class" "$RUN/udc" "$RUN/user"
+	return 0
+}
+
+lock() {
+	mkdir -p "$RUN"
+	exec 9> "$RUN.lock"
+	flock -w 20 9 || die "busy"
+}
+
+prepare() {	# USER
+	local user=$1 uid gid home dirs key def name d real
+	lock
+	[ -d "$G" ] || die "no USB gadget ($G)"
+	[ -n "$(cat "$G/UDC" 2>/dev/null)" ] || die "the USB gadget is not bound"
+	host_on || die "no computer on the cable (UDC $(udc_name): $(udc_state))"
+	session_open "$user" || die "the session of $user is not on the screen or is locked"
+	uid=$(id -u "$user") && gid=$(id -g "$user") || die "no user $user"
+	home=$(getent passwd "$user" | cut -d: -f6)
+	[ -d "$home" ] || die "no home for $user"
+	# leftovers of a run that did not end well
+	detach; cleanup
+	chmod 755 "$RUN"
+	cat "$G/UDC" > "$RUN/udc"
+	cat "$G/bDeviceClass" "$G/bDeviceSubClass" "$G/bDeviceProtocol" | tr '\n' ' ' > "$RUN/class"
+	echo "$user" > "$RUN/user"
+	mkdir "$FUNC" || die "no FunctionFS in the kernel (CONFIG_USB_CONFIGFS_F_FS)"
+	mkdir -p "$FFS"
+	mount -t functionfs -o "uid=$uid,gid=$gid,rmode=0700,fmode=0600" mtp "$FFS" || { cleanup; die "cannot mount FunctionFS"; }
+	install -d -m 700 -o "$uid" -g "$gid" "$SHARE"
+	{
+		echo "# a13-mtp for $user, $(date '+%F %T')"
+		echo "loop_on_disconnect 1"
+		if [ "$(user_lang "$user")" = ru ]; then
+			set -- "PICTURES Изображения photos Фото" "VIDEOS Видео videos Видео" "DOWNLOAD Загрузки downloads Загрузки"
+		else
+			set -- "PICTURES Pictures photos Photos" "VIDEOS Videos videos Videos" "DOWNLOAD Downloads downloads Downloads"
+		fi
+		for e in "$@"; do
+			set -- $e
+			key=$1 def=$2 name=$3
+			shift 3
+			d=$(user_dir "$home" "$key" "$def")
+			[ -d "$d" ] || runuser -u "$user" -- mkdir -p "$d" || continue
+			# a link must not lead out of the home
+			real=$(realpath -e "$d" 2>/dev/null) || continue
+			case $real in "$home"/?*) ;; *) log "$d is outside $home: not shared"; continue ;; esac
+			install -d -m 700 -o "$uid" -g "$gid" "$SHARE/$name"
+			mount --bind "$real" "$SHARE/$name" || continue
+			echo "storage \"$SHARE/$name\" \"$*\" \"rw\""
+		done
+		echo 'manufacturer "Samsung"'
+		echo 'product "Galaxy A13"'
+		echo "serial \"$(cat "$G/strings/0x409/serialnumber" 2>/dev/null || echo a13)\""
+		echo 'firmware_version "Ubuntu"'
+		echo 'interface "MTP"'
+		echo "usb_vendor_id $(cat "$G/idVendor")"
+		echo "usb_product_id $(cat "$G/idProduct")"
+		echo 'usb_class 0x6'
+		echo 'usb_subclass 0x1'
+		echo 'usb_protocol 0x1'
+		echo 'usb_dev_version 0x0100'
+		echo 'umask 022'
+		echo 'usb_functionfs_mode 0x1'
+		echo "usb_dev_path \"$FFS/ep0\""
+		echo "usb_epin_path \"$FFS/ep1\""
+		echo "usb_epout_path \"$FFS/ep2\""
+		echo "usb_epint_path \"$FFS/ep3\""
+		echo 'usb_max_packet_size 0x200'
+	} > "$CONF.new"
+	grep -q '^storage ' "$CONF.new" || { rm -f "$CONF.new"; cleanup; die "no folder to share"; }
+	chmod 644 "$CONF.new"
+	mv -f "$CONF.new" "$CONF"
+	log "ready for $user: $(grep -c '^storage ' "$CONF") folders"
+}
+
+attach() {
+	local n=0
+	lock
+	# umtprd has written its descriptors once the endpoints are there
+	while [ ! -e "$FFS/ep1" ]; do
+		[ $n -ge 100 ] && { detach; die "umtprd did not start its function"; }
+		sleep 0.1
+		n=$((n + 1))
+	done
+	unbind
+	set_class 0xEF 0x02 0x01
+	ln -s "$FUNC" "$LINK" || { detach; die "cannot add the function"; }
+	if ! echo "$(cat "$RUN/udc")" > "$G/UDC"; then
+		detach
+		die "the gadget did not bind with MTP: back without it"
+	fi
+	log "on: $(ls "$G/configs/c.1" | grep -c '\.') functions on $(cat "$G/UDC")"
+}
+
+guard() {	# USER
+	local user=$1 away=0 why=
+	while :; do
+		sleep 1
+		[ -L "$LINK" ] || { why="the function is gone"; break; }
+		session_open "$user" || { why="the phone is locked or the session left the screen"; break; }
+		if host_on; then
+			away=0
+		else
+			away=$((away + 1))
+			[ $away -ge "$GRACE" ] && { why="no computer on the cable (UDC $(udc_state), charger $(cat "$CHARGER/online" 2>/dev/null))"; break; }
+		fi
+	done
+	log "off: $why"
+	systemctl --no-block stop "a13-mtp@$user.service"
+}
+
+case "${1:-status}" in
+	prepare) [ $# -eq 2 ] || die "prepare USER"; prepare "$2" ;;
+	attach) attach ;;
+	detach) lock; detach ;;
+	stop) lock; detach; r=$?; cleanup; log "off"; exit $r ;;
+	guard) [ $# -eq 2 ] || die "guard USER"; guard "$2" ;;
+	can) [ $# -eq 2 ] || die "can USER"; [ -n "$(cat "$G/UDC" 2>/dev/null)" ] && host_on && session_open "$2" ;;
+	status)
+		if [ -L "$LINK" ]; then echo "on ($(cat "$RUN/user" 2>/dev/null))"; else echo off; fi
+		echo "udc $(udc_name): $(udc_state)"
+		echo "charger: online $(cat "$CHARGER/online" 2>/dev/null), $(cat "$CHARGER/usb_type" 2>/dev/null)"
+		echo "functions: $(ls "$G/configs/c.1" 2>/dev/null | grep '\.' | tr '\n' ' ')"
+		;;
+	*) echo "usage: a13-mtp prepare USER | attach | detach | stop | guard USER | can USER | status" >&2; exit 2 ;;
+esac

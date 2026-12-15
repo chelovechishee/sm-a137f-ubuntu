@@ -1,0 +1,175 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# a13-power-windows: the battery's drain in the idle stretches that
+# happened, from a13-sleepd's power log (/var/lib/a13-sleepd/power.jsonl,
+# its older half .1, and what waits in /run/a13-sleepd.power).
+#
+# a13-sleepd writes a line only when the phone is awake anyway: at each
+# resume, as the screen goes off and on, with its hourly summary. Each
+# line has the battery's readings (charge_now in uAh, current_avg in uA,
+# ...), the charger's state, the configuration (the kernel's build, the
+# Wi-Fi driver's sleep settings) and a13-sleepd's counters since its start
+# (sleeps, seconds asleep, wakes by kind).
+#
+# An idle window: the screen off and no charger from one line to the
+# last before the screen goes on, a charger comes, a13-sleepd starts again
+# or the configuration changes; the first --skip minutes left out (the
+# gauge's charge lags some 20 min, and the use before still shows in it).
+# For each window of --min hours or more: the drain in mA from charge_now
+# (5 mAh steps: +-10 % over 2 h at 25 mA), the mean of current_avg taken
+# at the resumes (the gauge's average over the sleep before), the share
+# of it asleep, wakes an hour by kind. Then the same per configuration,
+# the windows weighted by their length.
+#
+# Usage: a13-power-windows [--min H] [--skip MIN] [--json] [FILE...]
+#   (on the PC: scp the phone's /var/lib/a13-sleepd/power.jsonl* and give
+#   them as FILEs)
+
+import argparse
+import glob
+import json
+import sys
+import time
+
+LOGS = ('/var/lib/a13-sleepd/power.jsonl.1', '/var/lib/a13-sleepd/power.jsonl',
+        '/run/a13-sleepd.power')
+
+
+def load(paths):
+    recs = []
+    for p in paths:
+        try:
+            with open(p) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and 'wall' in r and 'boot' in r:
+                        recs.append(r)
+        except OSError:
+            continue
+    recs.sort(key=lambda r: r['wall'])
+    return recs
+
+
+def breaks(prev, r):
+    """Whether r cannot be in the same idle window as prev."""
+    if r.get('lit') or r.get('ac') or prev.get('ac'):
+        return True
+    if r['boot'] < prev['boot'] or r.get('sleeps', 0) < prev.get('sleeps', 0):
+        return True             # a reboot, or a13-sleepd started again
+    if r.get('cfg') != prev.get('cfg'):
+        return True
+    # the clocks disagree: a jump of the wall clock, or lines lost
+    return abs((r['wall'] - prev['wall']) - (r['boot'] - prev['boot'])) > 120
+
+
+def runs(recs):
+    run = []
+    for r in recs:
+        if run and breaks(run[-1], r):
+            yield run
+            run = []
+        if r.get('lit') or r.get('ac'):
+            continue
+        run.append(r)
+    if run:
+        yield run
+
+
+def window(run, skip_s):
+    start = next((r for r in run if r['boot'] - run[0]['boot'] >= skip_s), None)
+    if start is None:
+        return None
+    w = [r for r in run if r['boot'] >= start['boot']]
+    a, b = w[0], w[-1]
+    hours = (b['boot'] - a['boot']) / 3600
+    if hours <= 0:
+        return None
+    out = {'from': a['wall'], 'to': b['wall'], 'hours': hours, 'cfg': a.get('cfg', '?'),
+           'lines': len(w)}
+    if isinstance(a.get('charge_now'), int) and isinstance(b.get('charge_now'), int):
+        out['ma_charge'] = (a['charge_now'] - b['charge_now']) / 1000 / hours
+    # current_avg at the resumes: the gauge's average over the sleep before
+    # (negative: discharging)
+    avg = [-r['current_avg'] / 1000 for r in w[1:]
+           if r.get('ev') == 'resume' and isinstance(r.get('current_avg'), int)]
+    if avg:
+        out['ma_avg'] = sum(avg) / len(avg)
+    if isinstance(a.get('capacity'), int) and isinstance(b.get('capacity'), int):
+        out['pct'] = a['capacity'] - b['capacity']
+    span = b['boot'] - a['boot']
+    out['asleep'] = (b.get('asleep_s', 0) - a.get('asleep_s', 0)) / span
+    out['wakes_h'] = (b.get('sleeps', 0) - a.get('sleeps', 0)) / hours
+    kinds = {}
+    for k, v in b.get('wakes', {}).items():
+        d = v - a.get('wakes', {}).get(k, 0)
+        if d:
+            kinds[k] = d / hours
+    out['by_kind'] = kinds
+    return out
+
+
+def fmt_time(t):
+    return time.strftime('%m-%d %H:%M', time.localtime(t))
+
+
+def num(v, f='{:.1f}'):
+    return f.format(v) if v is not None else '-'
+
+
+def main():
+    ap = argparse.ArgumentParser(description="mA per idle window from a13-sleepd's power log")
+    ap.add_argument('--min', type=float, default=2.0, help='hours a window lasts at least (2)')
+    ap.add_argument('--skip', type=float, default=20.0,
+                    help='minutes left out at the start of each window (20)')
+    ap.add_argument('--json', action='store_true', help='the windows as JSON lines')
+    ap.add_argument('files', nargs='*', help="power logs (default: the phone's own)")
+    args = ap.parse_args()
+
+    paths = [p for f in args.files for p in (sorted(glob.glob(f)) or [f])] or LOGS
+    recs = load(paths)
+    if not recs:
+        print('no power log lines (a13-sleepd writes them with its hourly summary)')
+        return 1
+    wins = [w for w in (window(r, args.skip * 60) for r in runs(recs))
+            if w and w['hours'] >= args.min]
+    if args.json:
+        for w in wins:
+            print(json.dumps(w))
+        return 0
+    if not wins:
+        print(f'{len(recs)} lines, no idle window of {args.min:g} h or more yet')
+        return 0
+
+    print(f'{"from":11}  {"to":11}  {"h":>5}  {"mA chg":>6}  {"mA avg":>6}  {"%":>3}'
+          f'  {"asleep":>6}  {"wakes/h":>7}  by kind /h')
+    cfgs = {}
+    for w in wins:
+        kinds = ', '.join(f'{k} {v:.1f}' for k, v in sorted(w['by_kind'].items())) or '-'
+        print(f'{fmt_time(w["from"])}  {fmt_time(w["to"])}  {w["hours"]:5.1f}'
+              f'  {num(w.get("ma_charge")):>6}  {num(w.get("ma_avg")):>6}'
+              f'  {num(w.get("pct"), "{:d}"):>3}  {100 * w["asleep"]:5.0f}%'
+              f'  {w["wakes_h"]:7.1f}  {kinds}')
+        c = cfgs.setdefault(w['cfg'], {'h': 0.0, 'mah': 0.0, 'hc': 0.0, 'n': 0,
+                                       'asleep': 0.0, 'wakes': 0.0})
+        c['n'] += 1
+        c['h'] += w['hours']
+        c['asleep'] += w['asleep'] * w['hours']
+        c['wakes'] += w['wakes_h'] * w['hours']
+        if w.get('ma_charge') is not None:
+            c['mah'] += w['ma_charge'] * w['hours']
+            c['hc'] += w['hours']
+    print('\nper configuration (windows weighted by their length):')
+    for cfg, c in cfgs.items():
+        ma = c['mah'] / c['hc'] if c['hc'] else None
+        print(f'  {c["n"]} windows, {c["h"]:.1f} h: {num(ma)} mA,'
+              f' {100 * c["asleep"] / c["h"]:.0f} % asleep, {c["wakes"] / c["h"]:.1f} wakes/h')
+        print(f'    {cfg}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

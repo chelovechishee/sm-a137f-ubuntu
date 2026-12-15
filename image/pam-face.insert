@@ -1,0 +1,2 @@
+# face unlock (a13-faced): the PIN was accepted, face unlock may follow
+auth	optional	pam_exec.so quiet /usr/lib/a13-face/a13-face-pin

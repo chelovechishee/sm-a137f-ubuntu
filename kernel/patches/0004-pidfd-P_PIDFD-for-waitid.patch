@@ -1,0 +1,130 @@
+From c30a038d2178d4af55aae08246e25cdf777bec8e Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 23:21:57 +0000
+Subject: [PATCH] pidfd: P_PIDFD for waitid()
+
+GLib 2.80 (Ubuntu 24.04) watches its children through pidfds: when
+pidfd_open() works it waits for them with waitid(P_PIDFD), which this
+tree lacks; Android's backport stopped at pidfd_open() and poll(). GLib
+then never reaps a child (gnome-session's helpers stay zombies and the
+GNOME session never starts). This is the upstream change of 5.4,
+3695eae5fee0 ("pidfd: add P_PIDFD to waitid()").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/linux/pid.h       |  4 ++++
+ include/uapi/linux/wait.h |  1 +
+ kernel/exit.c             | 33 ++++++++++++++++++++++++++++++---
+ kernel/fork.c             |  8 ++++++++
+ 4 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/pid.h b/include/linux/pid.h
+index a82d2f739..df9883849 100644
+--- a/include/linux/pid.h
++++ b/include/linux/pid.h
+@@ -71,6 +71,10 @@ extern struct pid init_struct_pid;
+ 
+ extern const struct file_operations pidfd_fops;
+ 
++struct file;
++
++extern struct pid *pidfd_pid(const struct file *file);
++
+ static inline struct pid *get_pid(struct pid *pid)
+ {
+ 	if (pid)
+diff --git a/include/uapi/linux/wait.h b/include/uapi/linux/wait.h
+index ac49a220c..85b809fc9 100644
+--- a/include/uapi/linux/wait.h
++++ b/include/uapi/linux/wait.h
+@@ -17,6 +17,7 @@
+ #define P_ALL		0
+ #define P_PID		1
+ #define P_PGID		2
++#define P_PIDFD		3
+ 
+ 
+ #endif /* _UAPI_LINUX_WAIT_H */
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 1a7539db5..f51e6059a 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -1555,6 +1555,23 @@ end:
+ 	return retval;
+ }
+ 
++static struct pid *pidfd_get_pid(unsigned int fd)
++{
++	struct fd f;
++	struct pid *pid;
++
++	f = fdget(fd);
++	if (!f.file)
++		return ERR_PTR(-EBADF);
++
++	pid = pidfd_pid(f.file);
++	if (!IS_ERR(pid))
++		get_pid(pid);
++
++	fdput(f);
++	return pid;
++}
++
+ static long kernel_waitid(int which, pid_t upid, struct waitid_info *infop,
+ 			  int options, struct rusage *ru)
+ {
+@@ -1577,19 +1594,29 @@ static long kernel_waitid(int which, pid_t upid, struct waitid_info *infop,
+ 		type = PIDTYPE_PID;
+ 		if (upid <= 0)
+ 			return -EINVAL;
++
++		pid = find_get_pid(upid);
+ 		break;
+ 	case P_PGID:
+ 		type = PIDTYPE_PGID;
+ 		if (upid <= 0)
+ 			return -EINVAL;
++
++		pid = find_get_pid(upid);
++		break;
++	case P_PIDFD:
++		type = PIDTYPE_PID;
++		if (upid < 0)
++			return -EINVAL;
++
++		pid = pidfd_get_pid(upid);
++		if (IS_ERR(pid))
++			return PTR_ERR(pid);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+-	if (type < PIDTYPE_MAX)
+-		pid = find_get_pid(upid);
+-
+ 	wo.wo_type	= type;
+ 	wo.wo_pid	= pid;
+ 	wo.wo_flags	= options;
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 8bcc2b00a..d9e493343 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1865,6 +1865,14 @@ const struct file_operations pidfd_fops = {
+ #endif
+ };
+ 
++struct pid *pidfd_pid(const struct file *file)
++{
++	if (file->f_op == &pidfd_fops)
++		return file->private_data;
++
++	return ERR_PTR(-EBADF);
++}
++
+ /**
+  * pidfd_create() - Create a new pid file descriptor.
+  *
+-- 
+2.53.0
+

@@ -1,0 +1,10 @@
+# a13-location (usr/sbin/a13-location): the phone's GPS for GeoClue.
+# a13-gnss-run's place (GPS stage 2 puts it in /root/gnss)
+#A13_LOCATION_RUN=/root/gnss/a13-gnss-run
+# seconds: the receiver stays on this long after the last app stopped asking
+#A13_LOCATION_LINGER=15
+# off after the screen has been off this long, on again with the screen
+#A13_LOCATION_SCREEN_OFF_GRACE=60
+# no fix in this long: off for A13_LOCATION_PAUSE, then try again
+#A13_LOCATION_SEARCH_LIMIT=900
+#A13_LOCATION_PAUSE=600

@@ -1,0 +1,95 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-poweroff-alarm: Clocks' alarms ring with the phone powered off.
+#
+# As on Android: at power-off (not a reboot) the RTC is set to power the
+# phone on LEAD seconds before the next alarm of Clocks; it boots, the
+# session starts (autologin, locked) and a13-alarm-wake starts Clocks for
+# the alarm, which rings at its minute. Booted so, the phone stays on.
+#
+# The kernel does the power-on: with "mediatek,power-on-alarm" on the RTC
+# (rtc-mt6397), the RTC alarm set at power-off becomes the power-on time
+# that the preloader checks when the alarm starts the phone. Here only the
+# alarm is set, through wakealarm, as for a wake from sleep. With a charger
+# in, the phone is not off but in the initramfs's charging screen, which
+# gives way to Ubuntu at that power-on time (boot/initramfs/init).
+#
+#   save          (a13-poweroff-alarm.path, as root) keeps a copy of
+#                 a13-alarm-wake's plan of the alarms in /run: the plan in
+#                 /run/user/UID goes when the session ends, before the
+#                 power-off; a plan gone leaves the last copy.
+#   arm poweroff  (systemd-shutdown's hook, the last step before the power
+#                 goes) sets the RTC from that copy: the next alarm not yet
+#                 ringing ("at" after now), LEAD s before it, or MIN s from
+#                 now if that is later (the power-off itself must be over
+#                 first). Any alarm left in the RTC (a wake from sleep) is
+#                 cleared first: only an alarm of Clocks powers the phone
+#                 on. No copy at all (a13-alarm-wake never ran this boot):
+#                 the RTC is left as it is. Any other first argument
+#                 (reboot, halt, kexec): nothing.
+#
+# Boot to a working Shell with Clocks: the preloader and LK ~15 s, the
+# kernel and Ubuntu to the session 25-45 s, Clocks in the background a few
+# seconds more: LEAD 180 s leaves room for a slow boot (a file system
+# check). A13_PA_ROOT (the PC's tests only) puts every path below a folder.
+R=${A13_PA_ROOT:-}
+PLANS="$R/run/user/*/a13-alarm-wake.json"
+SAVED=$R/run/a13-poweroff-alarm/plan.json
+RTC=$R/sys/class/rtc/rtc0/wakealarm
+LEAD=180
+MIN=60
+
+say() {
+	# the journal is gone in systemd-shutdown: the kernel's log (and its
+	# copy in ramoops) has it
+	if [ -w "$R/dev/kmsg" ]; then
+		echo "a13-poweroff-alarm: $*" > "$R/dev/kmsg"
+	else
+		echo "$*"
+	fi
+}
+hm() { date -d "@$1" '+%d.%m %H:%M:%S'; }
+
+save() {
+	# the newest plan (one user on the phone; more: the last written)
+	f=$(ls -t $PLANS 2>/dev/null | head -n 1)
+	[ -n "$f" ] || exit 0
+	mkdir -p "${SAVED%/*}"
+	cp "$f" "$SAVED.new" && mv -f "$SAVED.new" "$SAVED"
+}
+
+arm() {
+	[ "$1" = poweroff ] || exit 0
+	[ -w "$RTC" ] || { say "no RTC alarm ($RTC)"; exit 0; }
+	if [ ! -r "$SAVED" ]; then
+		say "no plan of Clocks' alarms this boot: the RTC alarm is left as it is"
+		exit 0
+	fi
+	now=$(date +%s)
+	next=
+	# python's json.dump writes each alarm as {"at": SECONDS.0, ...}; a
+	# name cannot hold that ('"' is escaped inside strings)
+	for at in $(grep -o '{"at": [0-9]*' "$SAVED" | sed 's/.* //'); do
+		[ "$at" -gt "$now" ] || continue
+		if [ -z "$next" ] || [ "$at" -lt "$next" ]; then next=$at; fi
+	done
+	echo 0 > "$RTC"
+	if [ -z "$next" ]; then
+		say "no alarm ahead: the phone stays off"
+		exit 0
+	fi
+	on=$((next - LEAD))
+	[ $on -lt $((now + MIN)) ] && on=$((now + MIN))
+	# relative to the RTC's own time, whatever its offset from the clock
+	if echo "+$((on - now))" > "$RTC"; then
+		say "powers on at $(hm $on) for the alarm at $(hm "$next")"
+	else
+		say "the RTC would not take $(hm $on): no power-on for the alarm at $(hm "$next")"
+	fi
+}
+
+case $1 in
+save) save ;;
+arm) arm "$2" ;;
+*) echo "usage: a13-poweroff-alarm save | arm poweroff|reboot|halt|kexec" >&2; exit 2 ;;
+esac

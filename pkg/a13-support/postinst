@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-support: after its files are in place. Nothing is restarted: the
+# changes take effect with the next boot (or the next login for the
+# shell), as restarting the modem, calls or sound under a running session
+# would cut them off.
+set -e
+# conffiles of 0.1.0 under /etc that moved under /usr (pkg/conffiles-moved.list)
+for f in @MOVED@; do
+	dpkg-maintscript-helper rm_conffile "$f" 1.0.0~rc1~ a13-support -- "$@"
+done
+SYSTEM_UNITS='@SYSTEM_UNITS@'
+USER_UNITS='@USER_UNITS@'
+case $1 in
+configure)
+	command -v systemd-sysusers >/dev/null && systemd-sysusers >/dev/null 2>&1 || true
+	command -v systemd-tmpfiles >/dev/null && [ -d /run/systemd/system ] &&
+		systemd-tmpfiles --create >/dev/null 2>&1 || true
+	# the unit files left /etc/systemd for /usr/lib/systemd (1.0.0~rc1):
+	# the enable links (and aliases) that point at a copy gone from /etc
+	# follow them, so what was on or off stays so
+	for d in /etc/systemd/system /etc/systemd/user; do
+		[ -d "$d" ] || continue
+		find "$d" -mindepth 1 -maxdepth 2 -type l | while read -r l; do
+			t=$(readlink "$l")
+			case $t in /etc/systemd/system/?*|/etc/systemd/user/?*) ;; *) continue ;; esac
+			n=/usr/lib/systemd/${t#/etc/systemd/}
+			[ ! -e "$t" ] && [ -e "$n" ] || continue
+			ln -sfn "$n" "$l"
+		done
+	done
+	for f in @MOVED@; do
+		case $f in /etc/systemd/system/*.d/*|/etc/systemd/user/*.d/*)
+			rmdir "${f%/*}" 2>/dev/null || true ;;
+		esac
+	done
+	# as dh_installsystemd: a unit is enabled on its first install and
+	# then keeps the state the person gave it (deb-systemd-helper's own
+	# record; the image build enabled the first ones)
+	for u in $SYSTEM_UNITS; do
+		deb-systemd-helper unmask "$u" >/dev/null || true
+		if deb-systemd-helper --quiet was-enabled "$u"; then
+			deb-systemd-helper enable "$u" >/dev/null || true
+		else
+			deb-systemd-helper update-state "$u" >/dev/null || true
+		fi
+	done
+	for u in $USER_UNITS; do
+		deb-systemd-helper --user unmask "$u" >/dev/null || true
+		if deb-systemd-helper --user --quiet was-enabled "$u"; then
+			deb-systemd-helper --user enable "$u" >/dev/null || true
+		else
+			deb-systemd-helper --user update-state "$u" >/dev/null || true
+		fi
+	done
+	# 0.1.0's own record of the units, replaced by deb-systemd-helper's
+	rm -rf /var/lib/a13-support
+	command -v dconf >/dev/null && dconf update >/dev/null 2>&1 || true
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload >/dev/null 2>&1 || true
+		udevadm control --reload-rules >/dev/null 2>&1 || true
+	fi
+	;;
+esac
+exit 0

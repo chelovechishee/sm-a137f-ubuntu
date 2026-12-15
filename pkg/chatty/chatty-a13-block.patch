@@ -1,0 +1,384 @@
+Description: Chatty for the SM-A137F: the phone's block list
+ - ~/.config/a13/blocked-numbers (shared with a13-ril, which declines the
+   calls from its numbers before they ring, Calls and a13-block): a chat
+   whose number is on it is Chatty's own blocked chat (no notification, no
+   unread count, in the archive). Followed with a file monitor, and checked
+   for each incoming message before its notification.
+ - «Заблокировать контакт» / «Разблокировать контакт» change the list too,
+   so a number blocked in either app is blocked in both, and for calls;
+   the confirmation says so.
+ - With no list yet, the chats blocked in Chatty before go onto it.
+ - ru (pkg/chatty/po-a13/ru.po): the confirmation.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-07
+
+diff --git a/src/chatty-a13-block.c b/src/chatty-a13-block.c
+new file mode 100644
+index 0000000..3a1a147
+--- /dev/null
++++ b/src/chatty-a13-block.c
+@@ -0,0 +1,162 @@
++/*
++ * The phone's block list (SM-A137F port).
++ *
++ * ~/.config/a13/blocked-numbers: one entry a line, "#" starts a comment; a
++ * number in any form, or "hidden" for the calls without a number (not
++ * Chatty's). a13-ril declines the calls from the numbers on it before they
++ * ring; Calls blocks and unblocks from its history and lists them; here,
++ * a chat whose number is on it is Chatty's own "blocked" chat: its
++ * messages come without a notification and without an unread count, into
++ * the archive. Chatty's «Заблокировать контакт» / «Разблокировать
++ * контакт» change the list too, so a number blocked in either app is
++ * blocked in both, and for its calls. Numbers compare by their last 10
++ * digits when both have 10 or more (+7 999..., 8 999... and 999...
++ * agree), else by all their digits: as a13-ril's number_key().
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#define G_LOG_DOMAIN "chatty-a13-block"
++
++#include "chatty-a13-block.h"
++
++#include <errno.h>
++#include <string.h>
++#include <glib/gstdio.h>
++
++#define HIDDEN "hidden"
++
++static char *
++list_path (void)
++{
++  return g_build_filename (g_get_user_config_dir (), "a13", "blocked-numbers", NULL);
++}
++
++
++static char *
++number_key (const char *number)
++{
++  GString *d = g_string_new (NULL);
++
++  for (const char *p = number; p && *p; p++)
++    if (g_ascii_isdigit (*p))
++      g_string_append_c (d, *p);
++  if (d->len > 10)
++    g_string_erase (d, 0, d->len - 10);
++  return g_string_free (d, FALSE);
++}
++
++
++static char *
++entry_of (const char *line)
++{
++  g_autofree char *e = g_strdup (line);
++  char *hash = strchr (e, '#');
++
++  if (hash)
++    *hash = '\0';
++  g_strstrip (e);
++  return *e ? g_steal_pointer (&e) : NULL;
++}
++
++
++static GStrv
++read_lines (void)
++{
++  g_autofree char *path = list_path ();
++  g_autofree char *text = NULL;
++
++  if (!g_file_get_contents (path, &text, NULL, NULL))
++    return g_new0 (char *, 1);
++  return g_strsplit (text, "\n", -1);
++}
++
++
++gboolean
++chatty_a13_block_exists (void)
++{
++  g_autofree char *path = list_path ();
++
++  return g_file_test (path, G_FILE_TEST_EXISTS);
++}
++
++
++/* a phone number on the list; never "hidden" (a chat has a number) */
++gboolean
++chatty_a13_block_has (const char *number)
++{
++  g_autofree char *k = number_key (number);
++  g_auto (GStrv) lines = NULL;
++
++  if (!*k)
++    return FALSE;
++  lines = read_lines ();
++  for (guint i = 0; lines[i]; i++) {
++    g_autofree char *e = entry_of (lines[i]);
++    g_autofree char *ek = NULL;
++
++    if (!e || g_strcmp0 (e, HIDDEN) == 0)
++      continue;
++    ek = number_key (e);
++    if (g_strcmp0 (ek, k) == 0)
++      return TRUE;
++  }
++  return FALSE;
++}
++
++
++void
++chatty_a13_block_set (const char *number,
++                      gboolean    blocked)
++{
++  g_autofree char *path = list_path ();
++  g_autofree char *dir = g_path_get_dirname (path);
++  g_autofree char *k = number_key (number);
++  g_auto (GStrv) lines = NULL;
++  g_autoptr (GString) out = g_string_new (NULL);
++  g_autoptr (GError) error = NULL;
++  gboolean found = FALSE;
++  guint n;
++
++  if (!*k)
++    return;
++  lines = read_lines ();
++  n = g_strv_length (lines);
++  if (n && !*lines[n - 1])
++    n--;
++  for (guint i = 0; i < n; i++) {
++    g_autofree char *e = entry_of (lines[i]);
++    g_autofree char *ek = e && g_strcmp0 (e, HIDDEN) != 0 ? number_key (e) : NULL;
++
++    if (ek && g_strcmp0 (ek, k) == 0) {
++      found = TRUE;
++      if (!blocked)
++        continue;
++    }
++    g_string_append_printf (out, "%s\n", lines[i]);
++  }
++  if (blocked == found)
++    return;
++  if (blocked)
++    g_string_append_printf (out, "%s\n", number);
++  if (g_mkdir_with_parents (dir, 0700) < 0 ||
++      !g_file_set_contents_full (path, out->str, out->len,
++                                 G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE,
++                                 0600, &error))
++    g_warning ("the block list not written: %s", error ? error->message : g_strerror (errno));
++  else
++    g_debug ("a number %s the block list", blocked ? "added to" : "removed from");
++}
++
++
++GFileMonitor *
++chatty_a13_block_monitor (void)
++{
++  g_autofree char *path = list_path ();
++  g_autoptr (GFile) file = g_file_new_for_path (path);
++  g_autoptr (GError) error = NULL;
++  GFileMonitor *monitor = g_file_monitor_file (file, G_FILE_MONITOR_WATCH_MOVES, NULL, &error);
++
++  if (!monitor)
++    g_warning ("the block list is not watched: %s", error->message);
++  return monitor;
++}
+diff --git a/src/chatty-a13-block.h b/src/chatty-a13-block.h
+new file mode 100644
+index 0000000..fc721cc
+--- /dev/null
++++ b/src/chatty-a13-block.h
+@@ -0,0 +1,20 @@
++/*
++ * The phone's block list (SM-A137F port): ~/.config/a13/blocked-numbers,
++ * shared with a13-ril (which declines the calls on it), Calls and
++ * a13-block. See chatty-a13-block.c.
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#pragma once
++
++#include <gio/gio.h>
++
++G_BEGIN_DECLS
++
++gboolean      chatty_a13_block_exists  (void);
++gboolean      chatty_a13_block_has     (const char *number);
++void          chatty_a13_block_set     (const char *number,
++                                        gboolean    blocked);
++GFileMonitor *chatty_a13_block_monitor (void);
++
++G_END_DECLS
+diff --git a/src/chatty-window.c b/src/chatty-window.c
+index 462a0a6..123818f 100644
+--- a/src/chatty-window.c
++++ b/src/chatty-window.c
+@@ -33,6 +33,7 @@
+ #include "dialogs/chatty-new-chat-dialog.h"
+ #include "dialogs/chatty-new-muc-dialog.h"
+ #include "chatty-log.h"
++#include "chatty-a13-block.h"
+ 
+ struct _ChattyWindow
+ {
+@@ -358,6 +359,9 @@ window_block_chat_response_cb (AdwMessageDialog *dialog,
+ 
+     item = chatty_main_view_get_item (CHATTY_MAIN_VIEW (self->main_view));
+     chatty_item_set_state (item, CHATTY_ITEM_BLOCKED);
++    /* a13: onto the phone's block list (its calls too; chatty-a13-block.c) */
++    if (CHATTY_IS_MM_CHAT (item))
++      chatty_a13_block_set (chatty_chat_get_chat_name (CHATTY_CHAT (item)), TRUE);
+   }
+ }
+ 
+@@ -379,7 +383,9 @@ chatty_window_block_chat (GtkWidget  *widget,
+ 
+   window = gtk_application_get_active_window (GTK_APPLICATION (g_application_get_default ()));
+   dialog = adw_alert_dialog_new (_("Alert"),
+-                                 _("You shall no longer be notified for new messages, continue?"));
++                                 _("Messages from this number will come without a notification, "
++                                   "into the archive, and its calls will be declined without "
++                                   "ringing. Block it?"));
+ 
+   adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
+                                     "cancel",  _("_Cancel"),
+@@ -411,7 +417,8 @@ chatty_window_unblock_chat (GtkWidget  *widget,
+   g_return_if_fail (chatty_chat_is_im (CHATTY_CHAT (item)));
+ 
+   chatty_item_set_state (item, CHATTY_ITEM_VISIBLE);
+-
++  /* a13: off the phone's block list (chatty-a13-block.c) */
++  chatty_a13_block_set (chatty_chat_get_chat_name (CHATTY_CHAT (item)), FALSE);
+ }
+ 
+ static void
+diff --git a/src/meson.build b/src/meson.build
+index 4e954e0..6b5fc2f 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -61,6 +61,7 @@ libsrc += [
+   'chatty-settings.c',
+   'chatty-side-bar.c',
+   'chatty-utils.c',
++  'chatty-a13-block.c',
+   'chatty-verification-page.c',
+   'chatty-window.c',
+   version_h,
+diff --git a/src/mm/chatty-mm-account.c b/src/mm/chatty-mm-account.c
+index cfa1f28..d6a8ab3 100644
+--- a/src/mm/chatty-mm-account.c
++++ b/src/mm/chatty-mm-account.c
+@@ -24,6 +24,7 @@
+ #include "chatty-mm-account.h"
+ #include "chatty-log.h"
+ #include "chatty-mmsd.h"
++#include "chatty-a13-block.h"
+ #include "chatty-mm-notify.h"
+ 
+ #define RECIEVE_TIMEOUT_SECONDS  7*24*60*60 /* 1 week in seconds */
+@@ -123,8 +124,14 @@ struct _ChattyMmAccount
+   gboolean          has_mms;
+ 
+   ChattyMmsd       *mmsd;
++  GFileMonitor     *a13_block_monitor;
+ };
+ 
++static void a13_block_changed_cb (ChattyMmAccount   *self,
++                                  GFile             *file,
++                                  GFile             *other_file,
++                                  GFileMonitorEvent  event);
++
+ typedef struct _MessagingData {
+   ChattyMmAccount *object;
+   char            *message_path;
+@@ -460,6 +467,16 @@ chatty_mm_account_append_message (ChattyMmAccount *self,
+   g_assert (CHATTY_IS_MESSAGE (message));
+   g_assert (CHATTY_IS_CHAT (chat));
+ 
++  /* a13: a message from a number on the phone's block list: its chat is
++   * blocked (no notification, no unread count; see chatty-a13-block.c) */
++  if (chatty_message_get_msg_direction (message) == CHATTY_DIRECTION_IN &&
++      chatty_chat_is_im (chat) &&
++      chatty_item_get_state (CHATTY_ITEM (chat)) != CHATTY_ITEM_BLOCKED &&
++      chatty_a13_block_has (chatty_chat_get_chat_name (chat))) {
++    CHATTY_TRACE_MSG ("a message from a blocked number: its chat blocked");
++    chatty_item_set_state (CHATTY_ITEM (chat), CHATTY_ITEM_BLOCKED);
++  }
++
+   /* Unarchive archived chat on new message */
+   if (chatty_item_get_state (CHATTY_ITEM (chat)) == CHATTY_ITEM_ARCHIVED)
+     chatty_item_set_state (CHATTY_ITEM (chat), CHATTY_ITEM_VISIBLE);
+@@ -1278,6 +1295,7 @@ chatty_mm_account_finalize (GObject *object)
+   g_clear_object (&self->chatty_eds);
+   g_clear_object (&self->mmsd);
+   g_clear_object (&self->blocked_chat_list);
++  g_clear_object (&self->a13_block_monitor);
+   g_hash_table_unref (self->pending_sms);
+   g_hash_table_remove_all (self->stuck_sms);
+   g_hash_table_destroy (self->stuck_sms);
+@@ -1308,6 +1326,10 @@ chatty_mm_account_init (ChattyMmAccount *self)
+   self->chat_list = g_list_store_new (CHATTY_TYPE_MM_CHAT);
+   self->device_list = g_list_store_new (CHATTY_TYPE_MM_DEVICE);
+   self->mmsd = chatty_mmsd_new (self);
++  self->a13_block_monitor = chatty_a13_block_monitor ();
++  if (self->a13_block_monitor)
++    g_signal_connect_object (self->a13_block_monitor, "changed",
++                             G_CALLBACK (a13_block_changed_cb), self, G_CONNECT_SWAPPED);
+   self->pending_sms = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+                                              NULL, g_object_unref);
+   self->stuck_sms = g_hash_table_new_full (g_str_hash, g_str_equal,
+@@ -1415,6 +1437,48 @@ mm_chat_changed_cb (ChattyMmAccount *self,
+     chatty_utils_remove_list_item (self->blocked_chat_list, chat);
+ }
+ 
++/* a13: the phone's block list -> the chats' states (chatty-a13-block.c).
++ * With no list yet, the chats blocked in Chatty before go onto it. */
++static void
++a13_block_sync (ChattyMmAccount *self)
++{
++  GListModel *chats = G_LIST_MODEL (self->chat_list);
++  guint n = g_list_model_get_n_items (chats);
++  gboolean exists = chatty_a13_block_exists ();
++
++  for (guint i = 0; i < n; i++) {
++    g_autoptr(ChattyChat) chat = g_list_model_get_item (chats, i);
++    ChattyItemState state = chatty_item_get_state (CHATTY_ITEM (chat));
++    gboolean on;
++
++    if (!chatty_chat_is_im (chat))
++      continue;
++    if (!exists) {
++      if (state == CHATTY_ITEM_BLOCKED)
++        chatty_a13_block_set (chatty_chat_get_chat_name (chat), TRUE);
++      continue;
++    }
++    on = chatty_a13_block_has (chatty_chat_get_chat_name (chat));
++    if (on && state != CHATTY_ITEM_BLOCKED)
++      chatty_item_set_state (CHATTY_ITEM (chat), CHATTY_ITEM_BLOCKED);
++    else if (!on && state == CHATTY_ITEM_BLOCKED)
++      chatty_item_set_state (CHATTY_ITEM (chat), CHATTY_ITEM_VISIBLE);
++  }
++}
++
++static void
++a13_block_changed_cb (ChattyMmAccount   *self,
++                      GFile             *file,
++                      GFile             *other_file,
++                      GFileMonitorEvent  event)
++{
++  if (event == G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED ||
++      event == G_FILE_MONITOR_EVENT_PRE_UNMOUNT ||
++      event == G_FILE_MONITOR_EVENT_UNMOUNTED)
++    return;
++  a13_block_sync (self);
++}
++
+ static void
+ mm_get_chats_cb (GObject      *object,
+                  GAsyncResult *result,
+@@ -1451,6 +1515,7 @@ mm_get_chats_cb (GObject      *object,
+ 
+     g_list_store_splice (self->chat_list, 0, 0, chats->pdata, chats->len);
+   }
++  a13_block_sync (self);
+ 
+   cancellable = g_task_get_cancellable (task);
+   g_bus_get (G_BUS_TYPE_SYSTEM, cancellable, get_bus_cb, task);

@@ -1,0 +1,140 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-sphparam: the modem's speech parameters for another output.
+
+a13-speechd hands the modem the speech parameters (gains, filters, echo
+cancellation and noise suppression per band and network) in the speech
+share memory. The file it uses, /var/lib/a13-speech/sph_param.bin, was made
+on this phone by Samsung's audio HAL during an earpiece call: it holds the
+handset's ("Normal") parameters only. In a loudspeaker call the modem then
+cancels echo with the handset's tuning, and the other side hears itself.
+
+This tool makes the same file for another profile ("Handsfree" for the
+loudspeaker) out of the vendor's Speech_AudioParam.xml: it keeps the
+layout of the HAL's file (its header, the per band and network blocks, the
+common tail of dual-microphone, general and MagiClarity parameters) and
+puts the profile's parameter units into the blocks. It first rebuilds the
+handset's file from the XML and stops unless that gives the HAL's file byte
+for byte.
+
+  a13-sphparam [-x XML_DIR] HANDSET.bin PROFILE OUT.bin
+  a13-sphparam /var/lib/a13-speech/sph_param.bin Handsfree \\
+               /var/lib/a13-speech/sph_param-speaker.bin
+
+The HAL's file, as found: 18 header bytes, then blocks of a 16-bit head
+(band << 12 | network mask: GSM 0x1, WCDMA 0xfa6, VoLTE 0x8, ViLTE 0x40,
+CDMA 0x10; bands NB 1, WB 2, SWB 3) and 352 16-bit words: speech_mode_para
+(48), sph_in_fir (90), sph_out_fir (90), sph_in_iir_mic1_dsp (20),
+sph_in_iir_mic2_dsp (20), sph_in_iir_enh_dsp (42), sph_out_iir_enh_dsp (42);
+then the tail (a second section: 0x0001 as the file starts, dual-microphone,
+general and MagiClarity parameters, the same for every output).
+"""
+import os
+import re
+import struct
+import sys
+
+XML_DIR = "/vendor/etc/audio_param"
+HEADER = 18
+FIELDS = (("speech_mode_para", 48), ("sph_in_fir", 90), ("sph_out_fir", 90),
+          ("sph_in_iir_mic1_dsp", 20), ("sph_in_iir_mic2_dsp", 20),
+          ("sph_in_iir_enh_dsp", 42), ("sph_out_iir_enh_dsp", 42))
+BLOCK = 2 * sum(n for _, n in FIELDS)
+BANDS = {1: "NB", 2: "WB", 3: "SWB"}
+
+
+def die(msg):
+    sys.exit("a13-sphparam: " + msg)
+
+
+def load_xml(xml_dir):
+    with open(os.path.join(xml_dir, "Speech_AudioParam.xml"), encoding="utf-8") as f:
+        x = f.read()
+    paths = dict(re.findall(r'<Param path="([^"]*)" param_id="(\d+)"/>', x))
+    units = {}
+    for uid, body in re.findall(r'<ParamUnit param_id="(\d+)">(.*?)</ParamUnit>', x, re.S):
+        units[uid] = dict(re.findall(r'<Param name="(\w+)" value="([^"]*)"', body))
+    with open(os.path.join(xml_dir, "SpeechNetwork_AudioParam.xml"), encoding="utf-8") as f:
+        n = f.read()
+    npaths = re.findall(r'<Param path="(\w+)" param_id="(\d+)"/>', n)
+    nunits = dict(re.findall(r'<ParamUnit param_id="(\d+)">\s*<Param name="speech_network_support" '
+                             r'value="(\w+)"', n))
+    networks = {int(nunits[i], 0): name for name, i in npaths if i in nunits}
+    return paths, units, networks
+
+
+def unit_for(paths, band, profile, net):
+    """The unit the HAL takes: the scene's path for every volume index (they
+    must agree), else the profile's own"""
+    for prefix in ("Default,%s,%s" % (band, profile), "%s,%s" % (band, profile)):
+        ids = {paths.get("%s,%d,%s" % (prefix, v, net)) for v in range(8)}
+        ids.discard(None)
+        if len(ids) > 1:
+            die("%s %s %s: the volume indexes have different units %s" % (band, profile, net, ids))
+        if ids:
+            return ids.pop()
+    if profile in paths:
+        return paths[profile]
+    die("no unit for %s %s %s" % (band, profile, net))
+
+
+def payload(unit):
+    out = b""
+    for name, n in FIELDS:
+        words = [int(v, 0) & 0xffff for v in unit[name].split(",")]
+        if len(words) != n:
+            die("%s has %d values, not %d" % (name, len(words), n))
+        out += struct.pack("<%dH" % n, *words)
+    return out
+
+
+def build(template, profile, paths, units, networks):
+    out = bytearray(template)
+    off, blocks, used = HEADER, 0, []
+    while off + 2 + BLOCK <= len(template):
+        head = struct.unpack_from("<H", template, off)[0]
+        band = BANDS.get(head >> 12)
+        net = networks.get(head & 0xfff)
+        if band is None:
+            break
+        if net is None:
+            die("block at 0x%x: network mask 0x%x unknown" % (off, head & 0xfff))
+        uid = unit_for(paths, band, profile, net)
+        out[off + 2:off + 2 + BLOCK] = payload(units[uid])
+        used.append("%s/%s=%s" % (band, net, uid))
+        off += 2 + BLOCK
+        blocks += 1
+    if blocks == 0 or struct.unpack_from("<H", template, off)[0] != 0x0001:
+        die("not the HAL's layout (%d blocks, then 0x%x)" % (blocks, off))
+    return bytes(out), used
+
+
+def main():
+    args = sys.argv[1:]
+    xml_dir = XML_DIR
+    if len(args) >= 2 and args[0] == "-x":
+        xml_dir, args = args[1], args[2:]
+    if len(args) != 3:
+        die("usage: a13-sphparam [-x XML_DIR] HANDSET.bin PROFILE OUT.bin")
+    src, profile, dst = args
+    with open(src, "rb") as f:
+        template = f.read()
+    paths, units, networks = load_xml(xml_dir)
+    again, _ = build(template, "Normal", paths, units, networks)
+    if again != template:
+        bad = next(i for i in range(len(template)) if again[i] != template[i])
+        die("the handset's file does not come out of the XML (first difference at 0x%x): "
+            "another layout or other XML; nothing written" % bad)
+    data, used = build(template, profile, paths, units, networks)
+    tmp = dst + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+    changed = sum(1 for a, b in zip(data, template) if a != b)
+    print("a13-sphparam: %s: %s, %d blocks (%s), %d bytes, %d differ from the handset's"
+          % (dst, profile, len(used), " ".join(used), len(data), changed))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Face unlock (a13-faced): checking a face is for the person at the phone
+     (the active session of the seat) only; adding or removing a face asks
+     for that person's PIN, every time; whether anyone looks at the screen
+     (the smart screen timeout of the Shell: any face, no identity) is for
+     the person at the phone too -->
+<policyconfig>
+  <vendor>A13</vendor>
+  <action id="org.a13.face.verify">
+    <description>Check a face to unlock the screen</description>
+    <description xml:lang="ru">Проверка лица для разблокировки экрана</description>
+    <message>Face unlock needs the person at the phone</message>
+    <message xml:lang="ru">Для разблокировки по лицу нужен человек у телефона</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.a13.face.presence">
+    <description>Check whether someone looks at the screen</description>
+    <description xml:lang="ru">Проверка, смотрит ли кто-то на экран</description>
+    <message>Keeping the screen on while it is looked at needs the person at the phone</message>
+    <message xml:lang="ru">Чтобы экран не гас, пока на него смотрят, нужен человек у телефона</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.a13.face.enroll">
+    <description>Add or remove a face for unlocking</description>
+    <description xml:lang="ru">Добавление или удаление лица для разблокировки</description>
+    <message>Enter the PIN to change the faces that unlock the phone</message>
+    <message xml:lang="ru">Введите PIN-код, чтобы изменить лица для разблокировки</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

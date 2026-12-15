@@ -1,0 +1,137 @@
+From 194074cbdf622c76338bf76913a2fef7d3bbadd3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 15:30:23 +0000
+Subject: [PATCH 135/151] arm64: dts: mediatek: a13ve: the motion sensors'
+ supply on GPIO178
+
+The accelerometer (LIS2DLC12, LIS2DS12's registers) and the
+magnetometer (AK09918C) never answered on mainline: WHO_AM_I 0x00,
+WIA 00 00, and their pins held low as by chips without power. None of
+the PMIC's LDOs that LK leaves off powered them.
+
+Their switch is GPIO178. Under Samsung's kernel the sensor hub's
+firmware on the SCP sets it (through the GPIO block's DOUT set
+register, which it sees at 0xa0005104), waits 5 ms and only then
+probes its sensors; it never clears it. LK's pin table leaves GPIO178 a
+GPIO output, low, and nothing else uses it. Without the SCP the pin
+stayed low.
+
+Describe it as a fixed regulator on GPIO178, always on as under
+Samsung's kernel, with a 10 ms startup delay, and give it to both
+chips as their supplies. Enable the AK09918 on I2C7 and the bit-banged
+SPI with the LIS2DS12 again. The mount matrices are still to be
+measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 56 +++++++++++++++----
+ 1 file changed, 44 insertions(+), 12 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 8f9fb28a2..021830251 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -152,6 +152,29 @@ lcd_vsn: regulator-lcd-vsn {
+ 		regulator-always-on;
+ 	};
+ 
++	/*
++	 * The motion sensors' supply (the accelerometer's and the
++	 * magnetometer's), switched by GPIO178. Samsung's DT names no supply
++	 * for them: the sensor hub's firmware on the SCP drives GPIO178 high
++	 * (the GPIO block's DOUT set register), waits 5 ms and only then
++	 * probes its sensors, and never drives it low again. LK leaves the
++	 * pin a GPIO output, low, so without the SCP both sensors sit
++	 * unpowered. On from boot, as under Samsung's kernel; the voltage is
++	 * nominal (the AK09918 takes 1.65-1.95 V, so a 1.8 V rail).
++	 */
++	sensor_vdd: regulator-sensor-vdd {
++		compatible = "regulator-fixed";
++		regulator-name = "sensor_vdd";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&sensor_vdd_pins>;
++		gpio = <&pio 178 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <10000>;
++		regulator-always-on;
++	};
++
+ 	/*
+ 	 * The AP thermistor: an NTC by the SoC on AUXADC channel 4. The
+ 	 * table is Samsung's (raw ADC steps from -20 to 90 C, every 5 C) in
+@@ -365,14 +388,13 @@ vemc: regulator-vemc {
+ 	 * answered 0x00 and the pins read low, chip select too: here the pins
+ 	 * are plain GPIOs, bit-banged, MISO pulled up, so that its answer
+ 	 * tells nothing driving it (0xff) from a line held low (0x00). No
+-	 * interrupt: the readings are polled. Neither Samsung's DT nor the
+-	 * SCP switches a supply for it. Off for now: bit-banged, it answered
+-	 * 0x00 too, MISO low against its pull-up, and chip select and SCK,
+-	 * driven high, read low: held low, as by a chip without power.
++	 * interrupt: the readings are polled. Its supply is the sensor rail
++	 * (GPIO178). Unpowered, it answered 0x00 on both buses, MISO low
++	 * against its pull-up, and chip select and SCK, driven high, read
++	 * low: held down by the chip's input clamps.
+ 	 */
+ 	accel_spi: spi-0 {
+ 		compatible = "spi-gpio";
+-		status = "disabled";
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&accel_spi_pins>;
+ 		sck-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
+@@ -389,6 +411,8 @@ accelerometer@0 {
+ 			spi-max-frequency = <1000000>;
+ 			spi-cpol;
+ 			spi-cpha;
++			vdd-supply = <&sensor_vdd>;
++			vddio-supply = <&sensor_vdd>;
+ 		};
+ 	};
+ 
+@@ -822,12 +846,11 @@ speaker_amp: audio-codec@34 {
+ 
+ /*
+  * The magnetometer: AKM's AK09918C (Android's sensor list), on the SCP's
+- * I2C0 under Samsung's kernel; the same pins are the AP's I2C7 in their
+- * function 1. Samsung's DT gives it no supply, reset or interrupt (only
+- * its position for the sensor hub's firmware): the readings are polled.
+- * Off for now: at 0x0c the bus sees an acknowledge, but WIA1 and WIA2
+- * read 00 00 (every AKM part has 0x48 in WIA1), while SCL and SDA idle
+- * high. The bus stays, for i2c-dev.
++ * I2C0 under Samsung's kernel (LK muxes GPIO175/176 there, the only SCP
++ * I2C pins it muxes); the same pins are the AP's I2C7 in their function
++ * 1. Samsung's DT gives it no reset or interrupt (only its position for
++ * the sensor hub's firmware): the readings are polled. Its supply is the
++ * GPIO-switched sensor rail; unpowered, it read WIA 00 00 here.
+  */
+ &i2c7 {
+ 	pinctrl-names = "default";
+@@ -838,7 +861,8 @@ &i2c7 {
+ 	magnetometer@c {
+ 		compatible = "asahi-kasei,ak09918", "asahi-kasei,ak09912";
+ 		reg = <0x0c>;
+-		status = "disabled";
++		vdd-supply = <&sensor_vdd>;
++		vid-supply = <&sensor_vdd>;
+ 	};
+ };
+ 
+@@ -1389,6 +1413,14 @@ pins-miso {
+ 		};
+ 	};
+ 
++	/* the motion sensors' supply switch: a plain output, as LK sets it */
++	sensor_vdd_pins: sensor-vdd-pins {
++		pins-en {
++			pinmux = <PINMUX_GPIO178__FUNC_GPIO178>;
++			bias-disable;
++		};
++	};
++
+ 	/*
+ 	 * GPIO75 is the grip (SAR) sensor's interrupt on this board (LK's DT,
+ 	 * isg6320 "grip-int"), an input under Samsung's kernel, whose grip
+-- 
+2.53.0
+

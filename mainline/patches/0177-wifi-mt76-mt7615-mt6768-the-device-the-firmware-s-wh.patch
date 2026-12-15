@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:54:44 +0000
+Subject: [PATCH] wifi: mt76: mt7615: mt6768: the device the firmware's while
+ asleep (testing)
+
+With Wi-Fi kept and power save on, the phone drew ~80-90 mA asleep
+(12-12: 14 h, 97 % of it asleep; the gauge's current right after the
+resume of 220 s sleeps, 12-11: ~78 mA), and ~16-20 mA when Wi-Fi was
+not connected (12-11). With power save the firmware asks the host for
+the device's ownership about once a second (its sleepy notice, 0x07);
+MediaTek's driver then gives it (firmware own, CONN_HIF_ON_LPCTL's
+SET_OWN), and takes it back (driver own) before it touches the device's
+registers again. Ours never gives it, awake or asleep: the firmware's
+MCU, its bus and clocks stay up while the host owns the device.
+
+The new mt6768_sleep_fwown (testing, default off) gives the firmware the
+ownership asleep: at the end of the suspend, once the handler's looks
+are armed; the handler takes it back before any register (a busy wait
+of 5 ms at most), looks at the rings as before, and gives it again
+unless it wakes the system; the resume takes it back (500 ms at most)
+before anything else. The handler is held off while the suspend and the
+resume move the ownership. If the firmware does not give it back in the
+handler, the interrupt is disabled and the system woken ("the device's
+ownership not given back"); the resume tries again and enables it. A
+line per wake says how often the ownership went and came back, and the
+longest take.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0 OR BSD-3-Clause), vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/mt76/mt7615/mcu_legacy.c         | 29 ++++++--
+ .../net/wireless/mediatek/mt76/mt7615/mmio.c  | 13 ++++
+ .../wireless/mediatek/mt76/mt7615/mt7615.h    | 14 ++++
+ .../mediatek/mt76/mt7615/sleep_legacy.c       | 68 +++++++++++++++++++
+ .../mediatek/mt76/mt7615/soc_mt6768.c         | 12 ++++
+ 5 files changed, 132 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+index b095c0845..c4887a79b 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+@@ -3086,6 +3086,7 @@ void mt7615_legacy_asleep_irq(struct mt7615_dev *dev)
+ 	}
+ 
+ 	mt76_wr(dev, MT_INT_MASK_CSR, soc->wake_mask);
++	mt7615_sleep_give_own(dev);
+ }
+ 
+ static void mt7615_legacy_sleep_napi(struct mt7615_dev *dev, bool on)
+@@ -3165,16 +3166,21 @@ int mt7615_legacy_suspend(struct mt7615_phy *phy,
+ 	soc->wake_mask = MT_INT_RX_DONE_ALL |
+ 			 (dev->mt76.mmio.irqmask &
+ 			  (MT_INT_MCU_CMD | MT7663_INT_MCU_CMD));
++	/* the handler waits while the ownership may go to the firmware */
++	disable_irq(soc->irq);
+ 	smp_store_release(&soc->asleep, true);
+ 	why = mt7615_sleep_check(dev);
+-	if (why)
++	if (why) {
+ 		mt7615_sleep_wake(dev, why);
+-	else
++	} else {
+ 		mt76_wr(dev, MT_INT_MASK_CSR, soc->wake_mask);
++		mt7615_sleep_give_own(dev);
++	}
++	enable_irq(soc->irq);
+ 	soc->irq_wake = device_may_wakeup(mdev) && !enable_irq_wake(soc->irq);
+ 	mt7615_mutex_release(dev);
+ 
+-	dev_info(mdev, "asleep, connected, %s: %s%s%s%s%s%s%s\n",
++	dev_info(mdev, "asleep, connected, %s: %s%s%s%s%s%s%s%s\n",
+ 		 soc->irq_wake ? "waking the system" : "NOT waking the system",
+ 		 cfg & MT7615_SOC_SLEEP_WAKE_ANY ? "anything wakes it" :
+ 						   "it wakes for",
+@@ -3186,7 +3192,8 @@ int mt7615_legacy_suspend(struct mt7615_phy *phy,
+ 		 cfg & MT7615_SOC_SLEEP_WAKE_EVENT ? ", events that matter" : "",
+ 		 cfg & MT7615_SOC_SLEEP_DROP_MCAST ? "; multicast dropped" : "",
+ 		 FIELD_GET(MT7615_SOC_SLEEP_DTIM, cmds) ? "; multi-DTIM" : "",
+-		 cmds & MT7615_SOC_SLEEP_ARP ? "; ARP by the firmware" : "");
++		 cmds & MT7615_SOC_SLEEP_ARP ? "; ARP by the firmware" : "",
++		 cfg & MT7615_SOC_SLEEP_FW_OWN ? "; the device the firmware's" : "");
+ 	if (why)
+ 		dev_info(mdev, "asleep: already woken (%s came in)\n",
+ 			 why == MT7615_SLEEP_FULL ? "a ring's half" : "what matters");
+@@ -3205,9 +3212,23 @@ int mt7615_legacy_resume(struct mt7615_phy *phy)
+ 		disable_irq_wake(soc->irq);
+ 	soc->irq_wake = false;
+ 
++	/*
++	 * The ownership back from the firmware before any register, the
++	 * handler held off meanwhile (it would give it again)
++	 */
++	disable_irq(soc->irq);
++	if (!mt7615_sleep_take_own(dev, false))
++		dev_err(dev->mt76.dev,
++			"awake: the firmware kept the device's ownership\n");
+ 	mt7615_mutex_acquire(dev);
+ 	mt76_wr(dev, MT_INT_MASK_CSR, 0);
+ 	smp_store_release(&soc->asleep, false);
++	enable_irq(soc->irq);
++	if (soc->sleep_irq_off) {
++		/* the handler's own disable, as it could not take it back */
++		soc->sleep_irq_off = false;
++		enable_irq(soc->irq);
++	}
+ 	synchronize_irq(soc->irq);
+ 	mt7615_sleep_end(dev);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mmio.c b/drivers/net/wireless/mediatek/mt76/mt7615/mmio.c
+index 4300f80d9..2411b8bcd 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mmio.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mmio.c
+@@ -74,6 +74,19 @@ static irqreturn_t mt7615_irq_handler(int irq, void *dev_instance)
+ {
+ 	struct mt7615_dev *dev = dev_instance;
+ 
++	/*
++	 * Asleep the device may be the firmware's: back to the host before
++	 * any register, or, if the firmware keeps it, the system woken and
++	 * the registers left alone (the resume tries again)
++	 */
++	if (dev->soc && smp_load_acquire(&dev->soc->asleep) &&
++	    !mt7615_sleep_take_own(dev, true)) {
++		disable_irq_nosync(irq);
++		dev->soc->sleep_irq_off = true;
++		mt7615_sleep_wake(dev, MT7615_SLEEP_OWN);
++		return IRQ_HANDLED;
++	}
++
+ 	mt76_wr(dev, MT_INT_MASK_CSR, 0);
+ 
+ 	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+index 936cdb6de..6a7abcb26 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+@@ -407,6 +407,7 @@ enum mt7615_sleep_kind {
+ 	MT7615_SLEEP_EVENT,
+ 	MT7615_SLEEP_MCU_INT,
+ 	MT7615_SLEEP_FULL,
++	MT7615_SLEEP_OWN,
+ 	MT7615_SLEEP_NULL,
+ 	MT7615_SLEEP_ARP_FW,
+ 	MT7615_SLEEP_NS_FW,
+@@ -461,6 +462,13 @@ struct mt7615_sleep_rx {
+ 	u8 recycle_stop;
+ 	/* the last BSS absence notice given back: -1 none, 0 present, 1 absent */
+ 	s8 absent;
++	/*
++	 * The device's ownership: the firmware's now (asleep only); how often
++	 * it was given to it and taken back, the longest take (us), the takes
++	 * that failed
++	 */
++	bool fw_own;
++	u32 owns, takes, take_max_us, take_failed;
+ };
+ 
+ struct mt7615_soc {
+@@ -521,6 +529,8 @@ struct mt7615_soc {
+ 	bool asleep;		/* the interrupt's work waits for the resume */
+ 	bool sleep_stop;	/* over a sleep: the handler schedules no work */
+ 	bool sleep_napi_off;	/* NAPI stopped for the sleep */
++	/* the handler disabled its interrupt: the device's ownership not back */
++	bool sleep_irq_off;
+ 	struct mt7615_sleep_rx sleep;
+ 
+ 	/*
+@@ -567,6 +577,8 @@ struct mt7615_soc {
+ #define MT7615_SOC_SLEEP_PS		GENMASK(16, 15)
+ /* the firmware's sleepy notices given back to it asleep */
+ #define MT7615_SOC_SLEEP_RECYCLE	BIT(17)
++/* asleep, the device's ownership given to the firmware between interrupts */
++#define MT7615_SOC_SLEEP_FW_OWN		BIT(18)
+ /* what is sent to the firmware at the sleep, and undone at the resume */
+ #define MT7615_SOC_SLEEP_CMDS		(MT7615_SOC_SLEEP_SUSPEND | \
+ 					 MT7615_SOC_SLEEP_PS)
+@@ -1018,6 +1030,8 @@ void mt7615_sleep_start(struct mt7615_dev *dev);
+ u8 mt7615_sleep_check(struct mt7615_dev *dev);
+ void mt7615_sleep_wake(struct mt7615_dev *dev, u8 why);
+ void mt7615_sleep_end(struct mt7615_dev *dev);
++void mt7615_sleep_give_own(struct mt7615_dev *dev);
++bool mt7615_sleep_take_own(struct mt7615_dev *dev, bool atomic);
+ int mt7615_legacy_suspend(struct mt7615_phy *phy,
+ 			  struct cfg80211_wowlan *wowlan);
+ int mt7615_legacy_resume(struct mt7615_phy *phy);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+index 6ab260bf7..07a70065a 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+@@ -76,6 +76,7 @@ static const char * const mt7615_sleep_names[__MT7615_SLEEP_MAX] = {
+ 	[MT7615_SLEEP_EVENT] = "event",
+ 	[MT7615_SLEEP_MCU_INT] = "MCU interrupt",
+ 	[MT7615_SLEEP_FULL] = "RX ring half full",
++	[MT7615_SLEEP_OWN] = "the device's ownership not given back",
+ 	[MT7615_SLEEP_NULL] = "unicast null",
+ 	[MT7615_SLEEP_ARP_FW] = "ARP for the firmware",
+ 	[MT7615_SLEEP_NS_FW] = "NS for the firmware",
+@@ -106,6 +107,7 @@ static bool mt7615_sleep_wakes(u32 cfg, u8 kind)
+ 		break;
+ 	case MT7615_SLEEP_MCU_INT:
+ 	case MT7615_SLEEP_FULL:
++	case MT7615_SLEEP_OWN:
+ 		return true;
+ 	default:
+ 		break;
+@@ -557,6 +559,68 @@ u8 mt7615_sleep_check(struct mt7615_dev *dev)
+ 	return why ?: mcu;
+ }
+ 
++/*
++ * The device's ownership asleep (MT7615_SOC_SLEEP_FW_OWN). With power save
++ * the firmware asks for it about once a second (its sleepy notice): while
++ * the host owns the device, its MCU, bus and clocks stay up. MediaTek's
++ * driver gives it the ownership then, and takes it back (driver own)
++ * before it touches the device's registers again. Asleep the host touches
++ * them only in the interrupt handler and at the resume: the ownership is
++ * the firmware's from the end of the suspend, taken back by the handler
++ * for its look at the rings and given again after it, and taken back for
++ * good at the resume. The firmware's own interrupt (an RX done) comes
++ * while it owns the device.
++ */
++#define MT7615_SLEEP_OWN_ATOMIC_US	5000
++#define MT7615_SLEEP_OWN_MS		500
++
++void mt7615_sleep_give_own(struct mt7615_dev *dev)
++{
++	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
++
++	if (!(sl->cfg & MT7615_SOC_SLEEP_FW_OWN) || sl->fw_own)
++		return;
++	mt76_wr(dev, MT_CONN_HIF_ON_LPCTL, MT_CFG_LPCR_HOST_FW_OWN);
++	sl->fw_own = true;
++	sl->owns++;
++}
++
++/*
++ * The ownership back to the host, if the firmware has it: false if the
++ * firmware did not give it back in time (the registers are then not to be
++ * touched). Atomic: in the interrupt handler, a busy wait.
++ */
++bool mt7615_sleep_take_own(struct mt7615_dev *dev, bool atomic)
++{
++	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
++	ktime_t t0;
++	u32 us;
++	bool ok;
++
++	if (!sl->fw_own)
++		return true;
++	t0 = ktime_get();
++	mt76_wr(dev, MT_CONN_HIF_ON_LPCTL, MT_CFG_LPCR_HOST_DRV_OWN);
++	if (atomic)
++		ok = mt76_poll(dev, MT_CONN_HIF_ON_LPCTL,
++			       MT_CFG_LPCR_HOST_FW_OWN, 0,
++			       MT7615_SLEEP_OWN_ATOMIC_US);
++	else
++		ok = mt76_poll_msec(dev, MT_CONN_HIF_ON_LPCTL,
++				    MT_CFG_LPCR_HOST_FW_OWN, 0,
++				    MT7615_SLEEP_OWN_MS);
++	us = ktime_us_delta(ktime_get(), t0);
++	sl->takes++;
++	sl->take_max_us = max(sl->take_max_us, us);
++	if (!ok) {
++		sl->take_failed++;
++		return false;
++	}
++	sl->fw_own = false;
++
++	return true;
++}
++
+ void mt7615_sleep_wake(struct mt7615_dev *dev, u8 why)
+ {
+ 	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
+@@ -829,6 +893,10 @@ void mt7615_sleep_end(struct mt7615_dev *dev)
+ 			 sl->irqs, n ? seen : " nothing");
+ 	mt7615_sleep_log_frame(dev);
+ 	mt7615_sleep_end_events(dev, rfcr_wake, ms);
++	if (sl->owns)
++		dev_info(dev->mt76.dev,
++			 "asleep: the firmware owned the device %u times, taken back %u times (longest %u us, %u failed)\n",
++			 sl->owns, sl->takes, sl->take_max_us, sl->take_failed);
+ 
+ 	/* the last BSS absence notice given back asleep, as awake */
+ 	if (sl->absent >= 0) {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c b/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
+index e170f6abe..ec167283d 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
+@@ -236,6 +236,16 @@ module_param(mt6768_sleep_wake, uint, 0644);
+ MODULE_PARM_DESC(mt6768_sleep_wake,
+ 		 "MT6768: asleep, what wakes the system: 1 frames to us (unicast; a group deauthentication), 2 the firmware's events that matter (beacons lost, its assert), 4 ARP requests and IPv6 neighbour solicitations for our addresses; testing: 8 anything that comes in (default 7; the MCU's interrupt and an RX ring half full always)");
+ 
++/*
++ * Asleep, the device's ownership the firmware's between the handler's
++ * looks (as MediaTek's driver gives it on the firmware's sleepy notice):
++ * its MCU, bus and clocks may then sleep. Untried on this firmware.
++ */
++static bool mt6768_sleep_fwown;
++module_param(mt6768_sleep_fwown, bool, 0644);
++MODULE_PARM_DESC(mt6768_sleep_fwown,
++		 "MT6768, testing: asleep, the device's ownership given to the firmware between the interrupt's looks at the rings (default off)");
++
+ static bool mt6768_sleep_rx = true;
+ module_param(mt6768_sleep_rx, bool, 0644);
+ MODULE_PARM_DESC(mt6768_sleep_rx,
+@@ -279,6 +289,8 @@ static u32 mt6768_wmac_sleep_cfg(void)
+ 		cfg |= FIELD_PREP(MT7615_SOC_SLEEP_PS, ps + 1);
+ 	if (READ_ONCE(mt6768_sleep_recycle))
+ 		cfg |= MT7615_SOC_SLEEP_RECYCLE;
++	if (READ_ONCE(mt6768_sleep_fwown))
++		cfg |= MT7615_SOC_SLEEP_FW_OWN;
+ 
+ 	return cfg;
+ }
+-- 
+2.53.0
+

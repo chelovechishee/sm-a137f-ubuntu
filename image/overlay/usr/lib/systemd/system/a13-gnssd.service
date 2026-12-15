@@ -1,0 +1,28 @@
+# Our own GNSS host for GeoClue (usr/sbin/a13-gnssd, tools/gnssd,
+# clean-room), a drop-in for a13-location: the same socket, the same
+# settings (/etc/default/a13-location, then /etc/default/a13-gnssd). Not
+# used until a13-location.socket is pointed at it:
+#   install -D -m 644 /usr/share/a13-gnssd/use-a13-gnssd.conf \
+#     /etc/systemd/system/a13-location.socket.d/use-a13-gnssd.conf
+#   systemctl daemon-reload; systemctl restart a13-location.socket
+# (remove that file to go back to a13-location).
+[Unit]
+Description=Our own GNSS host for GeoClue (while an app asks)
+Requires=a13-location.socket
+After=a13-location.socket a13-vendor.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/a13-location
+EnvironmentFile=-/etc/default/a13-gnssd
+ExecStart=/usr/sbin/a13-gnssd
+TimeoutStopSec=20
+# nothing online, ever; only the receiver, /vendor (read) and our state
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/a13-gnss
+DevicePolicy=closed
+DeviceAllow=/dev/stpgps rw

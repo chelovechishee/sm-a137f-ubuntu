@@ -1,0 +1,49 @@
+From 74cc7d022825aefb36dca3cedb114d31b1ba8c0f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 13:00:11 +0000
+Subject: [PATCH 166/174] dt-bindings: mfd: mediatek,mt6397: the RTC's year
+ base and power-on alarm
+
+Two properties of the RTC for boards with MediaTek's bootloaders:
+"mediatek,year-base" (the driver already reads it: the year register
+counts from 1968, as the bootloaders count it) and
+"mediatek,power-on-alarm" (an alarm set at power-off powers the system
+on, through the power-on time the preloader keeps in the RTC's spare
+registers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/mfd/mediatek,mt6397.yaml           | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/mfd/mediatek,mt6397.yaml b/Documentation/devicetree/bindings/mfd/mediatek,mt6397.yaml
+index 3cbc0dc12..c6fce303d 100644
+--- a/Documentation/devicetree/bindings/mfd/mediatek,mt6397.yaml
++++ b/Documentation/devicetree/bindings/mfd/mediatek,mt6397.yaml
+@@ -81,6 +81,23 @@ properties:
+ 
+       start-year: true
+ 
++      mediatek,year-base:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        enum: [1968]
++        description:
++          The year the RTC's year register counts from, as MediaTek's
++          bootloaders and vendor kernels count it (1968-2095). Without it
++          the driver's own range is used.
++
++      mediatek,power-on-alarm:
++        type: boolean
++        description:
++          The bootloader (MediaTek's preloader) powers the system on at an
++          RTC alarm only when the alarm is at the power-on time it keeps in
++          the RTC's spare registers. With this property the alarm set at
++          power-off becomes that power-on time, so that it powers the
++          system on.
++
+     required:
+       - compatible
+ 
+-- 
+2.53.0
+

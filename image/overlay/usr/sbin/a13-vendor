@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Samsung's vendor partition, read-only at /vendor, in place inside super:
+# the firmware of the Wi-Fi/Bluetooth chip and its configs. The kernel
+# looks for firmware there (firmware_class.path=/vendor/firmware in the
+# bootloader's command line), so nothing of Samsung's is copied or shipped.
+set -eu
+SUPER=/dev/disk/by-partlabel/super
+[ -e /dev/mapper/vendor ] ||
+  dmsetup create --readonly vendor --table "$(a13-lpmap "$SUPER" vendor)"
+mkdir -p /vendor
+mountpoint -q /vendor || mount -t f2fs -o ro /dev/mapper/vendor /vendor

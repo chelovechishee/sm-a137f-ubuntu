@@ -1,0 +1,592 @@
+From 79ca9ae8aa8b0694f0b95c90def94cba877c6dc4 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 121/131] media: i2c: s5kjn1: Samsung's power order, a 26 MHz
+ clock, a diagnosis
+
+For the Samsung Galaxy A13's rear main camera, as Samsung's kernel runs
+it.
+
+Power: Samsung's order for this sensor (its camera power table): in
+reset, the I/O supply, the core, the focus motor's supply, the analog
+supply, the clock, a millisecond apart, then out of reset; off in the
+reverse order. The steps are logged at the info level while the driver
+probes (with each supply's voltage and the clock's rate), at the debug
+level later.
+
+Clock: a 26 MHz MCLK besides the tables' 24 MHz. The mode tables stay as
+they are; with 26 MHz the stream start writes EXTCLK, the video timing
+PLL's multiplier (129: 838.5 MHz, a 559 MHz pixel rate) and the output
+PLL's (90: a 585 MHz link, 1170 Mbit/s a lane), and longer lines (5600
+and 11008 pixel clocks) so that the slower link sends one in a line's
+time. The link's peak, 468 Mpixel/s, stays below a 546 MHz receiver
+taking a pixel a clock. The link frequency and pixel rate controls come
+from the clock's settings. A bring-up parameter, op_pll_mult, sets the
+output PLL's multiplier, should 585 MHz be out of its range (Samsung
+runs it at 721.5 MHz).
+
+Diagnosis: the ID is read up to three times; when it is wrong, the
+driver logs the ID's bytes, the revision and the frame counter read a
+byte at a time, the reset line, the clock's rate, and what a read at an
+address with no device returns (an acknowledge there means the bus
+acknowledges anything). The revision is logged with the ID, the stream's
+line length, frame length and link at the start, the sensor's frame
+counter at the stop.
+
+Also: the crop rectangle's height was the mode's width.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/mt6768/camera_project/aav_v13ve/camera_hw/imgsensor_cfg_table.c
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/common/v1/s5kjn1_mipi_raw/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5kjn1.c | 344 ++++++++++++++++++++++++++++---------
+ 1 file changed, 266 insertions(+), 78 deletions(-)
+
+diff --git a/drivers/media/i2c/s5kjn1.c b/drivers/media/i2c/s5kjn1.c
+index a707cb740..810929f4e 100644
+--- a/drivers/media/i2c/s5kjn1.c
++++ b/drivers/media/i2c/s5kjn1.c
+@@ -15,12 +15,19 @@
+ #include <media/v4l2-fwnode.h>
+ 
+ #define S5KJN1_LINK_FREQ_700MHZ		(700ULL * HZ_PER_MHZ)
++#define S5KJN1_LINK_FREQ_585MHZ		(585ULL * HZ_PER_MHZ)
+ #define S5KJN1_MCLK_FREQ_24MHZ		(24 * HZ_PER_MHZ)
++#define S5KJN1_MCLK_FREQ_26MHZ		(26 * HZ_PER_MHZ)
+ #define S5KJN1_DATA_LANES		4
+ 
+ /* Register map is similar to MIPI CCS compliant camera sensors */
+ #define S5KJN1_REG_CHIP_ID		CCI_REG16(0x0000)
+ #define S5KJN1_CHIP_ID			0x38e1
++#define S5KJN1_REG_REVISION		CCI_REG8(0x0002)
++#define S5KJN1_REG_FRAME_COUNT		CCI_REG8(0x0005)	/* 0xff: idle */
++
++/* an address for the diagnosis, where no device answers on a sane bus */
++#define S5KJN1_NO_DEVICE_ADDR		0x2c
+ 
+ #define S5KJN1_REG_CTRL_MODE		CCI_REG8(0x0100)
+ #define S5KJN1_MODE_STREAMING		BIT(0)
+@@ -53,10 +60,61 @@
+ 
+ #define S5KJN1_REG_TEST_PATTERN		CCI_REG16(0x0600)
+ 
++/* Clock settings, which the mode tables write for a 24 MHz MCLK */
++#define S5KJN1_REG_EXTCLK_FREQ		CCI_REG16(0x0136)	/* MHz, 8.8 */
++#define S5KJN1_REG_PLL_MULTIPLIER	CCI_REG16(0x0306)
++#define S5KJN1_REG_OP_PLL_MULTIPLIER	CCI_REG16(0x0310)
++
+ #define to_s5kjn1(_sd)			container_of(_sd, struct s5kjn1, sd)
+ 
+-static const s64 s5kjn1_link_freq_menu[] = {
+-	S5KJN1_LINK_FREQ_700MHZ,
++/*
++ * The clocks the sensor runs from. The mode tables are written for a
++ * 24 MHz MCLK: pre-dividers of 4 before both PLLs, the video timing PLL
++ * at 840 MHz (a pixel rate of 560 MHz: the PLL over 6, four pixels a
++ * clock) and the output PLL at the link's DDR clock. With 26 MHz, the
++ * clock the Samsung Galaxy A13 gives its rear camera, the multipliers
++ * change: the video timing PLL runs at 838.5 MHz, and the output PLL at
++ * 585 MHz (1170 Mbit/s a lane), which keeps the link's peak pixel rate
++ * (468 Mpixel/s) below what a receiver taking a pixel a clock from a
++ * 546 MHz clock can take. The lines are made longer so that the slower
++ * link still sends one in a line's time: 5600 pixel clocks (10 us) at
++ * 4080x3072, 11008 at 8160x6144.
++ */
++struct s5kjn1_clk_cfg {
++	unsigned long mclk;		/* Hz */
++	u16 extclk;			/* EXTCLK_FREQ: MHz, 8.8 fixed point */
++	u16 pll_mult;			/* 0: the mode table's */
++	u16 op_pll_mult;		/* 0: the mode table's */
++	s64 link_freq;
++	u64 pixel_rate;
++	const u32 *hts;			/* by mode; NULL: the mode's */
++};
++
++static const u32 s5kjn1_hts_26mhz[] = { 5600, 11008 };
++
++/*
++ * For bring-up: the output PLL's multiplier with a 26 MHz MCLK, should 585
++ * MHz be out of the PLL's range (Samsung's lowest is 721.5 MHz, 111). The
++ * link frequency control does not follow it. Read at each stream start.
++ */
++static unsigned int op_pll_mult;
++module_param(op_pll_mult, uint, 0644);
++MODULE_PARM_DESC(op_pll_mult, "the output PLL's multiplier with a 26 MHz MCLK, 0: 90 (585 MHz); for bring-up");
++
++static const struct s5kjn1_clk_cfg s5kjn1_clk_cfgs[] = {
++	{
++		.mclk = S5KJN1_MCLK_FREQ_24MHZ,
++		.link_freq = S5KJN1_LINK_FREQ_700MHZ,
++		.pixel_rate = 560 * HZ_PER_MHZ,
++	}, {
++		.mclk = S5KJN1_MCLK_FREQ_26MHZ,
++		.extclk = 0x1a00,
++		.pll_mult = 129,
++		.op_pll_mult = 90,
++		.link_freq = S5KJN1_LINK_FREQ_585MHZ,
++		.pixel_rate = 559 * HZ_PER_MHZ,
++		.hts = s5kjn1_hts_26mhz,
++	},
+ };
+ 
+ /* List of supported formats to cover horizontal and vertical flip controls */
+@@ -93,6 +151,8 @@ struct s5kjn1 {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct clk *mclk;
++	const struct s5kjn1_clk_cfg *clk_cfg;
++	bool log_power;			/* each power step at the info level */
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator *afvdd;	/* Autofocus actuator power */
+ 	struct regulator *vdda;		/* Analog power */
+@@ -741,6 +801,17 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
+ 	},
+ };
+ 
++static_assert(ARRAY_SIZE(s5kjn1_hts_26mhz) == ARRAY_SIZE(s5kjn1_supported_modes));
++
++/* the line length the mode runs with from the sensor's clock */
++static u32 s5kjn1_hts(const struct s5kjn1 *s5kjn1,
++		      const struct s5kjn1_mode *mode)
++{
++	if (!s5kjn1->clk_cfg->hts)
++		return mode->hts;
++	return s5kjn1->clk_cfg->hts[mode - s5kjn1_supported_modes];
++}
++
+ static int s5kjn1_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct s5kjn1 *s5kjn1 = container_of(ctrl->handler, struct s5kjn1,
+@@ -803,11 +874,6 @@ static const struct v4l2_ctrl_ops s5kjn1_ctrl_ops = {
+ 	.s_ctrl = s5kjn1_set_ctrl,
+ };
+ 
+-static inline u64 s5kjn1_freq_to_pixel_rate(const u64 freq)
+-{
+-	return div_u64(freq * 2 * S5KJN1_DATA_LANES, 10);
+-}
+-
+ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
+ {
+ 	struct v4l2_ctrl_handler *ctrl_hdlr = &s5kjn1->ctrl_handler;
+@@ -819,18 +885,17 @@ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
+ 	v4l2_ctrl_handler_init(ctrl_hdlr, 9);
+ 
+ 	s5kjn1->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &s5kjn1_ctrl_ops,
+-					V4L2_CID_LINK_FREQ,
+-					ARRAY_SIZE(s5kjn1_link_freq_menu) - 1,
+-					0, s5kjn1_link_freq_menu);
++						   V4L2_CID_LINK_FREQ, 0, 0,
++						   &s5kjn1->clk_cfg->link_freq);
+ 	if (s5kjn1->link_freq)
+ 		s5kjn1->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+-	pixel_rate = s5kjn1_freq_to_pixel_rate(s5kjn1_link_freq_menu[0]);
++	pixel_rate = s5kjn1->clk_cfg->pixel_rate;
+ 	s5kjn1->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &s5kjn1_ctrl_ops,
+ 					       V4L2_CID_PIXEL_RATE,
+ 					       0, pixel_rate, 1, pixel_rate);
+ 
+-	hblank = mode->hts - mode->width;
++	hblank = s5kjn1_hts(s5kjn1, mode) - mode->width;
+ 	s5kjn1->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &s5kjn1_ctrl_ops,
+ 					   V4L2_CID_HBLANK, hblank,
+ 					   hblank, 1, hblank);
+@@ -894,9 +959,19 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
+ 				 u64 streams_mask)
+ {
+ 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
++	const struct s5kjn1_clk_cfg *cfg = s5kjn1->clk_cfg;
+ 	const struct s5kjn1_reg_list *reg_list = &s5kjn1->mode->reg_list;
++	u32 hts = s5kjn1_hts(s5kjn1, s5kjn1->mode);
++	u16 op_mult = cfg->op_pll_mult;
++	u64 link = cfg->link_freq;
+ 	int ret;
+ 
++	if (cfg->extclk && READ_ONCE(op_pll_mult)) {
++		op_mult = clamp(READ_ONCE(op_pll_mult), 32U, 255U);
++		/* the tables' pre-divider before the output PLL: 4 */
++		link = div_u64((u64)cfg->mclk * op_mult, 4);
++	}
++
+ 	ret = pm_runtime_resume_and_get(s5kjn1->dev);
+ 	if (ret)
+ 		return ret;
+@@ -926,6 +1001,18 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
+ 			    ARRAY_SIZE(init_array_setting), &ret);
+ 	cci_multi_reg_write(s5kjn1->regmap, reg_list->regs,
+ 			    reg_list->num_regs, &ret);
++
++	/* the clock settings for any MCLK but the tables' 24 MHz */
++	if (cfg->extclk) {
++		cci_write(s5kjn1->regmap, S5KJN1_REG_EXTCLK_FREQ, cfg->extclk,
++			  &ret);
++		cci_write(s5kjn1->regmap, S5KJN1_REG_PLL_MULTIPLIER,
++			  cfg->pll_mult, &ret);
++		cci_write(s5kjn1->regmap, S5KJN1_REG_OP_PLL_MULTIPLIER,
++			  op_mult, &ret);
++	}
++	if (hts != s5kjn1->mode->hts)
++		cci_write(s5kjn1->regmap, S5KJN1_REG_HTS, hts, &ret);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -936,6 +1023,11 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
+ 	if (ret)
+ 		goto error;
+ 
++	dev_info(s5kjn1->dev,
++		 "streaming %ux%u RAW10, %u pixel clocks a line, %u lines a frame, link %llu Hz\n",
++		 s5kjn1->mode->width, s5kjn1->mode->height, hts,
++		 s5kjn1->mode->height + s5kjn1->vblank->val, link);
++
+ 	return 0;
+ 
+ error:
+@@ -950,11 +1042,17 @@ static int s5kjn1_disable_streams(struct v4l2_subdev *sd,
+ 				  u64 streams_mask)
+ {
+ 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
++	u64 count = 0xff;
+ 	int ret;
+ 
++	/* the sensor's own frame counter: did it run, whatever was received */
++	cci_read(s5kjn1->regmap, S5KJN1_REG_FRAME_COUNT, &count, NULL);
+ 	ret = cci_write(s5kjn1->regmap, S5KJN1_REG_CTRL_MODE, 0x0, NULL);
+ 	if (ret)
+ 		dev_err(s5kjn1->dev, "failed to stop streaming: %d\n", ret);
++	else
++		dev_info(s5kjn1->dev, "stopped: frame counter 0x%02llx at the stop\n",
++			 count);
+ 
+ 	pm_runtime_put_autosuspend(s5kjn1->dev);
+ 
+@@ -1004,7 +1102,7 @@ static int s5kjn1_set_pad_format(struct v4l2_subdev *sd,
+ 		goto set_format;
+ 
+ 	/* Update limits and set FPS and exposure to default values */
+-	hblank = mode->hts - mode->width;
++	hblank = s5kjn1_hts(s5kjn1, mode) - mode->width;
+ 	__v4l2_ctrl_modify_range(s5kjn1->hblank, hblank, hblank, 1, hblank);
+ 
+ 	vblank = mode->vts - mode->height;
+@@ -1079,7 +1177,7 @@ static int s5kjn1_get_selection(struct v4l2_subdev *sd,
+ 		sel->r.left = 0;
+ 		sel->r.top = 0;
+ 		sel->r.width = s5kjn1->mode->width;
+-		sel->r.height = s5kjn1->mode->width;
++		sel->r.height = s5kjn1->mode->height;
+ 		return 0;
+ 	default:
+ 		return -EINVAL;
+@@ -1134,24 +1232,76 @@ static const struct media_entity_operations s5kjn1_subdev_entity_ops = {
+ 	.link_validate = v4l2_subdev_link_validate,
+ };
+ 
++/*
++ * What the bus and the sensor say when the ID is wrong: the ID's bytes,
++ * the revision and the frame counter read a byte at a time (as Samsung's
++ * driver reads the ID), the reset line, and whether an address with no
++ * device on it answers. If it does, the bus or its controller acknowledges
++ * anything, and the zeros read from the sensor mean nothing.
++ */
++static void s5kjn1_diagnose(struct s5kjn1 *s5kjn1)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&s5kjn1->sd);
++	static const u32 regs[] = {
++		CCI_REG8(0x0000), CCI_REG8(0x0001),
++		S5KJN1_REG_REVISION, S5KJN1_REG_FRAME_COUNT,
++	};
++	u64 val[ARRAY_SIZE(regs)] = { };
++	int err[ARRAY_SIZE(regs)];
++	u8 byte;
++	struct i2c_msg msg = {
++		.addr = S5KJN1_NO_DEVICE_ADDR,
++		.flags = I2C_M_RD,
++		.len = 1,
++		.buf = &byte,
++	};
++	unsigned int i;
++	int ghost;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		err[i] = cci_read(s5kjn1->regmap, regs[i], &val[i], NULL);
++	ghost = i2c_transfer(client->adapter, &msg, 1);
++
++	dev_err(s5kjn1->dev,
++		"bytes 0x0000-0x0001: 0x%02llx 0x%02llx (%d %d), revision 0x%02llx (%d), frame counter 0x%02llx (%d); reset line %d; MCLK %lu Hz\n",
++		val[0], val[1], err[0], err[1], val[2], err[2], val[3], err[3],
++		gpiod_get_value_cansleep(s5kjn1->reset_gpio),
++		clk_get_rate(s5kjn1->mclk));
++	dev_err(s5kjn1->dev,
++		"a read at 0x%02x, where nothing is, returned %d%s\n",
++		S5KJN1_NO_DEVICE_ADDR, ghost, ghost == 1 ?
++		": the bus acknowledges anything" : " (no answer: as it should)");
++}
++
+ static int s5kjn1_identify_sensor(struct s5kjn1 *s5kjn1)
+ {
+-	u64 val;
+-	int ret;
++	u64 val = 0, rev = 0;
++	int ret = 0, i;
++
++	/* Samsung's driver reads it twice before giving up; three tries here */
++	for (i = 0; i < 3; i++) {
++		ret = cci_read(s5kjn1->regmap, S5KJN1_REG_CHIP_ID, &val, NULL);
++		if (!ret && val == S5KJN1_CHIP_ID)
++			break;
++		usleep_range(5 * USEC_PER_MSEC, 6 * USEC_PER_MSEC);
++	}
+ 
+-	ret = cci_read(s5kjn1->regmap, S5KJN1_REG_CHIP_ID, &val, NULL);
+-	if (ret) {
+-		dev_err(s5kjn1->dev, "failed to read chip id: %d\n", ret);
+-		return ret;
++	if (!ret && val == S5KJN1_CHIP_ID) {
++		cci_read(s5kjn1->regmap, S5KJN1_REG_REVISION, &rev, NULL);
++		dev_info(s5kjn1->dev,
++			 "S5KJN1, ID 0x%04llx, revision 0x%02llx, MCLK %lu Hz, after %d read(s)\n",
++			 val, rev, clk_get_rate(s5kjn1->mclk), i + 1);
++		return 0;
+ 	}
+ 
+-	if (val != S5KJN1_CHIP_ID) {
++	if (ret)
++		dev_err(s5kjn1->dev, "failed to read chip id: %d\n", ret);
++	else
+ 		dev_err(s5kjn1->dev, "chip id mismatch: %x!=%llx\n",
+ 			S5KJN1_CHIP_ID, val);
+-		return -ENODEV;
+-	}
++	s5kjn1_diagnose(s5kjn1);
+ 
+-	return 0;
++	return ret ? ret : -ENODEV;
+ }
+ 
+ static int s5kjn1_check_hwcfg(struct s5kjn1 *s5kjn1)
+@@ -1189,8 +1339,7 @@ static int s5kjn1_check_hwcfg(struct s5kjn1 *s5kjn1)
+ 
+ 	ret = v4l2_link_freq_to_bitmap(s5kjn1->dev, bus_cfg.link_frequencies,
+ 				       bus_cfg.nr_of_link_frequencies,
+-				       s5kjn1_link_freq_menu,
+-				       ARRAY_SIZE(s5kjn1_link_freq_menu),
++				       &s5kjn1->clk_cfg->link_freq, 1,
+ 				       &freq_bitmap);
+ 
+ endpoint_free:
+@@ -1199,90 +1348,123 @@ static int s5kjn1_check_hwcfg(struct s5kjn1 *s5kjn1)
+ 	return ret;
+ }
+ 
++/* a power step: at the info level while the driver probes, else debug */
++static __printf(2, 3) void s5kjn1_power_log(struct s5kjn1 *s5kjn1,
++					    const char *fmt, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	if (s5kjn1->log_power)
++		dev_info(s5kjn1->dev, "%pV", &vaf);
++	else
++		dev_dbg(s5kjn1->dev, "%pV", &vaf);
++	va_end(args);
++}
++
++static int s5kjn1_supply_on(struct s5kjn1 *s5kjn1, struct regulator *supply,
++			    const char *name)
++{
++	int ret;
++
++	if (!supply)
++		return 0;
++
++	ret = regulator_enable(supply);
++	if (ret) {
++		dev_err(s5kjn1->dev, "power: %s: %d\n", name, ret);
++		return ret;
++	}
++	s5kjn1_power_log(s5kjn1, "power: %s on, %d uV\n", name,
++			 regulator_get_voltage(supply));
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++
++	return 0;
++}
++
++static void s5kjn1_supply_off(struct regulator *supply)
++{
++	if (supply)
++		regulator_disable(supply);
++}
++
++/*
++ * Samsung's order for this sensor (its camera power table): in reset, the
++ * I/O supply, the core, the focus motor's supply, the analog supply, the
++ * clock, a millisecond apart; then out of reset.
++ */
+ static int s5kjn1_power_on(struct device *dev)
+ {
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
+ 	int ret;
+ 
+-	if (s5kjn1->vddd) {
+-		ret = regulator_enable(s5kjn1->vddd);
+-		if (ret)
+-			return ret;
++	gpiod_set_value_cansleep(s5kjn1->reset_gpio, 1);
+ 
+-		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+-	}
++	ret = s5kjn1_supply_on(s5kjn1, s5kjn1->vddio, "vddio");
++	if (ret)
++		return ret;
+ 
+-	if (s5kjn1->vdda) {
+-		ret = regulator_enable(s5kjn1->vdda);
+-		if (ret)
+-			goto disable_vddd;
+-	}
++	ret = s5kjn1_supply_on(s5kjn1, s5kjn1->vddd, "vddd");
++	if (ret)
++		goto disable_vddio;
+ 
+-	if (s5kjn1->vddio) {
+-		ret = regulator_enable(s5kjn1->vddio);
+-		if (ret)
+-			goto disable_vdda;
+-	}
++	ret = s5kjn1_supply_on(s5kjn1, s5kjn1->afvdd, "afvdd");
++	if (ret)
++		goto disable_vddd;
+ 
+-	if (s5kjn1->afvdd) {
+-		ret = regulator_enable(s5kjn1->afvdd);
+-		if (ret)
+-			goto disable_vddio;
+-	}
++	ret = s5kjn1_supply_on(s5kjn1, s5kjn1->vdda, "vdda");
++	if (ret)
++		goto disable_afvdd;
+ 
+ 	ret = clk_prepare_enable(s5kjn1->mclk);
+-	if (ret)
+-		goto disable_regulators;
++	if (ret) {
++		dev_err(s5kjn1->dev, "power: MCLK: %d\n", ret);
++		goto disable_vdda;
++	}
++	s5kjn1_power_log(s5kjn1, "power: MCLK on, %lu Hz\n",
++			 clk_get_rate(s5kjn1->mclk));
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+ 
+ 	gpiod_set_value_cansleep(s5kjn1->reset_gpio, 0);
+ 	usleep_range(10 * USEC_PER_MSEC, 15 * USEC_PER_MSEC);
++	s5kjn1_power_log(s5kjn1, "power: out of reset (line %d), 10 ms ago\n",
++			 gpiod_get_value_cansleep(s5kjn1->reset_gpio));
+ 
+ 	return 0;
+ 
+-disable_regulators:
+-	if (s5kjn1->afvdd)
+-		regulator_disable(s5kjn1->afvdd);
+-
+-disable_vddio:
+-	if (s5kjn1->vddio)
+-		regulator_disable(s5kjn1->vddio);
+-
+ disable_vdda:
+-	if (s5kjn1->vdda)
+-		regulator_disable(s5kjn1->vdda);
+-
++	s5kjn1_supply_off(s5kjn1->vdda);
++disable_afvdd:
++	s5kjn1_supply_off(s5kjn1->afvdd);
+ disable_vddd:
+-	if (s5kjn1->vddd) {
+-		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+-		regulator_disable(s5kjn1->vddd);
+-	}
++	s5kjn1_supply_off(s5kjn1->vddd);
++disable_vddio:
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++	s5kjn1_supply_off(s5kjn1->vddio);
+ 
+ 	return ret;
+ }
+ 
++/* the power-on order backwards */
+ static int s5kjn1_power_off(struct device *dev)
+ {
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
+ 
+ 	gpiod_set_value_cansleep(s5kjn1->reset_gpio, 1);
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+ 
+ 	clk_disable_unprepare(s5kjn1->mclk);
+ 
+-	if (s5kjn1->afvdd)
+-		regulator_disable(s5kjn1->afvdd);
+-
+-	if (s5kjn1->vddio)
+-		regulator_disable(s5kjn1->vddio);
+-
+-	if (s5kjn1->vdda)
+-		regulator_disable(s5kjn1->vdda);
+-
+-	if (s5kjn1->vddd) {
+-		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+-		regulator_disable(s5kjn1->vddd);
+-	}
++	s5kjn1_supply_off(s5kjn1->vdda);
++	s5kjn1_supply_off(s5kjn1->afvdd);
++	s5kjn1_supply_off(s5kjn1->vddd);
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++	s5kjn1_supply_off(s5kjn1->vddio);
+ 
+ 	return 0;
+ }
+@@ -1291,6 +1473,7 @@ static int s5kjn1_probe(struct i2c_client *client)
+ {
+ 	struct s5kjn1 *s5kjn1;
+ 	unsigned long freq;
++	unsigned int i;
+ 	int ret;
+ 
+ 	s5kjn1 = devm_kzalloc(&client->dev, sizeof(*s5kjn1), GFP_KERNEL);
+@@ -1311,7 +1494,10 @@ static int s5kjn1_probe(struct i2c_client *client)
+ 				     "failed to get MCLK clock\n");
+ 
+ 	freq = clk_get_rate(s5kjn1->mclk);
+-	if (freq != S5KJN1_MCLK_FREQ_24MHZ)
++	for (i = 0; i < ARRAY_SIZE(s5kjn1_clk_cfgs); i++)
++		if (s5kjn1_clk_cfgs[i].mclk == freq)
++			s5kjn1->clk_cfg = &s5kjn1_clk_cfgs[i];
++	if (!s5kjn1->clk_cfg)
+ 		return dev_err_probe(s5kjn1->dev, -EINVAL,
+ 				     "MCLK clock frequency %lu is not supported\n",
+ 				     freq);
+@@ -1372,6 +1558,7 @@ static int s5kjn1_probe(struct i2c_client *client)
+ 	}
+ 
+ 	/* The sensor must be powered on to read the CHIP_ID register */
++	s5kjn1->log_power = true;
+ 	ret = s5kjn1_power_on(s5kjn1->dev);
+ 	if (ret)
+ 		return ret;
+@@ -1381,6 +1568,7 @@ static int s5kjn1_probe(struct i2c_client *client)
+ 		dev_err_probe(s5kjn1->dev, ret, "failed to find sensor\n");
+ 		goto power_off;
+ 	}
++	s5kjn1->log_power = false;
+ 
+ 	s5kjn1->mode = &s5kjn1_supported_modes[0];
+ 	ret = s5kjn1_init_controls(s5kjn1);
+-- 
+2.53.0
+

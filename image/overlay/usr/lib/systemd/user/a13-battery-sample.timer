@@ -1,0 +1,15 @@
+# «Батарея»: a sample every 15 min of awake time (the monotonic clock
+# stops in system sleep, so this timer never wakes the phone; the time
+# asleep comes from the clocks themselves).
+[Unit]
+Description=Battery use by app: a sample every 15 min
+ConditionUser=!@system
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Unit=a13-battery-sample@timer.service
+
+[Install]
+WantedBy=timers.target

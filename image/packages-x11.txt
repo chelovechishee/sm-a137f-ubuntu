@@ -1,0 +1,9 @@
+# X for "GNOME on Xorg" and for testing, KERNEL=samsung (24.04) only: the
+# modesetting driver of xserver-xorg-core on a13fb, the touchscreen
+# through libinput. GNOME 50 (26.04, mainline) has no X11 session.
+xserver-xorg-core
+xserver-xorg-input-libinput
+xinit
+x11-utils
+xinput
+xterm

@@ -1,0 +1,102 @@
+{
+ "locale": "",
+ "name": "Phone",
+ "levels": [
+  {
+   "level": "default",
+   "mode": "default",
+   "rows": [
+    [
+     {
+      "strings": [
+       "1"
+      ]
+     },
+     {
+      "strings": [
+       "2"
+      ]
+     },
+     {
+      "strings": [
+       "3"
+      ]
+     },
+     {
+      "action": "delete",
+      "iconName": "osk-delete-symbolic",
+      "width": 1
+     }
+    ],
+    [
+     {
+      "strings": [
+       "4"
+      ]
+     },
+     {
+      "strings": [
+       "5"
+      ]
+     },
+     {
+      "strings": [
+       "6"
+      ]
+     },
+     {
+      "strings": [
+       "+"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "7"
+      ]
+     },
+     {
+      "strings": [
+       "8"
+      ]
+     },
+     {
+      "strings": [
+       "9"
+      ]
+     },
+     {
+      "action": "hide",
+      "iconName": "osk-hide-symbolic"
+     }
+    ],
+    [
+     {
+      "strings": [
+       "*",
+       ","
+      ]
+     },
+     {
+      "strings": [
+       "0",
+       "+"
+      ]
+     },
+     {
+      "strings": [
+       "#",
+       ";"
+      ]
+     },
+     {
+      "keyval": "0xff0d",
+      "iconName": "osk-enter-symbolic",
+      "width": 1
+     }
+    ]
+   ]
+  }
+ ]
+}

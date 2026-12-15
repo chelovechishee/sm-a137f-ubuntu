@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Welcome
+Name[ru]=Добро пожаловать
+Comment=The phone's first settings
+Comment[ru]=Первые настройки телефона
+Exec=/usr/bin/python3 -I /usr/lib/a13-first-run/a13-first-run.py
+Icon=org.gnome.Settings
+Terminal=false
+NoDisplay=true
+StartupNotify=true

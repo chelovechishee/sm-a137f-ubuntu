@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The owner's phone (A13_PROFILE=owner): installed with packages.txt, without
+# recommends. In A13_PROFILE=release each of these is part of an optional
+# feature (image/features/*.list), installed from Settings.
+# the Russian language (features/lang-ru.list)
+language-pack-gnome-ru
+language-pack-ru
+# a voice recorder (on the phone since 12-11; the microphone is the default
+# input: usr/share/wireplumber/wireplumber.conf.d/a13-mic.conf; features/recorder.list)
+gnome-sound-recorder
+# the maps (where we are: the phone's own GPS through GeoClue, see
+# a13-location in build-rootfs.sh; features/maps.list)
+gnome-maps
+# face unlock (a13-faced, usr/lib/a13-face): OpenCV's face detector and
+# recognizer (objdetect brings dnn, calib3d, imgproc, core; 24 MB, not the
+# 690 MB of python3-opencv), its optical flow for the liveness test; faces
+# are added in Settings («Лицо и разблокировка», gnome-control-center +a13;
+# features/face.list)
+libopencv-objdetect410
+libopencv-video410

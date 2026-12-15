@@ -1,0 +1,299 @@
+From fb838f876e7fdf68c3b940861bd22484057fec03 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 75/84] arm64: dts: mediatek: mt6768: the GPU and its power
+ domains
+
+The SPM's power controller with the GPU's domains (MFG_ASYNC, MFG and its
+two cores' domains), MFGCFG's clock gate inside MFG, and the Mali-G52 MC2
+with its operating points: MediaTek's table for the MT6768 family from
+Samsung's kernel, with its voltages without EEM, every other point of it
+from 299 to 950 MHz (the MT6769T bin, this phone's), 509 and 823 MHz
+kept. On the A13 VGPU and VSRAM_GPU, coupled 0.1 V apart, from the
+MT6358, within the limits of the bin's top point.
+
+The dynamic-power-coefficient is an estimate from the GPU's heating
+under full load against the CPUs'.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/gpu/mediatek/gpufreq/mt6768/mtk_gpufreq_core.h
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     |  47 +++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 169 ++++++++++++++++++
+ 2 files changed, 216 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 866bc3804..bf4913a18 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -160,6 +160,12 @@ reserved@bfff0000 {
+ };
+ 
+ /* Volume Up: a key of the SoC's keypad (row 0, column 1) */
++/* the GPU on VGPU, its SRAM on VSRAM_GPU */
++&gpu {
++	mali-supply = <&mt6358_vgpu_reg>;
++	status = "okay";
++};
++
+ &i2c0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&i2c0_pins>;
+@@ -265,6 +271,39 @@ rtc {
+ 		 * kernel sets it (two keys, the shortest time): the way out
+ 		 * of a hung kernel, which the driver would turn off otherwise
+ 		 */
++		/*
++		 * Only the supplies of the CPU clusters, of the GPU and of
++		 * CONNSYS's radio chip are described: the regulator core leaves
++		 * the others alone, as LK set them. The GPU's two are on at
++		 * 0.8 and 0.9 V from LK; the limits are those of the MT6769T
++		 * bin's top point (950 MHz at 0.9 V, its SRAM at 1.0 V), inside
++		 * MediaTek's GPU table (up to 0.95 and 1.05 V), with VSRAM_GPU
++		 * 0.1 V above VGPU but never below 0.85 V.
++		 */
++		regulators {
++			compatible = "mediatek,mt6358-regulator";
++
++			mt6358_vgpu_reg: buck_vgpu {
++				regulator-name = "vgpu";
++				regulator-min-microvolt = <612500>;
++				regulator-max-microvolt = <900000>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-coupled-with = <&mt6358_vsram_gpu_reg>;
++				regulator-coupled-max-spread = <100000>;
++			};
++
++			mt6358_vsram_gpu_reg: ldo_vsram_gpu {
++				regulator-name = "vsram_gpu";
++				regulator-min-microvolt = <850000>;
++				regulator-max-microvolt = <1000000>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <240>;
++				regulator-coupled-with = <&mt6358_vgpu_reg>;
++				regulator-coupled-max-spread = <100000>;
++			};
++		};
++
+ 		keys {
+ 			compatible = "mediatek,mt6358-keys";
+ 			mediatek,long-press-mode = <2>;
+@@ -282,6 +321,14 @@ home {
+ 	};
+ };
+ 
++&mfg {
++	domain-supply = <&mt6358_vgpu_reg>;
++};
++
++&mfg_async {
++	domain-supply = <&mt6358_vsram_gpu_reg>;
++};
++
+ &mmc0 {
+ 	/* the pins as LK set them up: no pin controller yet */
+ 	pinctrl-names = "default", "state_uhs";
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index ff1768c12..ba489d1af 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -9,6 +9,7 @@
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
+ #include <dt-bindings/phy/phy.h>
++#include <dt-bindings/power/mediatek,mt6768-power.h>
+ #include "mt6768-pinfunc.h"
+ 
+ / {
+@@ -113,6 +114,100 @@ clk32k: oscillator-32k {
+ 		clock-output-names = "clk32k";
+ 	};
+ 
++	/*
++	 * The GPU's operating points: MediaTek's table for the MT6768 family
++	 * (Samsung's 4.19 kernel), with the voltages it uses without EEM. The
++	 * G80's MT6769T bin (devinfo segment 0x09, this phone) runs it from
++	 * 299 MHz up to 950 MHz at 0.9 V; here every other point of it, so
++	 * devfreq's trans_stat fits a page, with 823 MHz (the top of the
++	 * MT6768 and MT6769 bins) and 509 MHz (the throttle floor) kept. The
++	 * voltages are VGPU's; VSRAM_GPU follows it by the regulator coupler,
++	 * 0.1 V above it but never below 0.85 V, as in that table.
++	 */
++	gpu_opp_table: opp-table-gpu {
++		compatible = "operating-points-v2";
++
++		opp-299000000 {
++			opp-hz = /bits/ 64 <299000000>;
++			opp-microvolt = <612500>;
++		};
++
++		opp-332000000 {
++			opp-hz = /bits/ 64 <332000000>;
++			opp-microvolt = <625000>;
++		};
++
++		opp-366000000 {
++			opp-hz = /bits/ 64 <366000000>;
++			opp-microvolt = <637500>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++			opp-microvolt = <643750>;
++		};
++
++		opp-434000000 {
++			opp-hz = /bits/ 64 <434000000>;
++			opp-microvolt = <656250>;
++		};
++
++		opp-467000000 {
++			opp-hz = /bits/ 64 <467000000>;
++			opp-microvolt = <668750>;
++		};
++
++		opp-509000000 {
++			opp-hz = /bits/ 64 <509000000>;
++			opp-microvolt = <681250>;
++		};
++
++		opp-560000000 {
++			opp-hz = /bits/ 64 <560000000>;
++			opp-microvolt = <693750>;
++		};
++
++		opp-611000000 {
++			opp-hz = /bits/ 64 <611000000>;
++			opp-microvolt = <706250>;
++		};
++
++		opp-663000000 {
++			opp-hz = /bits/ 64 <663000000>;
++			opp-microvolt = <725000>;
++		};
++
++		opp-716000000 {
++			opp-hz = /bits/ 64 <716000000>;
++			opp-microvolt = <750000>;
++		};
++
++		opp-769000000 {
++			opp-hz = /bits/ 64 <769000000>;
++			opp-microvolt = <768750>;
++		};
++
++		opp-823000000 {
++			opp-hz = /bits/ 64 <823000000>;
++			opp-microvolt = <793750>;
++		};
++
++		opp-850000000 {
++			opp-hz = /bits/ 64 <850000000>;
++			opp-microvolt = <800000>;
++		};
++
++		opp-900000000 {
++			opp-hz = /bits/ 64 <900000000>;
++			opp-microvolt = <850000>;
++		};
++
++		opp-950000000 {
++			opp-hz = /bits/ 64 <950000000>;
++			opp-microvolt = <900000>;
++		};
++	};
++
+ 	psci {
+ 		compatible = "arm,psci-1.0";
+ 		method = "smc";
+@@ -175,6 +270,47 @@ pio: pinctrl@10005000 {
+ 			interrupts = <GIC_SPI 186 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		/* the SPM: power domains */
++		scpsys: syscon@10006000 {
++			compatible = "mediatek,mt6768-scpsys", "syscon", "simple-mfd";
++			reg = <0 0x10006000 0 0x1000>;
++
++			spm: power-controller {
++				compatible = "mediatek,mt6768-power-controller";
++				#address-cells = <1>;
++				#size-cells = <0>;
++				#power-domain-cells = <1>;
++				access-controllers = <&infracfg_ao>;
++
++				/* the GPU: its bus bridge, the GPU, its two cores */
++				mfg_async: power-domain@MT6768_POWER_DOMAIN_MFG_ASYNC {
++					reg = <MT6768_POWER_DOMAIN_MFG_ASYNC>;
++					clocks = <&topckgen CLK_TOP_MFG_SEL>;
++					clock-names = "mfg";
++					#address-cells = <1>;
++					#size-cells = <0>;
++					#power-domain-cells = <1>;
++
++					mfg: power-domain@MT6768_POWER_DOMAIN_MFG {
++						reg = <MT6768_POWER_DOMAIN_MFG>;
++						#address-cells = <1>;
++						#size-cells = <0>;
++						#power-domain-cells = <1>;
++
++						power-domain@MT6768_POWER_DOMAIN_MFG_CORE0 {
++							reg = <MT6768_POWER_DOMAIN_MFG_CORE0>;
++							#power-domain-cells = <0>;
++						};
++
++						power-domain@MT6768_POWER_DOMAIN_MFG_CORE1 {
++							reg = <MT6768_POWER_DOMAIN_MFG_CORE1>;
++							#power-domain-cells = <0>;
++						};
++					};
++				};
++			};
++		};
++
+ 		/* LK leaves it running: the kernel keeps it fed until userspace does */
+ 		watchdog: watchdog@10007000 {
+ 			compatible = "mediatek,mt6768-wdt", "mediatek,mt6589-wdt";
+@@ -398,5 +534,38 @@ u2port0: usb-phy@11cc0800 {
+ 				#phy-cells = <1>;
+ 			};
+ 		};
++
++		/* the GPU's clock gate, inside the GPU's power domain */
++		mfgcfg: clock-controller@13000000 {
++			compatible = "mediatek,mt6768-mfgcfg";
++			reg = <0 0x13000000 0 0x1000>;
++			#clock-cells = <1>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_MFG>;
++		};
++
++		/*
++		 * Mali-G52 MC2, as the MT8186's. Its dynamic-power-coefficient:
++		 * about 0.7 W at 950 MHz and 0.9 V, from its heating under a
++		 * full load against the CPUs' (20 s at 950 MHz warmed the SoC
++		 * less than 30 s of eight busy CPUs at the bootloader's clocks,
++		 * about 0.8 W by their model)
++		 */
++		gpu: gpu@13040000 {
++			compatible = "mediatek,mt6768-mali", "mediatek,mt8186-mali",
++				     "arm,mali-bifrost";
++			reg = <0 0x13040000 0 0x4000>;
++			interrupts = <GIC_SPI 276 IRQ_TYPE_LEVEL_LOW>,
++				     <GIC_SPI 275 IRQ_TYPE_LEVEL_LOW>,
++				     <GIC_SPI 274 IRQ_TYPE_LEVEL_LOW>;
++			interrupt-names = "job", "mmu", "gpu";
++			clocks = <&mfgcfg CLK_MFGCFG_BG3D>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_MFG_CORE0>,
++					<&spm MT6768_POWER_DOMAIN_MFG_CORE1>;
++			power-domain-names = "core0", "core1";
++			operating-points-v2 = <&gpu_opp_table>;
++			dynamic-power-coefficient = <900>;
++			#cooling-cells = <2>;
++			status = "disabled";
++		};
+ 	};
+ };
+-- 
+2.53.0
+

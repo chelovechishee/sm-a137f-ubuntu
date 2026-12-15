@@ -1,0 +1,8 @@
+# The file chooser of every app (Nautilus, through the portal) opens larger
+# than the work area, so that mutter maximizes it like an app in both
+# orientations (auto-maximize: a new window at least 80 % of the work area
+# in width and in height). Locked: Nautilus saves the chooser's last size
+# at every close, and a landscape size (1204x459) would open it wider than
+# the portrait screen. Compiled by `dconf update` (build-rootfs.sh).
+[org/gnome/nautilus/window-state]
+initial-size-file-chooser=(1204, 1204)

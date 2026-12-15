@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-gnss-redact: copies GNSS logs with the positions taken out, so that
+they can leave the phone (for debugging on the PC). Writes a tar of the
+redacted files to stdout:
+
+    a13-gnss-redact [-f FIXES] FILE... > logs.tar
+
+Blanked: the position (and altitude) fields of NMEA GGA/RMC/GLL/GNS
+sentences; numbers after words such as lat, lon, lng, latitude, longitude,
+altitude, alt, position, loc; and, when FIXES (the run's private fixes,
+STATE/private/fixes) is given, any number close to one of those fixes
+(within about 50 km), in degrees or in NMEA's ddmm.mmmm form. Our own tool.
+"""
+import io
+import re
+import sys
+import tarfile
+
+NUM = re.compile(r"-?\d+\.\d+|-?\d{3,}")
+KEYWORDS = re.compile(
+    r"(?i)\b(lat\w*|lon\w*|lng|alt\w*|position|pos|loc\w*|hacc|vacc|"
+    r"ref_?loc\w*)\b([^,;)\]]{0,4}?)(-?\d+(?:\.\d+)?)")
+NMEA = re.compile(r"\$(G[PNLABQ]|BD)(GGA|RMC|GLL|GNS)[^\s*]*(\*[0-9A-Fa-f]{2})?")
+
+
+def nmea_redact(m):
+    s = m.group(0)
+    body, star, _ = s.partition("*")
+    f = body.split(",")
+    kind = f[0][-3:]
+    lat = {"GGA": 2, "GNS": 2, "RMC": 3, "GLL": 1}[kind]
+    blank = set(range(lat, lat + 4))
+    if kind in ("GGA", "GNS"):
+        blank.add(9)
+    f = [re.sub(r"[0-9.]", "x", v) if i in blank else v for i, v in enumerate(f)]
+    return ",".join(f) + ("*--" if star else "")
+
+
+def near(value, centers):
+    for c in centers:
+        if abs(value - c) < 0.5:
+            return True
+    return False
+
+
+def ddmm(deg):
+    d = int(abs(deg))
+    return d * 100 + (abs(deg) - d) * 60
+
+
+def redact_line(line, centers):
+    line = NMEA.sub(nmea_redact, line)
+    line = KEYWORDS.sub(lambda m: m.group(1) + m.group(2) + "<hidden>", line)
+    if centers:
+        def num(m):
+            try:
+                v = abs(float(m.group(0)))
+            except ValueError:
+                return m.group(0)
+            return "<hidden>" if near(v, centers) else m.group(0)
+        line = NUM.sub(num, line)
+    return line
+
+
+def main():
+    args = sys.argv[1:]
+    centers = []
+    if len(args) >= 2 and args[0] == "-f":
+        try:
+            for l in open(args[1]):
+                p = l.split()
+                if len(p) >= 3:
+                    for v in (float(p[1]), float(p[2])):
+                        centers += [abs(v), ddmm(v)]
+        except OSError:
+            pass
+        args = args[2:]
+    if not args:
+        sys.stderr.write(__doc__)
+        return 1
+    out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|")
+    for path in args:
+        try:
+            text = open(path, errors="replace").read()
+        except OSError as e:
+            sys.stderr.write(f"{path}: {e}\n")
+            continue
+        data = "".join(redact_line(l, centers) for l in text.splitlines(True)).encode()
+        info = tarfile.TarInfo(path.lstrip("/").replace("/", "_"))
+        info.size = len(data)
+        out.addfile(info, io.BytesIO(data))
+    out.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

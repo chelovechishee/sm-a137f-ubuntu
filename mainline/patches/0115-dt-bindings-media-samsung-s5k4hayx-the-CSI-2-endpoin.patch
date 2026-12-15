@@ -1,0 +1,59 @@
+From 08eb2c5c1bb1b3c766716a429e4bdc0fab19d6c0 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 03:00:00 +0000
+Subject: [PATCH 115/131] dt-bindings: media: samsung,s5k4hayx: the CSI-2
+ endpoint
+
+The sensor now streams, so its link is part of the binding: a port
+with one endpoint, four data lanes, at the one link frequency the
+driver runs (335.4 MHz, 670.8 Mbit/s a lane).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/i2c/samsung,s5k4hayx.yaml    | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/media/i2c/samsung,s5k4hayx.yaml b/Documentation/devicetree/bindings/media/i2c/samsung,s5k4hayx.yaml
+index 05f6fd5e1..e8a0be82a 100644
+--- a/Documentation/devicetree/bindings/media/i2c/samsung,s5k4hayx.yaml
++++ b/Documentation/devicetree/bindings/media/i2c/samsung,s5k4hayx.yaml
+@@ -50,6 +50,14 @@ properties:
+               - const: 3
+               - const: 4
+ 
++          link-frequencies:
++            items:
++              - const: 335400000
++
++        required:
++          - data-lanes
++          - link-frequencies
++
+ required:
+   - compatible
+   - reg
+@@ -58,6 +66,7 @@ required:
+   - avdd-supply
+   - dvdd-supply
+   - dovdd-supply
++  - port
+ 
+ unevaluatedProperties: false
+ 
+@@ -79,5 +88,13 @@ examples:
+             dovdd-supply = <&cam_dovdd>;
+             rotation = <270>;
+             orientation = <0>;
++
++            port {
++                endpoint {
++                    remote-endpoint = <&seninf_in>;
++                    data-lanes = <1 2 3 4>;
++                    link-frequencies = /bits/ 64 <335400000>;
++                };
++            };
+         };
+     };
+-- 
+2.53.0
+

@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-ring LABEL: the assistant's timer went off. Runs from a transient
+systemd user timer (a13-timer-*.timer), independent of the assistant's
+window. Shows a notification with "Stop" and rings until it is pressed or
+the notification is closed, at most 60 s. Its words: the a13-phone domain,
+in the session's language (a13assistant/i18n.py)."""
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import gettext
+
+import gi
+from gi.repository import Gio, GLib
+
+SOUNDS = ["/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+          "/usr/share/sounds/freedesktop/stereo/complete.oga",
+          "/usr/share/sounds/gnome/default/alerts/glass.ogg",
+          "/usr/share/a13-assistant/ring.oga"]
+
+
+_tr = gettext.translation("a13-phone", os.environ.get("A13_LOCALEDIR") or "/usr/share/locale",
+                          fallback=True)
+_ = _tr.gettext
+
+
+def main():
+    label = sys.argv[1] if len(sys.argv) > 1 else _("Timer")
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    loop = GLib.MainLoop()
+    hints = {"urgency": GLib.Variant("y", 2), "category": GLib.Variant("s", "alarm"),
+             "resident": GLib.Variant("b", True)}
+    nid = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications", "Notify",
+                        GLib.Variant("(susssasa{sv}i)", (_("Assistant"), 0, "alarm-symbolic", label,
+                                                         _("Time is up."),
+                                                         ["stop", _tr.pgettext("stop button", "Stop")],
+                                                         hints, 0)),
+                        GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+
+    def done(*a):
+        params = a[-1]
+        if params.unpack()[0] == nid:
+            loop.quit()
+    for sig in ("ActionInvoked", "NotificationClosed"):
+        bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", sig,
+                             "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, done)
+    snd = next((s for s in SOUNDS if os.path.exists(s)), None)
+    player = shutil.which("pw-play") or shutil.which("paplay")
+    t0 = time.monotonic()
+    state = {"p": None}
+
+    def ring():
+        if time.monotonic() - t0 > 60:
+            loop.quit()
+            return False
+        if snd and player and (state["p"] is None or state["p"].poll() is not None):
+            state["p"] = subprocess.Popen([player, snd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    ring()
+    GLib.timeout_add(500, ring)
+    loop.run()
+    if state["p"] is not None and state["p"].poll() is None:
+        state["p"].terminate()
+    try:
+        bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "CloseNotification", GLib.Variant("(u)", (nid,)),
+                      None, Gio.DBusCallFlags.NONE, 2000, None)
+    except GLib.Error:
+        pass
+
+
+if __name__ == "__main__":
+    main()

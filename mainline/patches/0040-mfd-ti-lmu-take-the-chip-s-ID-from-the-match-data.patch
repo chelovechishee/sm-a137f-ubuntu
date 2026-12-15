@@ -1,0 +1,91 @@
+From 8709976affb2b24c612e58879678ecabb2790482 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 40/84] mfd: ti-lmu: take the chip's ID from the match data
+
+The driver took its chip ID and the regmap's name from the I2C device ID
+table. A compatible chip of another vendor names itself first in the
+device tree ("kinetic,ktz8864", "ti,lm36274") and has no entry there:
+i2c_client_get_device_id() returns NULL and the probe dereferenced it.
+The ID now comes with the OF match data, the name from the client.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mfd/ti-lmu.c | 23 +++++++++++++----------
+ 1 file changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/mfd/ti-lmu.c b/drivers/mfd/ti-lmu.c
+index cfc9f88b9..fc7ab33e7 100644
+--- a/drivers/mfd/ti-lmu.c
++++ b/drivers/mfd/ti-lmu.c
+@@ -20,6 +20,7 @@
+ #include <linux/slab.h>
+ 
+ struct ti_lmu_data {
++	enum ti_lmu_id id;
+ 	const struct mfd_cell *cells;
+ 	int num_cells;
+ 	unsigned int max_register;
+@@ -118,23 +119,23 @@ static const struct mfd_cell lm36274_devices[] = {
+ 	},
+ };
+ 
+-#define TI_LMU_DATA(chip, max_reg)		\
++#define TI_LMU_DATA(chip, _id, max_reg)		\
+ static const struct ti_lmu_data chip##_data =	\
+ {						\
++	.id = _id,				\
+ 	.cells = chip##_devices,		\
+ 	.num_cells = ARRAY_SIZE(chip##_devices),\
+ 	.max_register = max_reg,		\
+ }						\
+ 
+-TI_LMU_DATA(lm3631, LM3631_MAX_REG);
+-TI_LMU_DATA(lm3632, LM3632_MAX_REG);
+-TI_LMU_DATA(lm3633, LM3633_MAX_REG);
+-TI_LMU_DATA(lm3695, LM3695_MAX_REG);
+-TI_LMU_DATA(lm36274, LM36274_MAX_REG);
++TI_LMU_DATA(lm3631, LM3631, LM3631_MAX_REG);
++TI_LMU_DATA(lm3632, LM3632, LM3632_MAX_REG);
++TI_LMU_DATA(lm3633, LM3633, LM3633_MAX_REG);
++TI_LMU_DATA(lm3695, LM3695, LM3695_MAX_REG);
++TI_LMU_DATA(lm36274, LM36274, LM36274_MAX_REG);
+ 
+ static int ti_lmu_probe(struct i2c_client *cl)
+ {
+-	const struct i2c_device_id *id = i2c_client_get_device_id(cl);
+ 	struct device *dev = &cl->dev;
+ 	const struct ti_lmu_data *data;
+ 	struct regmap_config regmap_cfg;
+@@ -142,7 +143,9 @@ static int ti_lmu_probe(struct i2c_client *cl)
+ 	int ret;
+ 
+ 	/*
+-	 * Get device specific data from of_match table.
++	 * Get device specific data from of_match table, the chip's ID
++	 * included: a compatible chip of another vendor names itself first
++	 * and has no entry in the I2C device ID table.
+ 	 * This data is defined by using TI_LMU_DATA() macro.
+ 	 */
+ 	data = of_device_get_match_data(dev);
+@@ -159,7 +162,7 @@ static int ti_lmu_probe(struct i2c_client *cl)
+ 	memset(&regmap_cfg, 0, sizeof(struct regmap_config));
+ 	regmap_cfg.reg_bits = 8;
+ 	regmap_cfg.val_bits = 8;
+-	regmap_cfg.name = id->name;
++	regmap_cfg.name = cl->name;
+ 	regmap_cfg.max_register = data->max_register;
+ 
+ 	lmu->regmap = devm_regmap_init_i2c(cl, &regmap_cfg);
+@@ -174,7 +177,7 @@ static int ti_lmu_probe(struct i2c_client *cl)
+ 		return ret;
+ 	}
+ 
+-	ret = ti_lmu_enable_hw(lmu, id->driver_data);
++	ret = ti_lmu_enable_hw(lmu, data->id);
+ 	if (ret)
+ 		return ret;
+ 
+-- 
+2.53.0
+

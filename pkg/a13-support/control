@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-support
+Architecture: arm64
+Depends: a13-archive-keyring, init-system-helpers, python3, systemd, udev
+Recommends: a13-kernel
+Description: Ubuntu on the Samsung Galaxy A13 (SM-A137F)
+ The phone's own files of the release image: services for the modem,
+ calls and SMS, Wi-Fi, Bluetooth, the vendor partition, sleep and the
+ sensors; udev rules, sound devices and settings; the phone shell
+ (a13-phone@a13); the first run; GNOME's defaults; the programs of
+ tools/. Units and system configuration are under /usr; under /etc only
+ the person's settings, conffiles: a change of the person's own stays.

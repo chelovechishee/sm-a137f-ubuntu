@@ -1,0 +1,1207 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* The top bar 1.25 times GNOME's size (the user, 12-01: the top part was
+ * too small; 1.5 looked too heavy on the phone, 12-02): its height (2.2 em), the time, the status icons (1.091 em:
+ * 27.5 points at a text size of 140 %) and the battery's percent follow its
+ * font; extension.js keeps the right-hand items clear of the camera's
+ * notch (a13-bar-snug, a13-bar-tight below) and the menus open under the
+ * taller bar by themselves. The menus keep their sizes. */
+#panel {
+  font-size: 1.25em;
+}
+
+/* The status icons at the right end of the top bar evenly apart, in a
+ * button and across buttons (GNOME's theme gives a lone icon extra
+ * padding and margins and puts the quick settings' icons 2-4px apart,
+ * which left the bar uneven). 6 points between icons of 33 (12 between
+ * 22 before the bar grew; the symbolic icons' own margins make it look
+ * wider): the notch leaves the right-hand items 191 points, the buttons'
+ * padding (6 points: the screen's corner) included. */
+#panelRight .panel-button {
+  -natural-hpadding: 6px;
+  -minimum-hpadding: 6px;
+}
+
+#panelRight .panel-button .system-status-icon {
+  padding: 0;
+  margin: 0;
+}
+
+#panelRight .panel-button .panel-status-indicators-box,
+#panelRight .panel-button .panel-status-menu-box {
+  spacing: 6px;
+}
+
+/* the battery's percent right after its icon (qsPhone.js: the number at
+ * the bar's size, the sign smaller, as Android writes it) */
+#panelRight .panel-button .power-status.panel-status-indicators-box {
+  spacing: 2px;
+}
+
+/* the right-hand items a step smaller while at the bar's size they would
+ * reach the notch (extension.js: more icons, «Нет SIM», «100%»): 1.1,
+ * then 1 times GNOME's size (the bar's height stays) */
+#panel.a13-bar-snug #panelRight {
+  font-size: 0.88em;
+}
+
+#panel.a13-bar-tight #panelRight {
+  font-size: 0.8em;
+}
+
+/* Widths for a screen of 540 points: GNOME's are made for 800 and more,
+ * and in em they grow with the text (text-scaling-factor 1.25: 1em is
+ * 18.3 points here). */
+
+/* The date menu with the notifications over the calendar (extension.js):
+ * each as wide as the menu, with a line between them instead of the one
+ * beside the notifications. 477 points: GNOME's 26 em at the default text
+ * size (125 %), in points so that a larger text size does not push the
+ * menu past the screen's sides (textSize.js; 26 em was 633 points at
+ * 160 %). */
+#calendarArea.a13-stacked .message-list {
+  width: 477px;
+  margin: 0;
+  padding: 0 0 6px 0;
+  border-width: 0 0 1px 0;
+}
+
+#calendarArea.a13-stacked .datemenu-calendar-column {
+  margin: 6px 0 0 0;
+}
+
+/* The banners of notifications keep a margin to the screen's edges (27 em
+ * at 125 %, in points: the margin stays at every text size) */
+.notification-banner {
+  width: 495px;
+}
+
+
+/* The app folders (extension.js sizes them, 500 points wide upright): their
+ * name's entry, 12em of a 1.8em font (400 points), pushed the edit button
+ * out of the folder. */
+.app-folder-dialog .folder-name-container .folder-name-entry {
+  width: 8em;
+}
+
+/* A folder's grid: no room kept above and below the tiles (GNOME's 24
+ * points each pushed the first row up under the title once the rows
+ * filled the page; extension.js spreads the rows over the page), a
+ * little at the sides (there are no page arrows in a folder). */
+.app-folder-dialog .icon-grid {
+  page-padding-top: 0;
+  page-padding-bottom: 0;
+  page-padding-left: 12px;
+  page-padding-right: 12px;
+}
+
+/* The password prompt of the login and lock screens (its min-width, 30em,
+ * is 550 points; its width stays 25em). */
+.login-dialog-prompt-layout {
+  min-width: 0;
+}
+
+/* The on-screen keyboard: keyboard.css (loaded by keyboard.js). */
+
+/* The app grid: three columns. GNOME keeps 20 % of the width for the
+ * neighbouring pages' previews plus 18 points of page padding on either
+ * side, and puts the tiles half an icon (32 points, in code) apart: 360
+ * points held only two columns of 108-point tiles. Without the page
+ * padding 432 points hold three; short labels and less padding keep the
+ * tiles small. */
+.icon-grid {
+  page-padding-left: 0;
+  page-padding-right: 0;
+}
+
+.icon-grid .overview-tile {
+  padding: 4px;
+}
+
+/* The apps' names on two lines (extension.js wraps them), cut at the end
+ * of the second: GNOME's one line kept 6-8 letters of a name. The same in
+ * the folders and the search results. */
+.icon-grid .overview-tile StLabel,
+.grid-search-result StLabel {
+  max-width: 7em;
+  max-height: 2.6em;
+  text-align: center;
+}
+
+/* Turned (landscape.js): the overview keeps portrait's icon sizes. GNOME
+ * gives the dash at most 16 % of the screen's height (80 points turned) and
+ * the grid the largest icons that leave two rows: both came out at 32
+ * points (4 mm). Without the grid's top and bottom page padding (and the
+ * strip of screens, in code) the grid keeps 64-point icons, and with less
+ * padding the dash fits 48-point icons in 76 points. */
+.a13-landscape .icon-grid {
+  page-padding-top: 0;
+  page-padding-bottom: 0;
+}
+
+.a13-landscape #dash .dash-background {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.a13-landscape #dash .dash-item-container .show-apps,
+.a13-landscape #dash .dash-item-container .overview-tile {
+  padding-bottom: 4px;
+}
+
+/* The home handle at the bottom edge (gestures.js): brighter while a
+ * finger is on the edge (gestures.js stretches it too), and the hint
+ * about the swipes in the first sessions. */
+.a13-home-handle {
+  width: 120px;
+  height: 5px;
+  border-radius: 3px;
+  background-color: rgba(255, 255, 255, 0.55);
+  box-shadow: 0 0 2px 0 rgba(0, 0, 0, 0.5);
+}
+
+/* The strip the handle sits on, kept free of windows (gestures.js); its
+ * colour is what is above it (bottomBar.js sets it inline) */
+.a13-safe-area {
+  background-color: #000000;
+  transition-duration: 150ms;
+}
+
+.a13-home-handle:active {
+  background-color: rgba(255, 255, 255, 0.95);
+}
+
+/* The bar's side marks (bottomBar.js), drawn as the handle is: its
+ * colour, a thin stroke. The camera: a circle; the keyboard: a bracket
+ * open at the top (ш without its middle stroke). Dark marks on a light
+ * strip (.a13-bar-dark, on the handle too). */
+.a13-bar-mark {
+  border: 2.5px solid rgba(255, 255, 255, 0.55);
+  transition-duration: 150ms;
+}
+
+.a13-bar-camera {
+  border-radius: 9px;
+}
+
+.a13-bar-keys {
+  border-top-width: 0;
+  border-radius: 0 0 5px 5px;
+}
+
+.a13-bar-mark:active,
+.a13-bar-keys.a13-bar-on {
+  border-color: rgba(255, 255, 255, 0.95);
+}
+
+.a13-home-handle.a13-bar-dark {
+  background-color: rgba(0, 0, 0, 0.5);
+  box-shadow: none;
+}
+
+.a13-home-handle.a13-bar-dark:active {
+  background-color: rgba(0, 0, 0, 0.85);
+}
+
+.a13-bar-mark.a13-bar-dark {
+  border-color: rgba(0, 0, 0, 0.5);
+}
+
+.a13-bar-mark.a13-bar-dark:active,
+.a13-bar-keys.a13-bar-on.a13-bar-dark {
+  border-color: rgba(0, 0, 0, 0.85);
+}
+
+/* the hint (gestures.js): one sentence in a bubble, its arrow (a square
+ * turned 45 degrees, half under the bubble) at what it is about; opaque,
+ * so the two overlap unseen */
+.a13-hint {
+  padding: 12px 18px;
+  border-radius: 16px;
+  color: #ffffff;
+  background-color: #1e1e22;
+  font-size: 0.9em;
+  text-align: center;
+}
+
+.a13-hint-arrow {
+  width: 14px;
+  height: 14px;
+  background-color: #1e1e22;
+}
+
+/* The close button of a window in the overview, always shown here
+ * (previews.js): a finger's target, not a pointer's (GNOME: 32 points). */
+.window-close {
+  width: 40px;
+  height: 40px;
+}
+
+/* The lock screen's curtain lifts off the session (curtain.js): a shadow
+ * along its lower edge. */
+#lockDialogGroup {
+  box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.55);
+}
+
+/* back.js: the half pill that grows out of a side edge, and its arrow */
+.a13-back-pill {
+  background-color: rgba(32, 32, 36, 0.72);
+}
+.a13-back-pill:active {
+  background-color: rgba(64, 64, 72, 0.96);
+}
+.a13-back-arrow {
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: bold;
+}
+
+/* lockNotes.js: the lock screen's notifications, large, with what they say */
+.a13-lock-notes {
+  /* clear of the home handle's strip at the bottom */
+  margin-bottom: 40px;
+}
+.a13-lock-notes .unlock-dialog-notifications-container {
+  spacing: 10px;
+  margin-left: 0;
+  margin-right: 0;
+}
+/* within the phone's 540 px with 12 px at each side (GNOME: 25em, and
+   the list stretched to the clock's column); lockNotes.js centres it
+   and narrows it on a narrower screen (CARDS_WIDTH there). Without the
+   a13-lock-notes ancestor too: with no notifications the list is hidden,
+   St does not restyle it, and GNOME's 25 em still set the width of the
+   lock screen's column (the clock's and the prompt's: 595 points at a
+   text size of 160 %) */
+.unlock-dialog-notifications-container {
+  width: 500px;
+}
+.unlock-dialog-notifications-container .unlock-dialog-notification-source.a13-lock-card {
+  padding: 14px 16px;
+  border-radius: 22px;
+  spacing: 14px;
+}
+.a13-lock-card .unlock-dialog-notification-icon {
+  icon-size: 40px;
+  /* symbolic icons in white (a missed call's was red and green) */
+  color: #ffffff;
+  warning-color: #ffffff;
+  error-color: #ffffff;
+  success-color: #ffffff;
+}
+.a13-lock-card .unlock-dialog-notification-label {
+  font-size: 13pt;
+}
+.a13-lock-text {
+  spacing: 8px;
+}
+.a13-lock-card .a13-lock-app {
+  padding-left: 0;
+  font-size: 10.5pt;
+  color: rgba(255, 255, 255, 0.75);
+}
+.a13-lock-note {
+  spacing: 2px;
+}
+.a13-lock-title {
+  font-size: 13.5pt;
+  font-weight: bold;
+  color: #ffffff;
+}
+.a13-lock-body {
+  font-size: 12.5pt;
+  color: rgba(255, 255, 255, 0.92);
+}
+.a13-lock-count {
+  font-size: 12.5pt;
+  color: rgba(255, 255, 255, 0.92);
+}
+.a13-lock-more {
+  font-size: 10.5pt;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+/* review2 (designer): finger-sized targets. 1 point = 0.127 mm here; a
+ * finger wants 7 mm = 55 points, GNOME's sizes are for a pointer. */
+
+/* the notifications' close and expand buttons (GNOME: 32 points, 4 mm):
+ * 44 points (5.6 mm) drawn, the icon unchanged */
+.message .message-header .message-close-button,
+.message .message-header .message-expand-button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* "Очистить" under the notifications (GNOME: 33 points tall, 4.2 mm) */
+.message-list-controls .message-list-clear-button {
+  min-height: 44px;
+  padding: 0 20px;
+}
+
+/* the quick settings' top row (screenshot, settings, lock, power;
+ * GNOME: 42 points, 5.3 mm) */
+.quick-settings .icon-button {
+  min-width: 52px;
+  min-height: 52px;
+}
+
+/* the dialogs' buttons (GNOME: 50 points, 6.3 mm) */
+.modal-dialog-button-box .modal-dialog-button {
+  min-height: 56px;
+}
+
+/* the calendar's days (45 points, 5.7 mm) a little taller */
+.calendar .calendar-day {
+  min-height: 50px;
+}
+
+/* review2 (designer), the rest of the targets: the arrow beside a quick
+ * settings toggle that opens its menu (GNOME: 46 points wide) */
+.quick-toggle-menu-button {
+  min-width: 56px;
+}
+
+/* The top bar's left end (extension.js): without GNOME's workspace pill
+ * the time starts LEFT_PX in (the left box's padding), the clock button's
+ * padding and the label's own (0.818em each side) left out on that side;
+ * after the time up to three dots, one per app with unread notifications
+ * (9 points with the bar 1.5x, GNOME's one dot was an icon) */
+#panelLeft .panel-button.clock-display {
+  -natural-hpadding: 0;
+  -minimum-hpadding: 0;
+}
+
+#panelLeft .clock-display-box .clock {
+  padding-left: 0;
+  padding-right: 12px;
+}
+
+.a13-note-dots {
+  spacing: 7px;
+}
+
+.a13-note-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 5px;
+  background-color: rgba(255, 255, 255, 0.9);
+}
+
+/* Captions (times, toggles' second lines, the calendar's days): 15 -> 16
+ * points (0.818 -> 0.875 em) */
+.quick-toggle .quick-toggle-subtitle,
+.message .message-header .message-header-content .event-time,
+.world-clocks-button .world-clocks-grid .world-clocks-timezone,
+.events-button .events-box .events-list .event-box .event-time,
+.weather-button .weather-box .weather-grid .weather-forecast-time,
+.calendar .calendar-day-heading,
+.calendar .calendar-day {
+  font-size: 0.875em;
+}
+
+/* The power-off dialog: the action is red (destructive, GNOME's
+ * #e01b24; extension.js marks the button), and no focus ring on its
+ * buttons: it is opened by touch or the power key, the ring only marked
+ * the first button as if a keyboard were in use */
+.modal-dialog .modal-dialog-button-box .modal-dialog-button.a13-destructive,
+.modal-dialog .modal-dialog-button-box .modal-dialog-button.a13-destructive:hover,
+.modal-dialog .modal-dialog-button-box .modal-dialog-button.a13-destructive:focus,
+.end-session-dialog .modal-dialog-button-box .modal-dialog-button.a13-destructive:focus {
+  color: #ffffff;
+  background-color: #e01b24;
+}
+
+.modal-dialog .modal-dialog-button-box .modal-dialog-button.a13-destructive:active {
+  background-color: #c01c28;
+}
+
+.end-session-dialog .modal-dialog-button-box .modal-dialog-button:focus {
+  box-shadow: none !important;
+}
+
+/* The lock screen's hint (lockNotes.js): the touch text always, wrapped,
+ * 15 points regular at the default text size (9 pt x 1.25: it follows the
+ * text size), 70 % white (GNOME: 18.3 points bold, the mouse's text when
+ * the seat is not in touch mode, one line ~600 points long) */
+.unlock-dialog-clock .unlock-dialog-clock-hint.a13-lock-hint {
+  font-size: 9pt;
+  font-weight: normal;
+  color: rgba(255, 255, 255, 0.7);
+  max-width: 30em;
+  text-align: center;
+}
+
+/* The lock screen's date (lockNotes.js) wraps within the column (508
+ * points: the notifications' list and its scroll bar), not widening it:
+ * the longest at 160 % ("Воскресенье, 30 сентября") is 542 points */
+.unlock-dialog-clock .unlock-dialog-clock-date.a13-lock-date {
+  max-width: 508px;
+  text-align: center;
+}
+
+/* The lock screen's password prompt is 25 em wide (GNOME): 587 points at
+ * 160 %, past both sides of the screen. Its width at the default 125 % at
+ * every text size. */
+.unlock-dialog .login-dialog-prompt-layout {
+  width: 458px;
+}
+
+/* GNOME's quick toggles are 12 em wide: the quick settings grew with the
+ * text size, past both sides of the screen at 140 % (textSize.js). Their
+ * width at the default 125 % (12 x 18.33 points) at every text size: the
+ * menu keeps its width, the toggles' titles shorten at the largest. */
+.quick-toggle,
+.quick-toggle-has-menu {
+  min-width: 220px;
+  max-width: 220px;
+}
+.quick-toggle-has-menu .quick-toggle {
+  min-width: auto;
+  max-width: auto;
+}
+/* The battery pill in the header is a quick toggle too: GNOME gives it
+ * min-width 0 (.quick-settings-system-item .power-item), but the rule
+ * above wins over GNOME's theme whatever its selector, and the pill took
+ * 220 points: header 576 points, quick settings 626 wide at every text
+ * size, both columns of toggles 288 and the left part off the screen. */
+.quick-settings-system-item .power-item {
+  min-width: 0;
+}
+
+/* The text size slider in the quick settings (textSize.js): a small and a
+ * large letter at the bar's ends where GNOME's sliders have their icon,
+ * and a line under it with the step under the finger at that step's size
+ * and its percent. */
+.a13-text-size-row {
+  spacing: 6px;
+}
+.a13-text-size-small,
+.a13-text-size-large {
+  min-width: 28px;
+  text-align: center;
+  font-weight: bold;
+}
+.a13-text-size-small {
+  font-size: 0.8em;
+}
+.a13-text-size-large {
+  font-size: 1.45em;
+}
+.a13-text-size-line {
+  padding: 0 14px;
+  spacing: 12px;
+}
+.a13-text-size-percent {
+  font-weight: bold;
+  font-feature-settings: "tnum";
+}
+
+/* The quick settings' grid at the width of two toggles at every text
+ * size: the header's natural width grows with the text (486 points at
+ * 160 %: the menu 536 wide, off the screen); the rows take the grid's
+ * width. In it, the header's four round buttons (GNOME's padding is in
+ * em: 74 points each at 140 %) keep one size, 60 points, and the battery
+ * pill has room for "100 %" up to 160 % (at 140 % it was cut to "1..."). The
+ * arrow beside a toggle that opens its menu keeps its 56 points (78 at
+ * 140 %): the room goes to the toggle's title. */
+.quick-settings-grid {
+  max-width: 452px;
+}
+.quick-settings-system-item .icon-button {
+  padding: 0;
+  min-width: 60px;
+  min-height: 60px;
+}
+.quick-toggle-has-menu .quick-toggle-menu-button {
+  padding: 0;
+  min-width: 56px;
+}
+/* (and the toggle's own end before its arrow: 6 points, GNOME's 0.6 em
+ * left «Мобильная» cut at 125 %) */
+.quick-toggle-has-menu .quick-toggle > StBoxLayout {
+  padding-right: 6px;
+}
+/* turned: four columns (landscape.js) */
+.a13-landscape .quick-settings-grid {
+  max-width: 916px;
+}
+
+/* == B1 == */
+/* The lock screen (lockNotes.js): «Зарядка · 40 %» under the date */
+.unlock-dialog-clock .a13-lock-charge {
+  font-size: 12pt;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.85);
+  padding-top: 4px;
+  text-align: center;
+}
+/* a note being opened by a tap */
+.a13-lock-note:active,
+.unlock-dialog-notification-source.a13-lock-card:active {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+}
+/* a ringing call's or alarm's card over the lock screen: buttons 76 points
+   (152 px) tall, 16 points (32 px) apart */
+.a13-lock-alert {
+  spacing: 6px;
+  background-color: rgba(0, 0, 0, 0.45);
+}
+/* the caller's name on a scrim of its own over the lock screen's video */
+.a13-alert-text {
+  spacing: 6px;
+  padding: 20px 36px;
+  border-radius: 32px;
+  background-color: rgba(0, 0, 0, 0.62);
+}
+.a13-alert-subtitle {
+  font-size: 13pt;
+  color: rgba(255, 255, 255, 0.8);
+}
+.a13-alert-title {
+  font-size: 28pt;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+}
+.a13-alert-title.a13-alert-time {
+  font-weight: 300;
+}
+.a13-alert-detail {
+  font-size: 15pt;
+  color: rgba(255, 255, 255, 0.9);
+  text-align: center;
+}
+.a13-alert-buttons {
+  spacing: 16px;
+  padding-top: 24px;
+  padding-bottom: 8px;
+}
+.a13-alert-button {
+  min-height: 76px;
+  border-radius: 38px;
+  font-size: 14pt;
+  font-weight: bold;
+  color: #ffffff;
+  background-color: rgba(255, 255, 255, 0.22);
+}
+.a13-alert-button-box {
+  spacing: 10px;
+}
+.a13-alert-button-icon {
+  icon-size: 24px;
+}
+.a13-alert-decline {
+  background-color: #c01c28;
+}
+.a13-alert-decline:active {
+  background-color: #a51d2d;
+}
+.a13-alert-accept {
+  background-color: #26a269;
+}
+.a13-alert-accept:active {
+  background-color: #1f8755;
+}
+.a13-alert-snooze:active {
+  background-color: rgba(255, 255, 255, 0.32);
+}
+.a13-alert-stop {
+  background-color: -st-accent-color;
+}
+/* lock-call: a call that is on. Its time where «Входящий вызов» was,
+ * larger, in figures of one width (the line does not jiggle each second) */
+.a13-alert-subtitle.a13-alert-status {
+  font-size: 17pt;
+  font-weight: bold;
+  font-feature-settings: "tnum";
+  color: #ffffff;
+}
+.a13-alert-toggles {
+  spacing: 16px;
+}
+/* the loudspeaker and the mute: smaller than «Завершить», lit when on */
+.a13-alert-toggle {
+  min-height: 60px;
+  border-radius: 30px;
+  font-size: 13pt;
+}
+.a13-alert-toggle:active {
+  background-color: rgba(255, 255, 255, 0.34);
+}
+.a13-alert-toggle:checked {
+  color: #1e1e1e;
+  background-color: #ffffff;
+}
+.a13-alert-toggle:checked:active {
+  background-color: rgba(255, 255, 255, 0.8);
+}
+/* == end B1 == */
+
+/* == B2 == */
+/* The overview's screen card (perf P2): GNOME's box-shadow on the
+ * workspace background is drawn anew on every frame of the overview's
+ * and the app grid's transitions (the card is resized, not scaled, and
+ * St's cache is keyed by the size: a Cairo prerender, its upload and a
+ * blur, some 30 % of the app grid's opening on the phone). The card's
+ * rounded corners stay. */
+.workspace-background {
+  box-shadow: none;
+}
+/* The quick settings' submenus (qsPhone.js, unfold.js): rows for a thumb,
+ * 56 points (112 pixels; GNOME's were 43), the separators thin. */
+.quick-toggle-menu .popup-menu-item {
+  min-height: 56px;
+}
+.quick-toggle-menu .popup-separator-menu-item {
+  min-height: 0;
+}
+/* turned: the submenu over the tiles' column, under a ‹ row as tall */
+.a13-qs-sheet {
+  spacing: 6px;
+}
+.a13-qs-sheet-back {
+  min-height: 56px;
+  padding: 0 12px;
+  border-radius: 28px;
+}
+.a13-qs-sheet-back:active {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+.a13-qs-sheet-back-label {
+  font-weight: bold;
+  font-size: 1.1em;
+}
+/* the top bar's cellular network: «R», «Нет SIM», «Нет сети» */
+.a13-cellular-label {
+  font-weight: bold;
+  padding: 0 2px;
+}
+/* Notifications (notifications.js): the actions a thumb's height (48
+ * points, 96 pixels; GNOME's 37); a burst's count in the banner's
+ * header */
+.notification-button {
+  min-height: 48px;
+}
+.a13-burst-chip {
+  font-size: 0.8em;
+  font-weight: bold;
+  min-width: 1.2em;
+  padding: 1px 7px;
+  margin: 0 6px;
+  border-radius: 99px;
+  text-align: center;
+  color: #ffffff;
+  background-color: #3584e4;
+}
+/* the panel's scroll view (qsPhone.js): no bar, the finger drags it */
+.a13-qs-scroll {
+  padding: 0;
+}
+/* the history (history.js): a full-screen page in the menus' colours */
+.a13-history-button {
+  margin-left: 8px;
+}
+.a13-history {
+  background-color: #ebebed;
+  color: #1e1e20;
+}
+.a13-history-back {
+  min-height: 56px;
+  padding: 0 16px;
+  font-weight: bold;
+  font-size: 1.1em;
+  color: inherit;
+}
+.a13-history-back:active {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+.a13-history-list {
+  padding: 0 16px 24px 16px;
+  spacing: 8px;
+}
+.a13-history-day {
+  font-weight: bold;
+  padding: 16px 4px 4px 4px;
+}
+.a13-history-row {
+  padding: 12px 14px;
+  border-radius: 16px;
+  background-color: #fafafb;
+  spacing: 2px;
+}
+.a13-history-app {
+  font-size: 0.85em;
+  color: rgba(30, 30, 32, 0.65);
+}
+.a13-history-title {
+  font-weight: bold;
+}
+.a13-history-empty {
+  padding: 48px 0;
+  color: rgba(30, 30, 32, 0.65);
+}
+.a13-dark .a13-history,
+.a13-history.a13-dark {
+  background-color: #1e1e20;
+  color: #ffffff;
+}
+.a13-history.a13-dark .a13-history-row {
+  background-color: #303033;
+}
+.a13-history.a13-dark .a13-history-app,
+.a13-history.a13-dark .a13-history-empty {
+  color: rgba(255, 255, 255, 0.65);
+}
+.a13-history.a13-dark .a13-history-back:active {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+/* == end B2 == */
+
+/* == B3 == */
+/* An app's splash while it starts (launch.js): the work area in the
+ * windows' own colour (libadwaita's light and dark window backgrounds), so
+ * the window takes its place without a jump; the quiet sign's dots under
+ * the icon. */
+.a13-launch-card {
+  background-color: #fafafb;
+}
+.a13-launch-card.a13-dark {
+  background-color: #222226;
+}
+.a13-launch-dot {
+  background-color: #8a8a90;
+  border-radius: 3px;
+}
+
+/* A folder's grid: room under its last row (24 pixels): the second row's
+ * two-line names ended on the card's rounded bottom edge (the designer's
+ * review 5 #11). */
+.app-folder-dialog .icon-grid {
+  page-padding-bottom: 12px;
+}
+/* The apps' names in the search results as in the grid (appGrid.js splits
+ * them into two lines of this width at most). */
+.grid-search-results .overview-tile StLabel {
+  max-width: 7em;
+  text-align: center;
+}
+/* The dash keeps its 48-point icons turned too (appGrid.js), in the 73
+ * points GNOME gives it there: the pill (GNOME keeps 12 points under it,
+ * and the tiles as much padding) 6 points off the bottom, the icons in its
+ * middle (with GNOME's 12 the tiles stood out under the pill). */
+.a13-landscape #dash .dash-background {
+  margin-bottom: 6px;
+}
+.a13-landscape #dash .dash-item-container .show-apps,
+.a13-landscape #dash .dash-item-container .overview-tile {
+  padding-bottom: 6px;
+}
+/* The dash upright (the owner 12-12): 64-point icons (appGrid.js), a third
+ * larger than GNOME's 48, in a taller pill. Seven favourites at 64 points
+ * fit the phone's 540 points only with less room around them than GNOME's
+ * (its 6 points of padding in the icon's square, 2 of margin either side,
+ * 10 in the pill and 6 around the dash): 3, 1, 6 and 0. Turned, GNOME's
+ * room again, with the 48-point icons. */
+#dash {
+  padding-left: 0;
+  padding-right: 0;
+}
+#dash .dash-background {
+  padding: 22px 6px;
+}
+#dash .dash-item-container .show-apps,
+#dash .dash-item-container .overview-tile {
+  margin: 0 1px;
+}
+#dash .dash-item-container .show-apps .overview-icon,
+#dash .dash-item-container .overview-tile .overview-icon {
+  padding: 3px;
+}
+.a13-landscape #dash {
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.a13-landscape #dash .dash-background {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+.a13-landscape #dash .dash-item-container .show-apps,
+.a13-landscape #dash .dash-item-container .overview-tile {
+  margin: 0 2px;
+}
+.a13-landscape #dash .dash-item-container .show-apps .overview-icon,
+.a13-landscape #dash .dash-item-container .overview-tile .overview-icon {
+  padding: 6px;
+}
+/* == end B3 == */
+
+/* == E2 == */
+/* The date menu's header (extension.js, S2): the time, then the weekday
+ * and the date, in big type over the notifications (the calendar column
+ * is hidden). Upright it is a line over the list; turned it stands at the
+ * list's left. */
+.a13-dm-header {
+  padding: 4px 14px 12px 14px;
+  spacing: 2px;
+}
+
+.a13-dm-time {
+  font-size: 32pt;
+  font-weight: 300;
+  font-feature-settings: "tnum";
+}
+
+.a13-dm-day {
+  font-size: 14pt;
+  font-weight: bold;
+}
+
+#calendarArea.a13-stacked .a13-dm-header {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  margin-bottom: 6px;
+}
+
+/* The app folders' card: GNOME draws its thin light edge as an inset
+ * box-shadow (inset 0 0 0 1px rgba(250, 250, 251, 0.1) over #38383b), and
+ * St can draw an inset shadow only by painting the whole card with Cairo
+ * and uploading it: a texture as large as the card (~1000x1920 pixels
+ * upright) each time the folders' style is made anew, at every overview and app grid
+ * opening (the folders are warmed then); on the phone each upload goes
+ * through mesa's slow byte-by-byte swizzle (perf: ~45 ms each, two per
+ * opening, in the app grid's opening frames). The same edge as an opaque
+ * border of the blended colour is drawn from St's cached corner pieces:
+ * nothing is rendered or uploaded. (The card's content sits 1 point
+ * lower: GNOME's edge lay over it.) */
+.app-folder-dialog {
+  box-shadow: none;
+  border: 1px solid #4b4b4e;
+  padding: 0;
+}
+/* == end E2 == */
+
+/* == J (landscape quick settings) == */
+/* Turned, the 1.5x top bar leaves the quick settings 408 points for a grid
+ * of 415 (at 140 % text): the «Поворот» row was cut at the bottom. Smaller
+ * padding above and below the menu, turned only (the user's OK, 12-01). */
+.quick-settings.a13-landscape {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+/* The lock screen's PIN pad (pinPad.js), under the curtain: the curtain's
+ * own background, a shade darker; white text as on the lock screen; round
+ * keys 100 points wide (12.6 mm), lighter while pressed. Light style (its
+ * lock background is light grey): a little less shade, still dark enough
+ * for the white text (about 8:1). */
+.a13-pin-scrim {
+  background-color: rgba(0, 0, 0, 0.5);
+}
+.a13-pin-light .a13-pin-scrim {
+  background-color: rgba(0, 0, 0, 0.42);
+}
+.a13-pin-clock {
+  font-size: 20pt;
+  font-weight: bold;
+  font-feature-settings: "tnum";
+  color: #ffffff;
+}
+.a13-pin-question {
+  font-size: 13pt;
+  color: rgba(255, 255, 255, 0.92);
+}
+.a13-pin-dots {
+  spacing: 14px;
+}
+.a13-pin-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 7px;
+  background-color: #ffffff;
+}
+.a13-pin-plain {
+  font-size: 18pt;
+  font-feature-settings: "tnum";
+  color: #ffffff;
+}
+.a13-pin-message {
+  font-size: 11pt;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.92);
+  text-align: center;
+}
+.a13-pin-key {
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.a13-pin-key:active {
+  background-color: rgba(255, 255, 255, 0.36);
+}
+.a13-pin-light .a13-pin-key {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+.a13-pin-light .a13-pin-key:active {
+  background-color: rgba(255, 255, 255, 0.44);
+}
+.a13-pin-key.a13-pin-fn,
+.a13-pin-light .a13-pin-key.a13-pin-fn {
+  background-color: transparent;
+}
+.a13-pin-key.a13-pin-fn:active,
+.a13-pin-light .a13-pin-key.a13-pin-fn:active {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+.a13-pin-digit {
+  font-size: 22pt;
+  font-feature-settings: "tnum";
+  color: #ffffff;
+}
+.a13-pin-ok-label {
+  font-size: 14pt;
+  font-weight: bold;
+  color: #ffffff;
+}
+.a13-pin-fn-icon {
+  icon-size: 28px;
+  color: #ffffff;
+}
+.a13-pin-cancel {
+  font-size: 12pt;
+  color: rgba(255, 255, 255, 0.88);
+  padding: 10px 20px;
+  min-height: 48px;
+  border-radius: 999px;
+  background-color: transparent;
+}
+.a13-pin-cancel:active {
+  background-color: rgba(255, 255, 255, 0.18);
+}
+/* «ABC» / «123» between them: outlined, so a password that is not a PIN
+ * finds its way to the letters; the letters' entry in the pad's colours */
+.a13-pin-emergency {
+  text-align: center;
+}
+.a13-pin-switch {
+  font-weight: bold;
+  border: 2px solid rgba(255, 255, 255, 0.55);
+}
+.a13-pin-entry {
+  font-size: 14pt;
+  color: #ffffff;
+  caret-color: #ffffff;
+  selected-color: #000000;
+  selection-background-color: rgba(255, 255, 255, 0.85);
+  background-color: rgba(255, 255, 255, 0.16);
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-radius: 999px;
+  padding: 10px 18px;
+  min-height: 28px;
+}
+.a13-pin-entry:focus {
+  border-color: rgba(255, 255, 255, 0.85);
+}
+.a13-pin-entry StIcon.peek-password {
+  color: rgba(255, 255, 255, 0.85);
+}
+/* face unlock's slot (faceUnlock.js through pinPad.js faceStatus) */
+.a13-pin-face {
+  spacing: 4px;
+}
+.a13-pin-face-icon {
+  icon-size: 28px;
+  padding: 10px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.45);
+  color: #ffffff;
+}
+.a13-pin-face:ok .a13-pin-face-icon {
+  border-color: #8ff0a4;
+}
+.a13-pin-face:failed .a13-pin-face-icon {
+  border-color: #ff7b63;
+}
+.a13-pin-face-text {
+  font-size: 10pt;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+/* The turn by a button (rotateButton.js): a dark disc with a white
+ * glyph, readable over light and dark apps alike; a soft shadow lifts it
+ * off what is under it. */
+.a13-rotate-button {
+  border-radius: 999px;
+  background-color: rgba(28, 28, 30, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  color: #ffffff;
+}
+.a13-rotate-button:active {
+  background-color: rgba(60, 60, 64, 0.9);
+}
+.a13-rotate-button-icon {
+  color: #ffffff;
+}
+
+/* The top bar's chip and its panel (topBar.js, topBarPanel.js), and the
+ * turned bar's date, next alarm and what is playing (topBarLand.js).
+ * The chip: smaller than the time, grey; amber over 60°, red over 75°;
+ * figures of one width, so the bar does not shift as they change. */
+#panelLeft .panel-button.a13-chip {
+  -natural-hpadding: 6px;
+  -minimum-hpadding: 4px;
+}
+.a13-chip-label {
+  font-size: 0.8em;
+  font-weight: normal;
+  font-feature-settings: "tnum";
+  color: rgba(255, 255, 255, 0.72);
+}
+.a13-chip-label.a13-chip-warm {
+  color: #ffc247;
+}
+.a13-chip-label.a13-chip-hot {
+  color: #ff6b5b;
+  font-weight: bold;
+}
+
+.a13-tb-menu .popup-menu-content {
+  padding: 16px 18px;
+}
+.a13-tb-panel {
+  width: 470px;
+  spacing: 18px;
+}
+.a13-tb-panel.a13-tb-turned {
+  width: 880px;
+  spacing: 28px;
+}
+.a13-tb-column {
+  spacing: 6px;
+}
+.a13-tb-cells {
+  spacing: 12px;
+}
+.a13-tb-cell {
+  spacing: 0;
+}
+.a13-tb-caption {
+  font-size: 0.8em;
+  color: rgba(255, 255, 255, 0.6);
+  font-feature-settings: "tnum";
+}
+.a13-tb-title {
+  font-weight: bold;
+  padding-right: 8px;
+}
+.a13-tb-value {
+  font-size: 1.25em;
+  font-weight: bold;
+  font-feature-settings: "tnum";
+}
+.a13-tb-value.a13-tb-warm {
+  color: #ffc247;
+}
+.a13-tb-value.a13-tb-hot {
+  color: #ff6b5b;
+}
+.a13-tb-head {
+  padding-top: 8px;
+}
+.a13-tb-right {
+  text-align: right;
+}
+.a13-tb-graph {
+  height: 46px;
+}
+.a13-tb-cores {
+  height: 34px;
+}
+.a13-tb-apps {
+  spacing: 2px;
+}
+.a13-tb-app {
+  spacing: 12px;
+  font-feature-settings: "tnum";
+}
+.a13-tb-app-busy {
+  min-width: 48px;
+}
+.a13-tb-app-mem {
+  min-width: 72px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+/* turned: the date after the time, as the time but lighter; the next
+ * alarm; what is playing in the middle */
+.a13-tb-date {
+  font-weight: normal;
+  color: rgba(255, 255, 255, 0.85);
+  padding-right: 10px;
+}
+.a13-tb-alarm {
+  spacing: 4px;
+  padding: 0 10px;
+}
+.a13-tb-alarm-icon {
+  icon-size: 0.9em;
+}
+.a13-tb-alarm-label {
+  font-size: 0.9em;
+  font-feature-settings: "tnum";
+}
+.a13-tb-playing {
+  font-size: 0.9em;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+/* == tablet == */
+/* The tablet (device.js; extension.js sets .a13-tablet on the Shell's
+ * uiGroup): a screen of 720 x 1152 points, so the phone's widths made
+ * for 540 points give way to the tablet council's (1, #8-#11):
+ * - the quick settings one column 400 points wide (two toggles of 180),
+ *   under their button at the right end in both orientations;
+ * - the banners 480 points, top centre;
+ * - the top bar's chip at least 56 points wide (a target at the screen's
+ *   top edge, the bar's 36 points tall). */
+.a13-tablet .quick-settings-grid {
+  max-width: 372px;
+}
+.a13-tablet .quick-toggle,
+.a13-tablet .quick-toggle-has-menu {
+  min-width: 180px;
+  max-width: 180px;
+}
+.a13-tablet .quick-toggle-has-menu .quick-toggle {
+  min-width: auto;
+  max-width: auto;
+}
+.a13-tablet .notification-banner {
+  width: 480px;
+}
+.a13-tablet #panelLeft .panel-button.a13-chip {
+  min-width: 56px;
+}
+/* the lock screen's notifications and date (lockNotes.js): 576 points of
+ * the 720, 72 each side (the phone's 500 of 540 left the tablet 110 points
+ * of empty margin either side) */
+.a13-tablet .unlock-dialog-notifications-container {
+  width: 576px;
+}
+.a13-tablet .unlock-dialog-clock .unlock-dialog-clock-date.a13-lock-date {
+  max-width: 584px;
+}
+/* the date menu upright (extension.js: under the clock, as the quick
+ * settings are under their button): its notifications 540 points wide */
+.a13-tablet #calendarArea.a13-stacked .message-list {
+  width: 540px;
+}
+/* the tablet turned (landscape.js): the quick settings, one column, a
+ * little smaller to fit the 720 points of height (at 140 % text the
+ * lowest row, «Поворот», was under the bottom bar) */
+.a13-tablet-turned {
+  font-size: 0.84em;
+}
+.a13-tablet-turned .quick-settings-grid {
+  spacing-rows: 6px;
+}

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Battery
+Name[ru]=Батарея
+Comment=What used the battery: the screen, the apps, the network
+Comment[ru]=Что расходует заряд: экран, приложения, связь
+Exec=gnome-control-center a13-battery
+Icon=org.a13.Battery-symbolic
+Terminal=false
+Type=Application
+NoDisplay=true
+StartupNotify=true
+Categories=GNOME;GTK;Settings;DesktopSettings;X-GNOME-Settings-Panel;X-GNOME-DevicesSettings;
+OnlyShowIn=GNOME;
+Keywords=battery;usage;apps;батарея;аккумулятор;заряд;расход;

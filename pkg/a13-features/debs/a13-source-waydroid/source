@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Waydroid's official apt repository (Ubuntu has no waydroid package for
+# 26.04). Key fingerprint as checked on 2026-11-29 and 12-11: the key of
+# Waydroid's CI.
+NAME=waydroid
+TITLE="Waydroid"
+URI=https://repo.waydro.id/
+SUITES=resolute
+COMPONENTS=main
+KEY_URL=https://repo.waydro.id/waydroid.gpg
+FPR=7CE0331F71E0A238BB1002D70E406D181DCEE19C
+MATCH='repo\.waydro\.id'
+# only Waydroid and its own libraries from there, never another package
+PIN_PACKAGES="waydroid python3-gbinder libgbinder libglibutil"

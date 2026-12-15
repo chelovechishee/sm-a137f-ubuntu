@@ -1,0 +1,32 @@
+# WhatsApp always ready (/etc/default/a13-waydroid-background): Android
+# (Waydroid's session) starts in the background a minute into the person's
+# session and stays, so that WhatsApp keeps its connection: its messages and
+# calls come at once, also while the phone sleeps (a13-sleepd freezes it with
+# everything else; Wi-Fi wakes the phone for WhatsApp's packets). No window
+# opens. When an Android app was opened first, its launch already holds the
+# session: this one then does nothing.
+[Unit]
+Description=Android (Waydroid) in the background, for WhatsApp
+PartOf=gnome-session.target
+After=gnome-session.target
+ConditionUser=!@system
+ConditionPathExists=/usr/bin/waydroid
+ConditionPathIsDirectory=%h/.local/share/waydroid/data
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/a13-waydroid-background
+ExecCondition=/bin/sh -c 'test "${A13_WA_BACKGROUND:-1}" = 1'
+ExecStartPre=/bin/sh -c 'sleep "${A13_WA_DELAY_S:-60}"'
+ExecStart=/usr/bin/waydroid session start
+ExecStop=/usr/bin/waydroid session stop
+TimeoutStartSec=infinity
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=30
+Nice=5
+
+[Install]
+WantedBy=gnome-session.target

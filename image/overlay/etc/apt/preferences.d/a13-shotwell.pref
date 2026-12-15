@@ -1,0 +1,15 @@
+# Our build of Shotwell (pkg/shotwell, version suffix +a13.N) stays
+# installed: priority 1001 beats Ubuntu's versions, the installed one too.
+# shotwell + shotwell-common (same version):
+#  - the library window fits the portrait screen: header bar instead of the
+#    menu bar, sidebar as a drawer, thumbnails fit the width, tap opens, long
+#    press selects, swipe between photos, dialogs fit;
+#  - (+a13.3) shotwell --a13-show FILE opens the library on that photo
+#    («Камера»'s thumbnail, our gnome-snapshot); (+a13.4) a photo just
+#    taken is imported at once and opens without the library first;
+#    (+a13.5) the photo grid scrolls smoothly.
+# A regex: apt 3.2 ignores the glob form (*+a13.*) of Pin: version.
+# Drop this file (undo.sh) when Ubuntu's own Shotwell is wanted back.
+Package: shotwell shotwell-common
+Pin: version /\+a13\./
+Pin-Priority: 1001

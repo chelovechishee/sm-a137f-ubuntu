@@ -1,0 +1,646 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-sos: the SOS of the power key. Five quick presses of the power key
+start a countdown on the screen (the Shell: sos.js in the a13-phone
+extension, with a loud beep each second and a big "Cancel"); at its end the
+Shell runs `a13-sos fire`, which sends an SMS asking for help to each of
+the person's SOS numbers and then calls them one after the other on the
+loudspeaker until one answers. Run it as the phone's user.
+
+  a13-sos show              the settings
+  a13-sos add NUMBER        an SOS number (+7 999 123-45-67, 8 999..., as you
+                            like); the first one added is called first
+  a13-sos remove NUMBER
+  a13-sos call on|off       call the numbers after the SMS (on at first)
+  a13-sos text              the SMS as it would go now
+  a13-sos fire              the SOS (the Shell runs it; see below)
+  a13-sos emergency         a call to 112 (the Shell's button when there
+                            is no network or no SIM for the SOS)
+  a13-sos dial NUMBER       a call from the lock screen's "Emergency call"
+                            (emergency.js): 112 or one of the SOS numbers
+                            only (any other number is refused), on the
+                            earpiece
+
+The settings: ~/.config/a13/sos.conf (only for the user's eyes). Nothing
+happens with no number: `fire` says so and ends, and the Shell tells the
+person that SOS is not set up.
+
+`fire` tells the Shell what happens as JSON lines on its standard output,
+never with a number or a text in them:
+  {"ev": "start", "numbers": N, "call": true}
+  {"ev": "network", "ok": false, "why": "no-modem|no-sim|locked|airplane|no-service"}
+  {"ev": "sms", "i": K, "ok": true|false}       per number, K from 0
+  {"ev": "sms-retry", "in": SECONDS, "left": N}  failed ones are sent again
+  {"ev": "call", "i": K, "state": "dialing|ringing|active|ended|failed"}
+  {"ev": "call", "state": "busy"}               a call is on already: SMS only
+  {"ev": "call", "state": "nobody"}             no one answered
+  {"ev": "done", "sent": N, "answered": true|false}
+and reads lines on its standard input: "hangup" ends the call and calls no
+one else; "stop" also gives up the SMS still waiting, and ends.
+`emergency` and `dial` tell the call's states the same way, "i" -1 for 112
+and K for SOS number K:
+  {"ev": "call", "i": I, "state": "dialing|ringing|active|ended|failed"}
+  {"ev": "call", "state": "refused"}            dial: not 112, not an SOS number
+and read "hangup" and "speaker on|off" on their standard input.
+
+Order: the SMS first (a few seconds, and they still go when no one
+answers), the call when every SMS has an answer from the modem or after
+SMS_WAIT_S. A failed SMS is sent again every RETRY_S, RETRIES times. A
+number that does not answer in RING_S, or ends the call unanswered, gives
+way to the next one; one round. The call is on the loudspeaker (the phone
+may be out of reach of the ear), through callaudiod's interface as Calls'
+own button (Calls puts the earpiece back after the call).
+
+Where the person is: the SMS has a place for it (location()); the phone
+has no GPS yet (plan item 11), so it says so. The location will come in
+the same sentence: "Where I am (±20 m, 14:05): <map link>".
+
+The SMS is in the person's language, as a13-find-phone's answer is (the
+a13-phone domain; the language of the session the Shell runs this in);
+short, so that it fits few SMS parts.
+
+Parts of a13-find-phone are used as they are (it is loaded as a module
+from next to this file): the number's digits, the bus names, the battery
+line, the modem's object and whether a call is on.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+try:
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix  # noqa: E402
+    UnixInputStream = GioUnix.InputStream
+except (ValueError, ImportError):
+    UnixInputStream = Gio.UnixInputStream
+
+
+def _load_find_phone():
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.environ.get("A13_FIND_PHONE", os.path.join(here, "a13-find-phone"))
+    loader = importlib.machinery.SourceFileLoader("a13_find_phone", path)
+    spec = importlib.util.spec_from_loader("a13_find_phone", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+fp = _load_find_phone()
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/a13/sos.conf")
+SMS_WAIT_S = 20		# the call waits this long for the SMS at most
+RETRY_S = 60
+RETRIES = 10
+RING_S = 45		# a number that does not answer in this time: the next one
+EMERGENCY = "112"
+
+# ModemManager's values (a13-mm's)
+MS_FAILED, MS_LOCKED, MS_REGISTERED = -1, 2, 8
+FAILED_SIM_MISSING = 2
+POWER_LOW = 2
+CS_DIALING, CS_RINGING_OUT, CS_ACTIVE, CS_TERMINATED = 1, 2, 4, 7
+
+CA_NAME = "org.mobian_project.CallAudio"
+CA_PATH = "/org/mobian_project/CallAudio"
+
+
+def log(msg):
+    print("a13-sos: " + msg, file=sys.stderr, flush=True)
+
+
+def die(msg):
+    log(msg)
+    sys.exit(1)
+
+
+# --- settings -------------------------------------------------------------
+
+def load_conf(path=CONF):
+    try:
+        with open(path) as f:
+            conf = json.load(f)
+    except FileNotFoundError:
+        conf = {}
+    except (OSError, ValueError) as e:
+        log("settings unreadable (%s): no SOS numbers" % e)
+        conf = {}
+    if not isinstance(conf, dict):
+        conf = {}
+    nums = conf.get("numbers")
+    conf["numbers"] = [n for n in nums if isinstance(n, str)] if isinstance(nums, list) else []
+    conf["call"] = conf.get("call", True) is not False
+    return conf
+
+
+def save_conf(conf, path=CONF):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(conf, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def show(conf):
+    print("SOS numbers: %s" % (", ".join(conf["numbers"]) or "none: SOS is off"))
+    print("call them: %s" % ("yes, after the SMS" if conf["call"] else "no, SMS only"))
+
+
+# --- the message ----------------------------------------------------------
+
+def location():
+    """where the phone is: {"lat", "lon", "acc" (m), "when" (epoch s)} or
+    None. No GPS yet (plan item 11): None."""
+    return None
+
+
+def map_link(lat, lon):
+    # Yandex Maps opens on any phone, in its app or a browser; its pt is lon,lat
+    return "https://yandex.ru/maps/?pt=%.6f,%.6f&z=17&l=map" % (lon, lat)
+
+
+def sms_text(battery, loc, now=None):
+    """the SOS message: help, call me, the battery, where (or that the
+    phone cannot tell yet)"""
+    _ = fp._
+    parts = [_("SOS! I need help, call me.")]
+    if battery:
+        parts.append(battery)
+    if loc:
+        when = time.strftime("%H:%M", time.localtime(loc.get("when") or now or time.time()))
+        acc = loc.get("acc")
+        link = map_link(loc["lat"], loc["lon"])
+        if acc:
+            parts.append(_("Where I am (±%d m, %s): %s") % (round(acc), when, link))
+        else:
+            parts.append(_("Where I am (%s): %s") % (when, link))
+    else:
+        parts.append(_("Where I am, the phone cannot tell yet."))
+    return " ".join(parts)
+
+
+def network_state(p):
+    """(ok, why) from the Modem interface's properties"""
+    st = p.get("State", 0)
+    if st == MS_FAILED:
+        return False, "no-sim" if p.get("StateFailedReason") == FAILED_SIM_MISSING else "no-modem"
+    if st == MS_LOCKED:
+        return False, "locked"
+    if p.get("PowerState") == POWER_LOW:
+        return False, "airplane"
+    if st < MS_REGISTERED:
+        return False, "no-service"
+    return True, ""
+
+
+# --- the phone (ModemManager's interface of a13-mm, the session's buses) ---
+
+class Phone:
+    """the real phone: the system bus (a13-mm), the session bus (callaudiod)"""
+
+    def __init__(self):
+        self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._subs = {}
+
+    # a13-find-phone's helpers, which use only self.system
+    def modem(self):
+        try:
+            return fp.Finder._modems(self)[0]
+        except (GLib.Error, IndexError):
+            return None
+
+    def in_call(self):
+        return fp.Finder._in_call(self)
+
+    def battery(self):
+        return fp.Finder._battery(self)
+
+    def network(self):
+        modem = self.modem()
+        if not modem:
+            return False, "no-modem"
+        try:
+            p = self.system.call_sync(fp.MM, modem, fp.PROPS, "GetAll",
+                                      GLib.Variant("(s)", (fp.MODEM,)), GLib.VariantType("(a{sv})"),
+                                      Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        except GLib.Error:
+            return False, "no-modem"
+        return network_state(p)
+
+    def send_sms(self, number, text, done):
+        def later(ok):
+            GLib.idle_add(lambda: done(ok) and False)
+        modem = self.modem()
+        if not modem:
+            later(False)
+            return
+        try:
+            sms = self.system.call_sync(
+                fp.MM, modem, fp.MSG, "Create",
+                GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", number),
+                                          "text": GLib.Variant("s", text)},)),
+                GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        except GLib.Error as e:
+            log("SMS not made: %s" % e.message)
+            later(False)
+            return
+
+        def sent(conn, result):
+            ok = True
+            try:
+                conn.call_finish(result)
+            except GLib.Error as e:
+                log("SMS not sent: %s" % e.message)
+                ok = False
+            # (the sent message does not stay on the modem's list)
+            self.system.call(fp.MM, modem, fp.MSG, "Delete", GLib.Variant("(o)", (sms,)),
+                             None, Gio.DBusCallFlags.NONE, 5000, None, None)
+            done(ok)
+        self.system.call(fp.MM, sms, fp.SMS, "Send", None, None, Gio.DBusCallFlags.NONE,
+                         60000, None, sent)
+
+    def call(self, number, on_state):
+        """starts a call, on_state(ModemManager's call state) as it goes;
+        the call's path, or None"""
+        modem = self.modem()
+        if not modem:
+            return None
+        try:
+            path = self.system.call_sync(
+                fp.MM, modem, fp.MODEM + ".Voice", "CreateCall",
+                GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", number)},)),
+                GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        except GLib.Error as e:
+            log("call not made: %s" % e.message)
+            return None
+
+        def changed(conn, sender, opath, iface, signal, params):
+            on_state(params.unpack()[1])
+        self._subs[path] = self.system.signal_subscribe(
+            fp.MM, fp.MM + ".Call", "StateChanged", path, None, Gio.DBusSignalFlags.NONE, changed)
+
+        def started(conn, result):
+            try:
+                conn.call_finish(result)
+            except GLib.Error as e:
+                log("call not started: %s" % e.message)
+                on_state(CS_TERMINATED)
+        self.system.call(fp.MM, path, fp.MM + ".Call", "Start", None, None,
+                         Gio.DBusCallFlags.NONE, 30000, None, started)
+        return path
+
+    def forget(self, path):
+        sub = self._subs.pop(path, None)
+        if sub is not None:
+            self.system.signal_unsubscribe(sub)
+
+    def hangup(self, path):
+        self.system.call(fp.MM, path, fp.MM + ".Call", "Hangup", None, None,
+                         Gio.DBusCallFlags.NONE, 5000, None, None)
+
+    def speaker(self, on):
+        self.session.call(CA_NAME, CA_PATH, CA_NAME, "EnableSpeaker", GLib.Variant("(b)", (on,)),
+                          None, Gio.DBusCallFlags.NONE, 5000, None, None)
+
+    def timer(self, seconds, fn):
+        def run():
+            fn()
+            return GLib.SOURCE_REMOVE
+        return GLib.timeout_add(int(seconds * 1000), run)
+
+    def cancel(self, tid):
+        if tid:
+            GLib.source_remove(tid)
+
+
+# --- the SOS --------------------------------------------------------------
+
+class Sos:
+    def __init__(self, phone, conf, emit, quit):
+        self.phone = phone
+        self.numbers = list(conf["numbers"])
+        self.do_call = conf["call"]
+        self.emit = emit
+        self.quit = quit
+        self.text = ""
+        self.sms_left = set()		# indices whose SMS has no answer yet
+        self.sms_failed = {}		# index -> failed tries, while more are to come
+        self.sent = 0
+        self.retry_id = 0
+        self.wait_id = 0
+        self.ring_id = 0
+        self.calling = None		# the index called now
+        self.call_path = None
+        self.answered = False
+        self.call_over = False		# no (more) calls to make
+        self.ended = False
+
+    def start(self):
+        self.emit({"ev": "start", "numbers": len(self.numbers), "call": self.do_call})
+        if not self.numbers:
+            self.finish()
+            return
+        ok, why = self.phone.network()
+        if not ok:
+            self.emit({"ev": "network", "ok": False, "why": why})
+        self.text = sms_text(self.phone.battery(), location())
+        log("SOS: %d SMS of %d characters, %s" % (len(self.numbers), len(self.text),
+                                                  "then calls" if self.do_call else "no calls"))
+        if not self.do_call:
+            self.call_over = True
+        elif self.phone.in_call():
+            self.emit({"ev": "call", "state": "busy"})
+            self.call_over = True
+        else:
+            self.wait_id = self.phone.timer(SMS_WAIT_S, self._sms_waited)
+        for i in range(len(self.numbers)):
+            self._send(i)
+
+    # the SMS
+    def _send(self, i):
+        self.sms_left.add(i)
+        self.phone.send_sms(self.numbers[i], self.text, lambda ok: self._sms_done(i, ok))
+
+    def _sms_done(self, i, ok):
+        if self.ended:
+            return
+        self.sms_left.discard(i)
+        self.emit({"ev": "sms", "i": i, "ok": ok})
+        if ok:
+            self.sent += 1
+            self.sms_failed.pop(i, None)
+        else:
+            self.sms_failed[i] = self.sms_failed.get(i, 0) + 1
+            if self.sms_failed[i] > RETRIES:
+                del self.sms_failed[i]
+        if not self.sms_left:
+            if self.wait_id:
+                self.phone.cancel(self.wait_id)
+                self.wait_id = 0
+                self._next_call()
+            if self.sms_failed and not self.retry_id:
+                self.emit({"ev": "sms-retry", "in": RETRY_S, "left": len(self.sms_failed)})
+                self.retry_id = self.phone.timer(RETRY_S, self._retry)
+        self._maybe_done()
+
+    def _retry(self):
+        self.retry_id = 0
+        for i in sorted(self.sms_failed):
+            self._send(i)
+
+    def _sms_waited(self):
+        self.wait_id = 0
+        self._next_call()
+
+    # the calls
+    def _next_call(self):
+        if self.call_over or self.ended:
+            return
+        self.calling = 0 if self.calling is None else self.calling + 1
+        if self.calling >= len(self.numbers):
+            self.emit({"ev": "call", "state": "nobody"})
+            self.call_over = True
+            self._maybe_done()
+            return
+        i = self.calling
+        self.emit({"ev": "call", "i": i, "state": "dialing"})
+        self.call_path = self.phone.call(self.numbers[i], lambda st: self._call_state(i, st))
+        if not self.call_path:
+            self.emit({"ev": "call", "i": i, "state": "failed"})
+            self.phone.timer(0, self._next_call)
+            return
+        self.phone.speaker(True)
+        self.ring_id = self.phone.timer(RING_S, lambda: self._ring_timeout(i))
+
+    def _call_state(self, i, st):
+        if i != self.calling or self.call_path is None:
+            return
+        if st == CS_RINGING_OUT:
+            self.emit({"ev": "call", "i": i, "state": "ringing"})
+        elif st == CS_ACTIVE:
+            if self.ring_id:
+                self.phone.cancel(self.ring_id)
+                self.ring_id = 0
+            self.answered = True
+            self.emit({"ev": "call", "i": i, "state": "active"})
+        elif st == CS_TERMINATED:
+            if self.ring_id:
+                self.phone.cancel(self.ring_id)
+                self.ring_id = 0
+            self.phone.forget(self.call_path)
+            self.call_path = None
+            self.emit({"ev": "call", "i": i, "state": "ended"})
+            if self.answered:
+                self.call_over = True
+            if self.call_over:
+                self._maybe_done()
+            else:
+                self._next_call()
+
+    def _ring_timeout(self, i):
+        self.ring_id = 0
+        if i == self.calling and self.call_path and not self.answered:
+            log("SOS: no answer in %d s: the next number" % RING_S)
+            self.phone.hangup(self.call_path)	# its "ended" calls the next one
+
+    # the person's commands (the Shell's buttons)
+    def command(self, line):
+        line = line.strip()
+        if line in ("hangup", "stop"):
+            self.call_over = True
+            if self.wait_id:
+                self.phone.cancel(self.wait_id)
+                self.wait_id = 0
+            if self.ring_id:
+                self.phone.cancel(self.ring_id)
+                self.ring_id = 0
+            if self.call_path:
+                self.phone.hangup(self.call_path)
+        if line == "stop":
+            self.sms_failed.clear()
+            if self.retry_id:
+                self.phone.cancel(self.retry_id)
+                self.retry_id = 0
+            self.finish()
+            return
+        self._maybe_done()
+
+    def _maybe_done(self):
+        if (self.call_over and not self.call_path and not self.sms_left and not self.sms_failed
+                and not self.ended):
+            self.finish()
+
+    def finish(self):
+        if self.ended:
+            return
+        self.ended = True
+        self.emit({"ev": "done", "sent": self.sent, "answered": self.answered})
+        self.quit()
+
+
+def emit_line(ev):
+    sys.stdout.write(json.dumps(ev) + "\n")
+    sys.stdout.flush()
+
+
+def read_commands(fn):
+    """fn(line) for each line on stdin, as long as there is one"""
+    stdin = Gio.DataInputStream.new(UnixInputStream.new(0, False))
+
+    def got(stream, result):
+        try:
+            line, _ = stream.read_line_finish_utf8(result)
+        except GLib.Error:
+            line = None
+        if line is None:
+            return		# the Shell went: what runs goes on by itself
+        if fn(line):
+            stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
+    stdin.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
+
+
+def fire():
+    loop = GLib.MainLoop()
+    sos = Sos(Phone(), load_conf(), emit_line, loop.quit)
+
+    def command(line):
+        sos.command(line)
+        return not sos.ended
+    read_commands(command)
+    sos.start()
+    if not sos.ended:
+        loop.run()
+
+
+# --- one call: 112 of the SOS, or the lock screen's emergency dialer ---------
+
+def dial_target(conf, number):
+    """(the number to call, i) for the emergency dialer: 112 (i -1) or one
+    of the SOS numbers as the person wrote it (i its place); else None"""
+    d = "".join(c for c in number or "" if c.isdigit())
+    if d == EMERGENCY:
+        return EMERGENCY, -1
+    d = fp.digits(number)
+    if len(d) >= 3:
+        for i, n in enumerate(conf["numbers"]):
+            if fp.digits(n) == d:
+                return n, i
+    return None
+
+
+class Call:
+    """One call and its states as lines {"ev": "call", "i": I, "state": ...};
+    the commands "hangup" and "speaker on|off"."""
+    WORDS = {CS_RINGING_OUT: "ringing", CS_ACTIVE: "active", CS_TERMINATED: "ended"}
+
+    def __init__(self, phone, number, i, emit, quit):
+        self.phone, self.number, self.i = phone, number, i
+        self.emit, self.quit = emit, quit
+        self.path = None
+        self.ended = False
+
+    def start(self, speaker):
+        self.emit({"ev": "call", "i": self.i, "state": "dialing"})
+        self.path = self.phone.call(self.number, self._state)
+        if not self.path:
+            self.emit({"ev": "call", "i": self.i, "state": "failed"})
+            self.ended = True
+            self.quit()
+            return False
+        if speaker:
+            self.phone.speaker(True)
+        return True
+
+    def _state(self, st):
+        if self.ended:
+            return
+        if st in self.WORDS:
+            self.emit({"ev": "call", "i": self.i, "state": self.WORDS[st]})
+        if st == CS_TERMINATED:
+            self.ended = True
+            self.phone.forget(self.path)
+            self.quit()
+
+    def command(self, line):
+        w = line.split()
+        if w == ["hangup"] and self.path and not self.ended:
+            self.phone.hangup(self.path)
+        elif len(w) == 2 and w[0] == "speaker" and w[1] in ("on", "off"):
+            self.phone.speaker(w[1] == "on")
+        return not self.ended
+
+
+def one_call(number, i, speaker):
+    loop = GLib.MainLoop()
+    call = Call(Phone(), number, i, emit_line, loop.quit)
+    read_commands(call.command)
+    if call.start(speaker):
+        loop.run()
+
+
+def emergency():
+    """112 on the loudspeaker; "hangup" on stdin ends it"""
+    log("SOS: %s called" % EMERGENCY)
+    one_call(EMERGENCY, -1, True)
+
+
+def dial(number, conf):
+    """the lock screen's emergency dialer: 112 or an SOS number, on the
+    earpiece (the person holds the phone)"""
+    target = dial_target(conf, number)
+    if not target:
+        log("dial: not %s and not an SOS number: refused" % EMERGENCY)
+        emit_line({"ev": "call", "state": "refused"})
+        sys.exit(2)
+    log("emergency dialer: %s called" % (EMERGENCY if target[1] < 0 else
+                                          "SOS number %d" % (target[1] + 1)))
+    one_call(target[0], target[1], False)
+
+
+def main():
+    a = sys.argv[1:]
+    if os.geteuid() == 0:
+        die("run it as the phone's user, not as root")
+    conf = load_conf()
+    if not a or a == ["show"]:
+        show(conf)
+    elif a[0] == "add" and len(a) == 2:
+        if len(fp.digits(a[1])) < 3:
+            die("add: a phone number (+7 999 123-45-67)")
+        if fp.digits(a[1]) not in {fp.digits(n) for n in conf["numbers"]}:
+            conf["numbers"].append(a[1].strip())
+        save_conf(conf)
+        show(conf)
+    elif a[0] == "remove" and len(a) == 2:
+        conf["numbers"] = [n for n in conf["numbers"] if fp.digits(n) != fp.digits(a[1])]
+        save_conf(conf)
+        show(conf)
+    elif a[0] == "call" and a[1:] in (["on"], ["off"]):
+        conf["call"] = a[1] == "on"
+        save_conf(conf)
+        show(conf)
+    elif a == ["text"]:
+        print(sms_text(Phone().battery(), location()))
+    elif a == ["fire"]:
+        fire()
+    elif a == ["emergency"]:
+        emergency()
+    elif a[0] == "dial" and len(a) == 2:
+        dial(a[1], conf)
+    else:
+        die("usage: show | add NUMBER | remove NUMBER | call on|off | text | fire | emergency"
+            " | dial NUMBER")
+
+
+if __name__ == "__main__":
+    main()

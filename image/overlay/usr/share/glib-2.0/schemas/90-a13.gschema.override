@@ -1,0 +1,166 @@
+# The phone's defaults for GNOME (and GDM's greeter): a 6.6" screen of
+# 1080x2408 at about 400 dpi, a touchscreen and no keyboard. Scale 2 is
+# the largest mutter 46 allows here (it wants 800x480 points of area);
+# the text is larger instead
+[org.gnome.desktop.interface]
+scaling-factor=2
+text-scaling-factor=1.25
+# the time alone, as on Android: with the date the clock reaches the notch
+clock-show-date=false
+# the charge in numbers next to the battery: room for it, now that the
+# top bar leaves out the accessibility and keyboard-layout indicators
+show-battery-percentage=true
+# the icons: A13 (/usr/share/icons/A13), the apps' round icons of Numix
+# Circle with Adwaita's one-colour ones (the owner, 12-12)
+icon-theme='A13'
+
+# (Ubuntu's 10_ubuntu-settings gives the ubuntu desktop Yaru's icons)
+[org.gnome.desktop.interface:ubuntu]
+icon-theme='A13'
+
+# Ubuntu's wallpaper (the release's raccoon, light and dark): Ubuntu's
+# 10_ubuntu-settings sets it for its own session only, and GNOME's own
+# (gnome-backgrounds) is not installed: the phone's GNOME session showed a
+# plain blue
+[org.gnome.desktop.background]
+picture-uri='file:///usr/share/backgrounds/warty-final-ubuntu.png'
+picture-uri-dark='file:///usr/share/backgrounds/ubuntu-wallpaper-d.png'
+
+# no reminders to donate to GNOME (Ubuntu turns them off in its session)
+[org.gnome.settings-daemon.plugins.housekeeping]
+donation-reminder-enabled=false
+
+[org.gnome.desktop.a11y.applications]
+screen-keyboard-enabled=true
+
+# the keyboard: Russian first, then English (the globe key switches)
+[org.gnome.desktop.input-sources]
+sources=[('xkb', 'ru'), ('xkb', 'us')]
+
+[org.gnome.desktop.session]
+idle-delay=60
+
+# «Выйти» is not locked down (org.gnome.desktop.lockdown disable-log-out):
+# GNOME then also hides restart and shutdown and gnome-session refuses
+# them ("Logout has been locked down"), so the power menu (a13-phone@a13,
+# powerMenu.js) could not restart or switch off the phone. The menu has no
+# «Выйти»: it replaces GNOME's own button.
+
+# the camera notch and the rounded corners, the narrow screen, the power
+# key (a13-phone@a13)
+[org.gnome.shell]
+enabled-extensions=['a13-phone@a13']
+# the session opens on the desktop, not in the overview (autologin)
+start-in-overview=false
+# the dash: a browser, files, the dialer, the messages, a calculator,
+# settings (the Shell leaves out what is not installed and adds it once
+# it is)
+favorite-apps=['google-chrome.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'org.gnome.Calculator.desktop', 'org.gnome.Settings.desktop']
+
+# The phone runs GNOME's session (the release: a13-login-setup). Ubuntu's
+# session (XDG_CURRENT_DESKTOP=ubuntu:GNOME), if chosen, reads the sections
+# [SCHEMA:ubuntu] of 10_ubuntu-settings before any plain one: each key of
+# ours that Ubuntu sets there is set here for it too
+# (image/profile-check.sh checks it). Ubuntu's session also turns on
+# Ubuntu's own extensions (its gnome-shell mode, ubuntu.json): the dock,
+# the desktop icons, the tray icons (whose bus analyser took 55 % of the
+# CPU), the tiling, the snap prompts and search: none of them here
+[org.gnome.shell:ubuntu]
+favorite-apps=['google-chrome.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'org.gnome.Calculator.desktop', 'org.gnome.Settings.desktop']
+disabled-extensions=['ubuntu-dock@ubuntu.com', 'ubuntu-appindicators@ubuntu.com', 'ding@rastersoft.com', 'tiling-assistant@ubuntu.com', 'snapd-prompting@canonical.com', 'snapd-search-provider@canonical.com', 'web-search-provider@ubuntu.com']
+
+# a window the extension does not maximize (a dialog without a parent)
+# opens in the middle of the screen
+[org.gnome.mutter]
+center-new-windows=true
+# one app per screen (a13-phone@a13, apps.js): GNOME adds and removes
+# the screens; false gives back four fixed ones
+dynamic-workspaces=true
+
+# The power key is the Shell's (a13-phone@a13): a short press locks the
+# phone and turns the screen off, a press on a dark screen lights it, a
+# long one asks to power off. gsd-media-keys leaves the key alone, and
+# never suspends the phone from it: a press on a blanked screen used to
+# light the panel and suspend the phone at once.
+[org.gnome.settings-daemon.plugins.media-keys]
+power-static=['']
+
+# Idle on battery suspends after 5 minutes (the screen goes off after a
+# minute, idle-delay); on the charger or the PC's USB the phone stays
+# awake. Shorter, once the modem can wake the phone for a call
+[org.gnome.settings-daemon.plugins.power]
+power-button-action='nothing'
+sleep-inactive-battery-type='suspend'
+sleep-inactive-battery-timeout=300
+sleep-inactive-ac-type='nothing'
+
+# Turning the phone does not turn the screen at once: a small button comes
+# up in the screen's corner, a tap turns it (the person's wish, 12-08;
+# a13-phone@a13 rotate.js, rotateButton.js). «Поворот» › «Авто» turns it
+# by itself again.
+[org.gnome.settings-daemon.peripherals.touchscreen]
+orientation-lock=true
+
+# Apps stay full screen, as on Android (a13-phone@a13 maximizes them again
+# after a drag): a double tap or a middle click on a title bar does nothing
+[org.gnome.desktop.wm.preferences]
+action-double-click-titlebar='none'
+action-middle-click-titlebar='none'
+# no close button in the apps' header bars (review2): an app is closed
+# from the overview (swipe its window up), as on Android; the title gets
+# the 44 points back (Text Editor showed "Нов…мент")
+button-layout='appmenu:'
+
+[org.gnome.desktop.wm.preferences:ubuntu]
+action-middle-click-titlebar='none'
+button-layout='appmenu:'
+
+# the lock screen shows what notifications say (lockNotes.js), for every
+# app unless turned off per app in Settings
+[org.gnome.desktop.notifications]
+show-in-lock-screen=true
+# banners on (Do Not Disturb off); the QS tile's DND lasts until 7:00
+# (a13-phone@a13, qsPhone.js)
+show-banners=true
+
+[org.gnome.desktop.notifications.application]
+show-in-lock-screen=true
+details-in-lock-screen=true
+
+# Files and the file chooser of every app (the portal's chooser is
+# Nautilus): a tap opens a folder or picks a file, as on Android (E4#2);
+# the newest first, so the photo just taken is at the top (the chooser has
+# no sort of its own: it follows Files); the list view without the size
+# column, which left the name «…о» (E5#10). The chooser opens 1204x1204
+# points: larger than the work area, so mutter maximizes it like an app
+# (auto-maximize), in both orientations (D4#3: it floated half-height).
+# Nautilus saves the size at every close: etc/dconf/db/a13.d locks it
+[org.gnome.nautilus.preferences]
+click-policy='single'
+default-sort-order='mtime'
+default-sort-in-reverse-order=true
+
+[org.gnome.nautilus.list-view]
+default-visible-columns=['name', 'date_modified']
+
+[org.gnome.nautilus.window-state]
+initial-size-file-chooser=(1204, 1204)
+
+# GTK's own chooser (apps that do not go through the portal): the same
+[org.gtk.gtk4.Settings.FileChooser]
+sort-column='modified'
+sort-order='descending'
+view-type='grid'
+
+# feedbackd: the theme ~/.config/feedbackd/themes/a13.json (new accounts get it from /etc/skel):
+# the call's ring, its vibration and the taps' ticks (a13-ringtone). The profile is not set
+# here: the shell sets it from «Не беспокоить» at every start.
+[org.sigxcpu.feedbackd]
+theme='a13'
+
+# Shotwell, the phone's gallery: its library folder is Изображения (the
+# default, import-dir '') and it watches it for new files (the user's
+# choice, 2026-12-02), so a photo from «Камера» (Изображения/Camera) shows
+# up in the gallery without an import by hand
+[org.yorba.shotwell.preferences.files]
+auto-import=true

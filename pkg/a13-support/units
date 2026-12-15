@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The units of a13-support that image/build-rootfs.sh enables in the release
+# image (keep the two in step). system: a system unit; user: enabled for
+# every account (systemctl --global). The postinst enables the ones a phone
+# has not had yet; one the person turned off stays off.
+system a13-mm.service
+system a13-poweroff-alarm.path
+system a13-boot-ok.service
+system a13-boot-ok.timer
+system a13-charger-limit.service
+system a13-charger-limit.path
+system a13-vendor.service
+system a13-modem.service
+system a13-ril.service
+system a13-wifi-mainline.service
+system a13-bt.service
+system a13-wifi-rescue.timer
+system a13-wifi-watchdog.service
+system a13-location.socket
+system a13-sleepd.service
+system a13-lift.service
+system a13-wifi-country.path
+system a13-lang-pack.path
+system a13-lang-pack.service
+system a13-first-update.service
+system a13-login-setup.path
+system a13-login-setup.service
+user a13-callaudio.service
+user a13-find-phone.service
+user a13-alarm-wake.service
+user a13-phone-ui-guard.service
+user a13-user-dirs.service
+user a13-mtp-notify.service
+user a13-battery-sample.timer
+user a13-first-run.service

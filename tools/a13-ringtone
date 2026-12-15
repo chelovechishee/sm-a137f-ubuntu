@@ -1,0 +1,383 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-ringtone: the incoming call's ringtone and vibration, the taps'
+vibration, and the level of the notification sounds. Run it as the phone's
+user, not as root.
+
+  a13-ringtone set FILE   the ringtone: any audio file GStreamer plays (mp3,
+                          m4a, ogg, flac, wav...). It is converted once to
+                          ~/.local/share/sounds/a13-ringtone.oga, its
+                          loudness evened out (ReplayGain, peaks under
+                          -1 dBFS), and rings from the start, looping
+  a13-ringtone reset      back to the standard ringtone
+  a13-ringtone vibra [M [ON OFF]]
+                          show, or set, the call's vibration: M the motor's
+                          strength 0..1 (after a 40 ms start at full
+                          strength), ON and OFF in ms (0.01, 600, 1600);
+                          a new message (SMS, chat, e-mail) and a missed
+                          call buzz once at the same strength (400 ms), a
+                          low battery 2 times (20 %) or 3 (5 %) with a sound
+  a13-ringtone ticks [KEY LONG CONFIRM]
+                          show, or set in ms, the taps' vibration: a key of
+                          the on-screen keyboard, a long press, a confirmed
+                          gesture (30, 60, 50), always at full strength
+  a13-ringtone touch [on|off]
+                          show, or set, «Вибрация при нажатии»
+  a13-ringtone setup      the settings file with what is missing added (the
+                          values above), selected for feedbackd; set, reset,
+                          vibra and ticks do this too
+  a13-ringtone level [N]  show, or set to N (0..100), the level of the
+                          notification sounds: the "System sounds" slider in
+                          GNOME's sound settings, the same value
+  a13-ringtone test [S]   ring for S seconds (3) as a call does
+
+How it rings: GNOME Calls asks feedbackd for the event
+"phone-incoming-call"; feedbackd plays the sound of its theme and the
+vibration, loops them until the call is answered, declined or gone, and
+stops them then. All of it is in one file, the user's feedbackd theme
+~/.config/feedbackd/themes/a13.json (org.sigxcpu.feedbackd theme = 'a13';
+new accounts get it from /etc/skel): the song for that one event
+("full"), the call's vibration pattern, the messages' one short buzz and
+the taps' ticks ("quiet": they
+also run with «Не беспокоить», when the shell sets feedbackd's profile to
+"quiet": a call vibrates without a sound). The file can be edited by hand;
+"a13-ringtone setup" makes feedbackd read it again.
+The ringtone always plays at the loudspeaker's full level: WirePlumber
+sends it to its own output, whatever the volume sliders say
+(/usr/share/wireplumber/wireplumber.conf.d/a13-sound.conf). The notification
+sounds keep their own level ("level").
+The taps' ticks come from the shell (a13-phone@a13, haptics.js) as the
+events a13-tick-key, a13-tick-long-press and a13-tick-confirm, under the
+app id org.a13.Phone; «Вибрация при нажатии» off is that app's feedbackd
+profile "silent".
+"""
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HOME = os.path.expanduser("~")
+SOUND = os.path.join(HOME, ".local/share/sounds/a13-ringtone.oga")
+THEME_DIR = os.path.join(HOME, ".config/feedbackd/themes")
+THEME = os.path.join(THEME_DIR, "a13.json")
+KEY = "restore.stream.Output/Audio.media.role:Notification"
+APP_SETTINGS = "org.sigxcpu.feedbackd.application:/org/sigxcpu/feedbackd/application/org-a13-phone/"
+CALL = "phone-incoming-call"
+KICK_MS = 40		# the call's vibration starts at full strength: a coin motor
+			# starts reliably at a low voltage only once spinning
+VIBRA = (0.01, 600, 1600)	# strength, on, off (ms): see below
+# a new message and a missed call: one buzz at the call's strength (feedbackd's
+# default theme has a strong rumble, 0.5 = 2.8 V on the phone)
+MESSAGES = ("message-new-sms", "message-new-instant", "message-new-email", "phone-missed-call")
+MESSAGE_MS = 400
+# The strength on the phone: feedbackd sends 65535 x strength, truncated, to
+# regulator-haptic, which sets the VIBR LDO between the device tree's min and
+# max; with VIBR 2.0-3.0 V the LDO has only 2.0-2.1 V and 2.8 V up, so only
+# strengths up to 0.1 (6553) are really weaker: 0.01 = 2.01 V, 0.05 = 2.06 V,
+# 0.0999 = 2.10 V (0.1 is exactly 6553, the edge); 0.11..0.8 are all 2.8 V.
+# The kernel's ff-memless times in 4 ms ticks (HZ=250): 20 ms runs 16-20 ms.
+TICKS = (("a13-tick-key", 30), ("a13-tick-long-press", 60), ("a13-tick-confirm", 50))
+# A low battery (UPower's 20 %, then 5 % and the last warning before the
+# phone sleeps: gsd-power's notices, sounded by the shell extension): its
+# sound and 2, then 3 buzzes at the call's strength. The sound is a file, not
+# a sound theme's name: feedbackd's theme lookup has no battery-* sound.
+BATTERY = (("battery-low", 2), ("battery-caution", 3))
+BATTERY_SOUND = "/usr/share/sounds/Yaru/stereo/battery-low.oga"
+BATTERY_GAP_MS = 250
+TARGET_GAIN = 4.0	# dB over ReplayGain's reference: about -14 LUFS, as music
+PEAK_LIMIT = -1.0	# dBFS
+
+
+def die(msg):
+    sys.exit("a13-ringtone: " + msg)
+
+
+def run(cmd, **kw):
+    # GStreamer's messages and numbers untranslated ("2.67", not "2,67" as
+    # in Russian), file names still UTF-8
+    env = dict(os.environ, LC_ALL="C.UTF-8")
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, **kw)
+
+
+def analyse(path):
+    """the file's ReplayGain track gain and peak (GStreamer's rganalysis)"""
+    r = run(["gst-launch-1.0", "-t", "filesrc", "location=" + path, "!", "decodebin", "!",
+             "audioconvert", "!", "audioresample", "!", "rganalysis", "!", "fakesink"],
+            timeout=600)
+    # gst-launch -t prints the tags by their nicks
+    gain = re.findall(r"replaygain track gain: (-?[0-9.]+)", r.stdout)
+    peak = re.findall(r"replaygain track peak: ([0-9.]+)", r.stdout)
+    if r.returncode != 0 or not gain:
+        die("cannot read %s:\n%s" % (path, (r.stderr or r.stdout)[-800:]))
+    return float(gain[-1]), float(peak[-1]) if peak else 1.0
+
+
+def set_ringtone(src):
+    if not os.path.isfile(src):
+        die("no file " + src)
+    gain, peak = analyse(src)
+    db = gain + TARGET_GAIN
+    if peak > 0:
+        db = min(db, PEAK_LIMIT - 20 * math.log10(peak))
+    os.makedirs(os.path.dirname(SOUND), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=".oga", dir=os.path.dirname(SOUND))
+    os.close(fd)
+    r = run(["gst-launch-1.0", "-q", "filesrc", "location=" + src, "!", "decodebin", "!",
+             "audioconvert", "!", "audioresample", "!", "volume", "volume=%.5f" % (10 ** (db / 20)),
+             "!", "audioconvert", "!", "audio/x-raw,rate=48000,channels=2", "!",
+             "vorbisenc", "quality=0.5", "!", "oggmux", "!", "filesink", "location=" + tmp],
+            timeout=600)
+    if r.returncode != 0 or os.path.getsize(tmp) == 0:
+        os.unlink(tmp)
+        die("conversion failed:\n" + (r.stderr or r.stdout)[-800:])
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SOUND)
+    theme = load_theme()
+    put(theme, "full", {"event-name": CALL, "type": "Sound", "effect": CALL, "file-name": SOUND})
+    write_theme(theme)
+    print("ringtone: %s (from %s, %+.1f dB)" % (SOUND, src, db))
+
+
+def load_theme():
+    try:
+        with open(THEME) as f:
+            theme = json.load(f)
+    except FileNotFoundError:
+        theme = {}
+    except ValueError as e:
+        die("%s: %s (fix it or remove it)" % (THEME, e))
+    theme["name"] = "a13"
+    theme.setdefault("parent-name", "default")
+    theme.setdefault("profiles", [])
+    return theme
+
+
+def profile(theme, name):
+    for p in theme["profiles"]:
+        if p.get("name") == name:
+            p.setdefault("feedbacks", [])
+            return p
+    p = {"name": name, "feedbacks": []}
+    theme["profiles"].append(p)
+    return p
+
+
+def feedback(theme, prof, event):
+    for f in profile(theme, prof)["feedbacks"]:
+        if f.get("event-name") == event:
+            return f
+    return None
+
+
+def put(theme, prof, entry):
+    feedbacks = profile(theme, prof)["feedbacks"]
+    feedbacks[:] = [f for f in feedbacks if f.get("event-name") != entry["event-name"]]
+    feedbacks.append(entry)
+
+
+def vibra_entry(strength, on, off):
+    kick = min(KICK_MS, on)
+    return {"event-name": CALL, "type": "VibraPattern",
+            "magnitudes": [1.0, strength, 0.0], "durations": [kick, on - kick, off]}
+
+
+def message_entry(event, strength):
+    return {"event-name": event, "type": "VibraPattern",
+            "magnitudes": [1.0, strength], "durations": [KICK_MS, MESSAGE_MS - KICK_MS]}
+
+
+def call_strength(theme):
+    """the strength of the call's vibration in the theme (VIBRA's if none)"""
+    f = feedback(theme, "quiet", CALL)
+    if f and f.get("type") == "VibraPattern" and len(f.get("magnitudes", [])) > 1:
+        return f["magnitudes"][1]
+    return VIBRA[0]
+
+
+def battery_entry(event, buzzes, strength):
+    magnitudes, durations = [], []
+    for i in range(buzzes):
+        if i:
+            magnitudes.append(0.0)
+            durations.append(BATTERY_GAP_MS)
+        magnitudes += [1.0, strength]
+        durations += [KICK_MS, MESSAGE_MS - KICK_MS]
+    return {"event-name": event, "type": "VibraPattern",
+            "magnitudes": magnitudes, "durations": durations}
+
+
+def battery_sound(event):
+    return {"event-name": event, "type": "Sound", "effect": "battery-low",
+            "file-name": BATTERY_SOUND}
+
+
+def tick_entry(event, ms):
+    return {"event-name": event, "type": "VibraRumble", "count": 1, "pause": 0,
+            "duration": ms, "magnitude": 1.0}
+
+
+def complete(theme):
+    """what is missing added, nothing changed"""
+    if not feedback(theme, "quiet", CALL):
+        put(theme, "quiet", vibra_entry(*VIBRA))
+    for event in MESSAGES:
+        if not feedback(theme, "quiet", event):
+            put(theme, "quiet", message_entry(event, call_strength(theme)))
+    for event, ms in TICKS:
+        if not feedback(theme, "quiet", event):
+            put(theme, "quiet", tick_entry(event, ms))
+    for event, buzzes in BATTERY:
+        if not feedback(theme, "quiet", event):
+            put(theme, "quiet", battery_entry(event, buzzes, call_strength(theme)))
+        if not feedback(theme, "full", event):
+            put(theme, "full", battery_sound(event))
+    theme["profiles"] = [p for p in theme["profiles"] if p["feedbacks"]]
+
+
+def write_theme(theme):
+    complete(theme)
+    os.makedirs(THEME_DIR, exist_ok=True)
+    with open(THEME + ".tmp", "w") as f:
+        json.dump(theme, f, indent=2)
+        f.write("\n")
+    os.replace(THEME + ".tmp", THEME)
+    # feedbackd reloads its theme when the setting changes: set it away and
+    # back, so a new file is taken even if 'a13' was already selected
+    run(["gsettings", "set", "org.sigxcpu.feedbackd", "theme", "default"])
+    run(["gsettings", "set", "org.sigxcpu.feedbackd", "theme", "a13"])
+
+
+def vibra(args):
+    theme = load_theme()
+    if args:
+        try:
+            strength = float(args[0])
+            on, off = (int(a) for a in args[1:3]) if len(args) == 3 else VIBRA[1:]
+        except ValueError:
+            die("vibra: STRENGTH (0..1) [ON OFF] (ms)")
+        if not 0 <= strength <= 1 or on < 0 or off < 0 or on + off == 0:
+            die("vibra: STRENGTH 0..1, ON and OFF 0 or more ms")
+        put(theme, "quiet", vibra_entry(strength, on, off))
+        for event in MESSAGES:
+            put(theme, "quiet", message_entry(event, strength))
+        for event, buzzes in BATTERY:
+            put(theme, "quiet", battery_entry(event, buzzes, strength))
+        write_theme(theme)
+    else:
+        complete(theme)
+    f = feedback(theme, "quiet", CALL)
+    if f.get("type") == "VibraPattern":
+        d, m = f["durations"], f["magnitudes"]
+        print("call vibration: %s, %d ms on (%d of them at %s), %d ms off" % (
+            m[1] if len(m) > 1 else m[0], sum(d[:-1]), d[0], m[0], d[-1]))
+    else:
+        print("call vibration: " + json.dumps(f))
+
+
+def ticks(args):
+    theme = load_theme()
+    if args:
+        try:
+            ms = [int(a) for a in args]
+        except ValueError:
+            die("ticks: KEY LONG CONFIRM (ms)")
+        if len(ms) != 3 or not all(0 < m <= 200 for m in ms):
+            die("ticks: KEY LONG CONFIRM, each 1..200 ms")
+        for (event, _), m in zip(TICKS, ms):
+            put(theme, "quiet", tick_entry(event, m))
+        write_theme(theme)
+    else:
+        complete(theme)
+    print("ticks: " + ", ".join("%s %s ms" % (event[9:], feedback(theme, "quiet", event).get("duration"))
+                                for event, _ in TICKS))
+
+
+def touch(arg):
+    if arg is not None:
+        if arg not in ("on", "off"):
+            die("touch: on | off")
+        if arg == "on":
+            run(["gsettings", "reset", APP_SETTINGS, "profile"])
+        else:
+            run(["gsettings", "set", APP_SETTINGS, "profile", "silent"])
+    r = run(["gsettings", "get", APP_SETTINGS, "profile"])
+    print("«Вибрация при нажатии»: " + ("off" if "silent" in r.stdout else "on"))
+
+
+def reset():
+    theme = load_theme()
+    full = profile(theme, "full")
+    full["feedbacks"] = [f for f in full["feedbacks"] if f.get("event-name") != CALL]
+    if os.path.exists(SOUND):
+        os.unlink(SOUND)
+    write_theme(theme)
+    print("ringtone: the standard one")
+
+
+def level(arg):
+    if arg is None:
+        r = run(["pw-metadata", "-n", "route-settings", "0", KEY])
+        m = re.search(r"value:'(\{.*\})'", r.stdout)
+        if not m:
+            print("level: not set (100, the default)")
+            return
+        v = json.loads(m.group(1))
+        vol = (v.get("volumes") or [v.get("volume", 1.0)])[0]
+        print("level: %d (%.2f, %.1f dB)%s" % (round(100 * vol ** (1 / 3)), vol,
+              20 * math.log10(max(vol, 1e-6)), ", muted" if v.get("mute") else ""))
+        return
+    try:
+        n = float(arg)
+    except ValueError:
+        die("level: a number 0..100")
+    n = max(0.0, min(100.0, n))
+    vol = (n / 100) ** 3	# the sliders' cubic scale
+    value = json.dumps({"mute": False, "volumes": [vol, vol], "channels": ["FL", "FR"]})
+    r = run(["pw-metadata", "-n", "route-settings", "0", KEY, value, "Spa:String:JSON"])
+    if r.returncode != 0:
+        die("level: " + (r.stderr or r.stdout))
+    print("level: %d (%.2f)" % (n, vol))
+
+
+def test(seconds):
+    if not shutil.which("fbcli"):
+        die("no fbcli (package feedbackd)")
+    # fbcli ends the feedback when its input ends: keep it open
+    with subprocess.Popen(["sleep", str(int(seconds) + 2)], stdout=subprocess.PIPE) as s:
+        subprocess.run(["fbcli", "-E", "phone-incoming-call", "-t", str(int(seconds))],
+                       stdin=s.stdout, stdout=subprocess.DEVNULL, timeout=int(seconds) + 5)
+        s.kill()
+
+
+def main():
+    a = sys.argv[1:]
+    if os.geteuid() == 0:
+        die("run it as the phone's user, not as root")
+    if a[:1] == ["set"] and len(a) == 2:
+        set_ringtone(os.path.abspath(a[1]))
+    elif a == ["reset"]:
+        reset()
+    elif a == ["setup"]:
+        write_theme(load_theme())
+        print("settings: " + THEME)
+    elif a[:1] == ["vibra"] and len(a) in (1, 2, 4):
+        vibra(a[1:])
+    elif a[:1] == ["ticks"] and len(a) in (1, 4):
+        ticks(a[1:])
+    elif a[:1] == ["touch"] and len(a) <= 2:
+        touch(a[1] if len(a) == 2 else None)
+    elif a[:1] == ["level"] and len(a) <= 2:
+        level(a[1] if len(a) == 2 else None)
+    elif a[:1] == ["test"] and len(a) <= 2:
+        test(a[1] if len(a) == 2 else 3)
+    else:
+        die("usage: set FILE | reset | vibra [STRENGTH [ON OFF]] | ticks [KEY LONG CONFIRM] |\n"
+            "       touch [on|off] | setup | level [0..100] | test [SECONDS]")
+
+
+if __name__ == "__main__":
+    main()

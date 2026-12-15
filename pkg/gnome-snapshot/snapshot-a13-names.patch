@@ -1,0 +1,138 @@
+Description: short file names, as a phone camera gives them
+ New pictures are IMG_20261207_184719.jpg, new videos VID_20261207_184719.mp4
+ (or .webm without an H.264 encoder): local time to the second, no
+ translated words (Snapshot's own were «Photo from 2026-12-07
+ 18-47-19.595456.jpeg», long in a gallery or a file list). A second file in
+ the same second gets _1, _2, ...: the name is checked against the folder and
+ against the last name handed out (the picture is written after the name is
+ chosen).
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+diff --git a/src/utils.rs b/src/utils.rs
+index 031dcee..35d5fdf 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -3,53 +3,60 @@ use std::path::PathBuf;
+ use std::sync::LazyLock;
+ 
+ use anyhow::Context;
+-use formatx::formatx;
+ use gettextrs::gettext;
+ use gst::prelude::*;
+ use gtk::prelude::*;
+ use gtk::{gio, glib};
+ 
+-const DATE_FORMAT: &str = "%Y-%m-%d %H-%M-%S.%f";
+-
+-pub fn picture_file_name(picture_format: crate::PictureFormat) -> String {
+-    // Alternatively check
+-    // https://gitlab.gnome.org/sdroege/las-workshop-2019/-/blob/master/src/pipeline.rs.
+-    let format = picture_format.as_str();
+-    let file_name = if let Ok(date_time) = glib::DateTime::now_local() {
+-        let f_date = date_time.format(DATE_FORMAT).unwrap();
+-        // TRANSLATORS Do NOT translate {date}. This will appear as, e.g. "Photo
+-        // from 2023-05-21 11-05-59.12345" and it will be used as a file name.
+-        formatx!(gettext("Photo from {date}"), date = f_date)
+-            .expect("Wrong format in translatable string")
+-    } else {
+-        let rand = glib::random_int_range(0, 999999).to_string();
+-        // TRANSLATORS Do NOT translate {number}. This will appear as, e.g.
+-        // "Photo 12345" and it will be used as a file name.
+-        formatx!(gettext("Photo {number}"), number = rand)
+-            .expect("Wrong format in translatable string")
+-    };
++// a13: short names as a phone camera gives them, IMG_20261207_184719.jpg and
++// VID_20261207_184719.mp4 (local time to the second); a second one in the same
++// second gets _1, _2, ...
++const DATE_FORMAT: &str = "%Y%m%d_%H%M%S";
+ 
+-    format!("{file_name}.{format}")
++thread_local! {
++    // the last path handed out: the picture is written after this returns
++    static LAST_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+ }
+ 
+-pub fn video_file_name(video_format: aperture::VideoFormat) -> String {
+-    let format = video_format.extension_as_str();
+-    let file_name = if let Ok(date_time) = glib::DateTime::now_local() {
+-        let f_date = date_time.format(DATE_FORMAT).unwrap();
+-        // TRANSLATORS Do NOT translate {date}. This will appear as, e.g.
+-        // "Recording from 2023-05-21 11-05-59.12345" and it will be used as a
+-        // file name.
+-        formatx!(gettext("Recording from {date}"), date = f_date)
+-            .expect("Wrong format in translatable string")
+-    } else {
+-        let rand = glib::random_int_range(0, 999999).to_string();
+-        // TRANSLATORS Do NOT translate {number}. This will appear as, e.g.
+-        // "Recording 12345" and it will be used as a file name.
+-        formatx!(gettext("Recording {number}"), number = rand)
+-            .expect("Wrong format in translatable string")
++fn new_media_path(dir: &std::path::Path, prefix: &str, extension: &str) -> PathBuf {
++    let stamp = glib::DateTime::now_local()
++        .ok()
++        .and_then(|date_time| date_time.format(DATE_FORMAT).ok())
++        .map(|f_date| f_date.to_string())
++        .unwrap_or_else(|| glib::random_int_range(0, 999999).to_string());
++
++    LAST_PATH.with(|last| {
++        let mut last = last.borrow_mut();
++        let mut n = 0;
++        loop {
++            let name = if n == 0 {
++                format!("{prefix}_{stamp}.{extension}")
++            } else {
++                format!("{prefix}_{stamp}_{n}.{extension}")
++            };
++            let path = dir.join(name);
++            if !path.exists() && last.as_ref() != Some(&path) {
++                *last = Some(path.clone());
++                return path;
++            }
++            n += 1;
++        }
++    })
++}
++
++pub fn picture_path(picture_format: crate::PictureFormat) -> anyhow::Result<PathBuf> {
++    let extension = match picture_format {
++        crate::PictureFormat::Jpeg => "jpg",
+     };
++    Ok(new_media_path(&pictures_dir()?, "IMG", extension))
++}
+ 
+-    format!("{file_name}.{format}")
++pub fn video_path(video_format: aperture::VideoFormat) -> anyhow::Result<PathBuf> {
++    Ok(new_media_path(
++        &videos_dir()?,
++        "VID",
++        video_format.extension_as_str(),
++    ))
+ }
+ 
+ // TODO These should return a result so we stop the file saving process
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 5108426..ef34d50 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -399,8 +399,7 @@ impl Camera {
+     pub async fn start_recording(&self) -> anyhow::Result<()> {
+         let imp = self.imp();
+         let format = imp.viewfinder.video_format();
+-        let filename = utils::video_file_name(format);
+-        let path = utils::videos_dir()?.join(filename);
++        let path = utils::video_path(format)?;
+ 
+         imp.viewfinder.start_recording(path)?;
+ 
+@@ -424,8 +423,7 @@ impl Camera {
+         // We enable the shutter whenever picture-stored is emitted.
+         window.set_shutter_enabled(false);
+ 
+-        let filename = utils::picture_file_name(format);
+-        let path = utils::pictures_dir()?.join(filename);
++        let path = utils::picture_path(format)?;
+ 
+         imp.viewfinder.take_picture(path)?;
+         imp.flash_bin.flash();

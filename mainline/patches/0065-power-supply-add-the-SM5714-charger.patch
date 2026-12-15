@@ -1,0 +1,2392 @@
+From 5b03027d5e8bb8173e5a610ed6d04c5030f557b8 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 65/84] power: supply: add the SM5714 charger
+
+The Silicon Mitus SM5714 (charger, fuel gauge, USB switch and flash LED
+driver in one chip), as on the Galaxy A13: its charger as a power supply.
+It works on its own once the bootloader has set its limits and its
+watchdog is off; this driver reports its state and watches the battery
+it charges, through the fuel gauge's power supply:
+
+- the temperature bands: no charging when too cold or too hot, slower or
+  to a lower voltage in between, the warm band's limits when the
+  temperature has been missing for a minute;
+- no charging above 4.42 V (two polls) until below 4.30 V again;
+- a safety timer: no charging after 1.5 times the battery's capacity has
+  gone in, until the cable is out;
+- the charge limit user space asks for (charge_control_start/
+  end_threshold): a lower regulation voltage, no charging from the end
+  threshold until the charge is below the start;
+- asleep, when nobody watches: charging only well inside the normal
+  temperature band, at the strictest band's limits.
+
+The battery's FET is this driver's to switch, on with a cable whenever
+nothing above and nothing the charger flags holds it off: LK leaves
+charging off after a cold boot, and Samsung's kernel switches it on
+itself too. The limits follow the
+cable that the USB switch's BC1.2 detection found (cable_limits, on by
+default), the input limit raised 100 mA at a time; the VBUS and cable
+interrupts take it back to 500 mA as soon as the cable is out, with a
+look every second as a backup. The charger seems to take a new current or
+voltage only when its charge loop starts: with restart_charging a change
+while charging briefly restarts the loop.
+
+Both knobs are module parameters for now.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/battery/charger/sm5714_charger/sm5714_charger.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig          |    9 +
+ drivers/power/supply/Makefile         |    1 +
+ drivers/power/supply/sm5714_charger.c | 2311 +++++++++++++++++++++++++
+ 3 files changed, 2321 insertions(+)
+ create mode 100644 drivers/power/supply/sm5714_charger.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index b89ef40df..5436087d6 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1202,4 +1202,13 @@ config MACSMC_POWER
+ 
+ 	  Say Y or M here if you have an Apple Silicon based Mac.
+ 
++config CHARGER_SM5714
++	tristate "Silicon Mitus SM5714 charger"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y here to report the state of the charger of the Silicon
++	  Mitus SM5714 (found in the Samsung Galaxy A13 SM-A137F): whether
++	  a cable is in and the battery charges, and the limits set.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006..07aa07546 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -135,3 +135,4 @@ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
++obj-$(CONFIG_CHARGER_SM5714)	+= sm5714_charger.o
+diff --git a/drivers/power/supply/sm5714_charger.c b/drivers/power/supply/sm5714_charger.c
+new file mode 100644
+index 000000000..a7b55d340
+--- /dev/null
++++ b/drivers/power/supply/sm5714_charger.c
+@@ -0,0 +1,2311 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The charger of the Silicon Mitus SM5714 (charger, fuel gauge, USB switch
++ * and flash LED driver in one chip): what it is doing, as a power supply.
++ *
++ * The charger works on its own once the bootloader has set its limits
++ * (input current, charging current, the battery's regulation voltage) and
++ * its watchdog is off. This driver reports its state and watches the
++ * battery it charges (through the fuel gauge's power supply):
++ *
++ * - its temperature: no charging when it is too cold or too hot, slower
++ *   or to a lower voltage in between, the warm band's limits when the
++ *   temperature has been missing for a minute;
++ * - its voltage: no charging above 4.42 V (two polls), until it is below
++ *   4.30 V again;
++ * - the time it charges: no charging after 1.5 times the battery's
++ *   capacity (what the gauge sees going in, at least 500 mA, at most the
++ *   set current), until the cable is out;
++ * - the charge limit user space asks for on the battery
++ *   (charge_control_start/end_threshold): a lower regulation voltage, no
++ *   charging from the end threshold until the charge is below the start;
++ * - asleep, when nobody watches: charging only well inside the normal
++ *   temperature band, and at the strictest band's limits.
++ *
++ * Charging itself (the battery's FET) is this driver's to switch: on with a
++ * detected cable whenever nothing above and nothing the charger flags (VBUS
++ * overvoltage, no battery, its battery overvoltage, its thermal shutdown)
++ * holds it off. What the bootloader left does not count: it leaves charging
++ * off after a cold boot, and Samsung's kernel too switches it on itself.
++ *
++ * The ceiling of every limit is the cable's when cable_limits is on (the
++ * default): what the USB switch's BC1.2 detection found (a USB port, a
++ * charging port, a wall charger), the input limit raised 100 mA at a time.
++ * The USB switch's and the charger's VBUS interrupts (on the line the fuel
++ * gauge also uses) take the input limit back to 500 mA as soon as the cable
++ * is out; while above that, a look every second backs them up. With
++ * cable_limits off, and when the driver goes away, the bootloader's
++ * settings are the ceiling; every other limit only lowers it.
++ *
++ * The charger seems to take a new charging current or regulation voltage
++ * only when its charge loop starts: with VBUS or the battery's FET coming on.
++ * With restart_charging on, a change made while it charges restarts the
++ * loop (the FET off for 10 ms, then on again from a 500 mA input).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/workqueue.h>
++
++#define SM5714_INT_SOURCE		0x00
++/* INT1 to INT5: cleared by reading; INTMSK1 to INTMSK5: 1 masks */
++#define SM5714_INT1			0x01
++/* VBUS came (good) or went (below UVLO) */
++#define  SM5714_INT1_VBUSPOK		BIT(0)
++#define  SM5714_INT1_VBUSUVLO		BIT(1)
++#define SM5714_INTMSK1			0x07
++#define SM5714_NUM_INT			5
++/* STATUS1 to STATUS5: what is so now, bit for bit as INT1 to INT5 */
++#define SM5714_STATUS1			0x0d
++#define  SM5714_STATUS1_VBUS_OK		BIT(0)
++#define  SM5714_STATUS1_VBUS_UVLO	BIT(1)
++#define  SM5714_STATUS1_VBUS_OVP	BIT(2)
++/* the input current is at its limit */
++#define  SM5714_STATUS1_VBUS_LIMIT	BIT(3)
++#define SM5714_STATUS2			0x0e
++/* the input current is held back so the source's voltage stays up */
++#define  SM5714_STATUS2_AICL		BIT(0)
++#define  SM5714_STATUS2_BATOVP		BIT(1)
++#define  SM5714_STATUS2_NO_BATTERY	BIT(2)
++#define  SM5714_STATUS2_CHARGING	BIT(3)
++/* the battery's FET fully on (not regulating) */
++#define  SM5714_STATUS2_Q4FULLON	BIT(4)
++#define  SM5714_STATUS2_TOPOFF		BIT(5)
++#define  SM5714_STATUS2_DONE		BIT(6)
++#define  SM5714_STATUS2_WDT_EXPIRED	BIT(7)
++#define SM5714_STATUS3			0x0f
++/* the charging current held back for the chip's temperature */
++#define  SM5714_STATUS3_THEMREG		BIT(0)
++#define  SM5714_STATUS3_THEMSHDN	BIT(1)
++#define  SM5714_STATUS3_DISLIMIT	BIT(3)
++#define  SM5714_STATUS3_TRICKLE_TMR	BIT(4)
++#define  SM5714_STATUS3_FAST_TMR	BIT(5)
++#define  SM5714_STATUS3_NENQ4		BIT(6)
++#define SM5714_STATUS4			0x10
++/* at the regulation voltage */
++#define  SM5714_STATUS4_CVMODE		BIT(7)
++#define SM5714_STATUS5			0x11
++#define SM5714_CNTL1			0x13
++/* the battery's FET: off, the charger only supplies the phone */
++#define  SM5714_CNTL1_ENQ4FET		BIT(3)
++/* AICL: the input current held back so VBUS stays above a threshold */
++#define  SM5714_CNTL1_AICLEN		BIT(6)
++#define SM5714_CNTL2			0x14
++#define SM5714_VBUSCNTL			0x15
++#define  SM5714_VBUSCNTL_LIMIT		GENMASK(6, 0)
++#define SM5714_CHGCNTL2			0x18
++/* Samsung's name: the trickle charging current; the same steps */
++#define SM5714_CHGCNTL3			0x19
++#define SM5714_CHGCNTL4			0x1a
++#define  SM5714_CHGCNTL4_BATREG		GENMASK(5, 0)
++#define SM5714_WDTCNTL			0x22
++#define  SM5714_WDTCNTL_EN		BIT(0)
++/* 30, 60, 90 or 120 s */
++#define  SM5714_WDTCNTL_TIMER		GENMASK(2, 1)
++/* clears STATUS2_WDT_EXPIRED */
++#define  SM5714_WDTCNTL_CLEAR		BIT(6)
++#define SM5714_CHGCNTL11		0x46
++/* the AICL threshold: 4.3, 4.4, 4.5 or 4.6 V */
++#define  SM5714_CHGCNTL11_AICL_TH	GENMASK(7, 6)
++#define SM5714_PRODUCTID1		0x4e
++#define SM5714_PRODUCTID2		0x4f
++
++/*
++ * Option bits outside the register map: what Samsung's kernel reads on this
++ * phone at every boot (and sets, through a test mode, when they differ from
++ * 93 10 9e 80). Only read here, for debugfs.
++ */
++static const u8 sm5714_option_regs[] = { 0xea, 0xed, 0xe4, 0xcb };
++static const u8 sm5714_option_samsung[] = { 0x93, 0x10, 0x9e, 0x80 };
++
++/* what debugfs shows raw: the interrupt masks to FACTORY2, SINKADJ to DEVICEID */
++#define SM5714_DUMP1_FIRST		0x07
++#define SM5714_DUMP1_LAST		0x26
++#define SM5714_DUMP2_FIRST		0x40
++#define SM5714_DUMP2_LAST		0x50
++
++/*
++ * The chip's USB switch (MUIC), at its own address: its interrupts, and
++ * what its BC1.2 detection found on the data lines (it runs on its own
++ * when VBUS comes; this driver only reads the result)
++ */
++#define SM5714_MUIC_ADDR		0x25
++#define SM5714_MUIC_INT1		0x01
++/* detection done (or its data contact timed out), the cable out */
++#define  SM5714_MUIC_INT1_DCDTIMEOUT	BIT(0)
++#define  SM5714_MUIC_INT1_CHGTYPE	BIT(1)
++#define  SM5714_MUIC_INT1_DETACH	BIT(4)
++#define SM5714_MUIC_INT2		0x02
++#define SM5714_MUIC_INTMASK1		0x03
++#define SM5714_MUIC_INTMASK2		0x04
++#define SM5714_MUIC_DEVICETYPE1		0x07
++/* the USB switch's registers debugfs shows (not its interrupts: read clears them) */
++#define SM5714_MUIC_DUMP_FIRST		0x05
++#define SM5714_MUIC_DUMP_LAST		0x0c
++#define  SM5714_MUIC_DEV1_DCD_OUT_SDP	BIT(0)
++#define  SM5714_MUIC_DEV1_SDP		BIT(1)
++#define  SM5714_MUIC_DEV1_DCP		BIT(2)
++#define  SM5714_MUIC_DEV1_CDP		BIT(3)
++#define  SM5714_MUIC_DEV1_U200		BIT(4)
++#define  SM5714_MUIC_DEV1_AFC_TA	BIT(5)
++#define  SM5714_MUIC_DEV1_QC20_TA	BIT(6)
++#define  SM5714_MUIC_DEV1_LO_TA		BIT(7)
++#define  SM5714_MUIC_DEV1_CHARGERS	(SM5714_MUIC_DEV1_DCP | \
++					 SM5714_MUIC_DEV1_U200 | \
++					 SM5714_MUIC_DEV1_AFC_TA | \
++					 SM5714_MUIC_DEV1_QC20_TA)
++
++/*
++ * The interrupts this driver opens on the shared line (the fuel gauge's
++ * driver knows these and leaves them open): the charger's VBUS, the USB
++ * switch's detection and detach
++ */
++#define SM5714_INT1_OPEN		(SM5714_INT1_VBUSPOK | SM5714_INT1_VBUSUVLO)
++#define SM5714_MUIC_INT1_OPEN		(SM5714_MUIC_INT1_DCDTIMEOUT | \
++					 SM5714_MUIC_INT1_CHGTYPE | \
++					 SM5714_MUIC_INT1_DETACH)
++
++/* while the state does not change on its own: how often to look */
++#define SM5714_POLL			(5 * HZ)
++/* while the input limit is above a USB port's: how often to look at the cable */
++#define SM5714_CABLE_POLL		HZ
++/* VBUS this long before the detection's result is believed */
++#define SM5714_CABLE_SETTLE_MS		1500
++
++/*
++ * The battery's temperature bands, in 0.1 C. Entering a band takes its
++ * own limit; going back towards normal takes a few degrees more, so the
++ * charger does not toggle at a limit. Slightly stricter than Samsung's
++ * (stop at 50 C, warm from 42 C, cool below 15 C, stop below 0 C).
++ */
++#define SM5714_HOT_ENTER		460
++#define SM5714_HOT_LEAVE		430
++#define SM5714_WARM_ENTER		420
++#define SM5714_WARM_LEAVE		400
++#define SM5714_COOL_ENTER		100
++#define SM5714_COOL_LEAVE		120
++#define SM5714_COLD_ENTER		0
++#define SM5714_COLD_LEAVE		20
++/* outside these the gauge's thermistor is not believable: stop */
++#define SM5714_TEMP_MIN			(-300)
++#define SM5714_TEMP_MAX			900
++
++/* polls without a battery temperature before the warm band's limits: a minute */
++#define SM5714_TEMP_PATIENCE		12
++
++/* the battery's own overvoltage: two polls above to stop, one below to go on */
++#define SM5714_OVP_ENTER_UV		4420000
++#define SM5714_OVP_LEAVE_UV		4300000
++#define SM5714_OVP_POLLS		2
++
++/*
++ * The safety timer: 3/2 of the battery's capacity, counted at what the
++ * gauge sees going in, at least the bootloader's 500 mA (15 h at most for
++ * the A13's battery), at most the set current
++ */
++#define SM5714_TIMER_NUM		3
++#define SM5714_TIMER_DEN		2
++#define SM5714_TIMER_MIN_UA		500000
++/* the A13's battery, when the battery does not say */
++#define SM5714_DEFAULT_FULL_UAH		5000000
++
++/*
++ * Asleep, nobody follows the battery: charge only well inside the normal
++ * band, at the cool band's current and the warm band's voltage at most.
++ */
++#define SM5714_SLEEP_TEMP_MIN		150
++#define SM5714_SLEEP_TEMP_MAX		400
++#define SM5714_SLEEP_CURRENT_UA		450000
++#define SM5714_SLEEP_BATREG_UV		4150000
++
++/* the input limit the battery's FET may be switched on with */
++#define SM5714_SOFT_START_UA		500000
++
++/*
++ * What the cable can give, by the BC1.2 result, in and into the battery:
++ * a USB port 475/550 mA (under USB 2.0's 500 mA), a charging port (BC1.2
++ * CDP) 1.5/1.5 A, a wall charger 1.8/2.1 A (the figures Samsung's kernel
++ * uses on this phone; an AFC charger stays at 5 V and counts as a wall
++ * charger). No cable, or nothing detected (yet): the bootloader's 500 mA.
++ * A charger that cannot hold 5 V at its limit is held back by the
++ * charger's own AICL (input voltage regulation, which the bootloader leaves
++ * on at 4.5 V); without AICL the input stays at 500 mA.
++ */
++enum sm5714_cable {
++	SM5714_CABLE_NONE,
++	SM5714_CABLE_UNKNOWN,
++	SM5714_CABLE_SDP,
++	SM5714_CABLE_CDP,
++	SM5714_CABLE_DCP,
++};
++
++static const struct {
++	const char *name;
++	int input_ua;
++	int current_ua;
++	enum power_supply_usb_type usb_type;
++} sm5714_cables[] = {
++	[SM5714_CABLE_NONE] = { "none", 500000, 500000,
++				POWER_SUPPLY_USB_TYPE_UNKNOWN },
++	[SM5714_CABLE_UNKNOWN] = { "not detected", 500000, 500000,
++				   POWER_SUPPLY_USB_TYPE_UNKNOWN },
++	[SM5714_CABLE_SDP] = { "USB port (SDP)", 475000, 550000,
++			       POWER_SUPPLY_USB_TYPE_SDP },
++	[SM5714_CABLE_CDP] = { "charging USB port (CDP)", 1500000, 1500000,
++			       POWER_SUPPLY_USB_TYPE_CDP },
++	[SM5714_CABLE_DCP] = { "wall charger (DCP)", 1800000, 2100000,
++			       POWER_SUPPLY_USB_TYPE_DCP },
++};
++
++/* raising the input limit: 100 mA at a time, 5 ms apart */
++#define SM5714_INPUT_STEP		4
++#define SM5714_INPUT_STEP_US		5000
++
++/*
++ * On: the cable's figures are the ceiling. Off: the cable is only
++ * reported, the bootloader's settings are the ceiling again (it leaves
++ * 500 mA) within a second.
++ */
++static bool cable_limits = true;
++module_param(cable_limits, bool, 0644);
++MODULE_PARM_DESC(cable_limits,
++		 "Charge at what the detected cable can give (default: on; off: the bootloader's limits)");
++
++/*
++ * On: a charging current or regulation voltage set while the charger charges
++ * restarts its charge loop, so that the charger takes it (it keeps the ones
++ * the loop started with). Off: as before, the loop keeps them until VBUS or
++ * the battery's FET comes again.
++ */
++static bool restart_charging;
++module_param(restart_charging, bool, 0644);
++MODULE_PARM_DESC(restart_charging,
++		 "Restart the charge loop when its current or voltage changes, so that the charger takes them (default: off)");
++
++/* the battery's FET off this long for a restart, as Samsung's driver does */
++#define SM5714_RESTART_US		10000
++
++/*
++ * charge_control_end_threshold -> the regulation voltage: a little above
++ * the rested voltage of that charge on the battery's OCV curve (81.6 % at
++ * 4.10 V, 86.5 % at 4.15 V, 91 % at 4.20 V, 95.6 % at 4.25 V). The FET goes
++ * off at the threshold first; the voltage is the backstop.
++ */
++static const struct {
++	int percent;
++	int uv;
++} sm5714_limit_batreg[] = {
++	{ 80, 4100000 },
++	{ 85, 4140000 },
++	{ 90, 4200000 },
++	{ 95, 4250000 },
++	{ 100, 4350000 },
++};
++
++/* with no start threshold below the end, charging resumes this far below it */
++#define SM5714_LIMIT_HYSTERESIS		2
++
++enum sm5714_band {
++	SM5714_BAND_NORMAL,
++	SM5714_BAND_COLD,
++	SM5714_BAND_COOL,
++	SM5714_BAND_WARM,
++	SM5714_BAND_HOT,
++	SM5714_BAND_FAULT,
++	SM5714_BAND_UNKNOWN,
++};
++
++struct sm5714_band_cfg {
++	const char *name;
++	/* NULL: charging; else why not */
++	const char *stop;
++	int max_current_ua;	/* 0: the ceiling's */
++	int max_batreg_uv;	/* 0: the ceiling's */
++	int health;
++};
++
++static const struct sm5714_band_cfg sm5714_bands[] = {
++	[SM5714_BAND_NORMAL] = { "normal", NULL, 0, 0, POWER_SUPPLY_HEALTH_GOOD },
++	[SM5714_BAND_COLD] = { "cold", "the battery is too cold", 0, 0,
++			       POWER_SUPPLY_HEALTH_COLD },
++	[SM5714_BAND_COOL] = { "cool", NULL, 450000, 0, POWER_SUPPLY_HEALTH_COOL },
++	[SM5714_BAND_WARM] = { "warm", NULL, 1300000, 4150000,
++			       POWER_SUPPLY_HEALTH_WARM },
++	[SM5714_BAND_HOT] = { "hot", "the battery is too hot", 0, 0,
++			      POWER_SUPPLY_HEALTH_OVERHEAT },
++	[SM5714_BAND_FAULT] = { "implausible",
++				"the battery's temperature is implausible", 0, 0,
++				POWER_SUPPLY_HEALTH_UNSPEC_FAILURE },
++	/* no temperature for a minute: as if warm */
++	[SM5714_BAND_UNKNOWN] = { "unknown", NULL, 1300000, 4150000,
++				  POWER_SUPPLY_HEALTH_UNKNOWN },
++};
++
++/* what the battery says, as far as it says it */
++struct sm5714_battery {
++	bool found, has_temp, has_vbat, has_capacity, has_limits, has_current;
++	int temp_ret;
++	int temp;		/* 0.1 C */
++	int vbat_uv;
++	int capacity;		/* % */
++	int start, end;		/* % */
++	int full_uah;
++	int current_ua;
++};
++
++struct sm5714_limits {
++	bool charge;
++	int current_ua;		/* 0: no limit below the bootloader's */
++	int batreg_uv;		/* 0: likewise */
++};
++
++/* the registers the watchdog's measurement follows */
++static const u8 sm5714_wdt_regs[] = {
++	SM5714_STATUS1, SM5714_STATUS2, SM5714_CNTL1, SM5714_CNTL2,
++	SM5714_VBUSCNTL, SM5714_CHGCNTL2, SM5714_CHGCNTL4, SM5714_WDTCNTL,
++};
++
++struct sm5714_wdt_test {
++	unsigned int before[ARRAY_SIZE(sm5714_wdt_regs)];
++	unsigned int last[ARRAY_SIZE(sm5714_wdt_regs)];
++	unsigned int timeout;	/* s */
++	unsigned int elapsed;	/* s */
++	int expired_at;		/* s, or -1 */
++};
++
++struct sm5714_charger {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct delayed_work poll;
++	/* the charger's settings and this state: the poll, sleep, debugfs */
++	struct mutex lock;
++	unsigned int last_status1, last_status2;
++	/* the bootloader's settings: CNTL1, CHGCNTL2, CHGCNTL4, VBUSCNTL */
++	unsigned int boot_cntl1, boot_current, boot_batreg, boot_vbus;
++	/* the USB switch, the cable it found, its raw device type (-1: none) */
++	struct i2c_client *muic;
++	enum sm5714_cable cable;
++	int cable_raw;
++	/* VBUS as last seen, and since when */
++	bool vbus;
++	ktime_t vbus_since;
++	/* the cable's class since when, and whether the charger's state is logged */
++	ktime_t cable_since;
++	bool cable_logged;
++	/* the input limit is the cable's, not the bootloader's */
++	bool input_by_cable;
++	/* the look at the cable while the input limit is raised */
++	struct delayed_work cable_work;
++	int irq;
++	bool irq_tried, irq_ok;
++	unsigned int irqs;
++	enum sm5714_band band;
++	unsigned int temp_missing;	/* polls without a temperature */
++	bool temp_seen;			/* a battery temperature, ever */
++	int health;
++	/* the battery's own overvoltage */
++	bool ovp;
++	unsigned int ovp_count;
++	/* at the end threshold: no charging until the start threshold */
++	bool limit_hold;
++	int limit_end;
++	/* the safety timer: uA * s charged (as counted) */
++	u64 timer_used;
++	bool timer_expired;
++	ktime_t timer_last;
++	int timer_last_ua;	/* the counted current while charging, else 0 */
++	/* asleep: the sleep's limits, and whether charging may go on */
++	bool sleeping, sleep_ok;
++	/*
++	 * The battery's FET: off because this driver turned it off; on at
++	 * the last look (as this driver left it); ever on in this boot; off
++	 * in the charger itself while this driver had it on (left so until
++	 * the cable is out); waiting for the cable's detection to go on;
++	 * turned on after the bootloader had left it off
++	 */
++	bool fet_off_by_us, fet_seen_on, fet_ever_on, fet_chip_off;
++	bool fet_pending, took_over;
++	/*
++	 * CHGCNTL2 and CHGCNTL4's BATREG as the charge loop last started
++	 * (-1: not known), the restarts for a change since then
++	 */
++	int loop_current, loop_batreg;
++	unsigned int restarts;
++	bool wdt_expired_warned;
++	/* debugfs: a battery temperature (0.1 C) and voltage to act on instead */
++	bool override;
++	int override_temp;
++	bool vbat_override;
++	int override_vbat;
++	/* debugfs: what the charger's watchdog does on expiry */
++	struct delayed_work wdt_work;
++	bool wdt_testing;
++	struct sm5714_wdt_test wdt;
++};
++
++static const struct regmap_config sm5714_charger_regmap = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x50,
++};
++
++/* input current limit: 100 mA and 25 mA steps */
++static int sm5714_input_limit_ua(unsigned int reg)
++{
++	return (100 + FIELD_GET(SM5714_VBUSCNTL_LIMIT, reg) * 25) * 1000;
++}
++
++/* charging current: 109.375 mA at 7 and below, 15.625 mA steps, 3.5 A at most */
++static int sm5714_charge_current_ua(unsigned int reg)
++{
++	if (reg <= 0x07)
++		return 109375;
++	if (reg >= 0xe0)
++		return 3500000;
++	return 109375 + (reg - 0x07) * 15625;
++}
++
++/* regulation voltage: 3.70-3.85 V by 50 mV, 3.90 and 4.00 V, then 4.05 V and up by 10 mV */
++static int sm5714_regulation_uv(unsigned int reg)
++{
++	reg = FIELD_GET(SM5714_CHGCNTL4_BATREG, reg);
++	if (reg <= 0x03)
++		return (3700 + reg * 50) * 1000;
++	if (reg <= 0x05)
++		return (3900 + (reg - 0x04) * 100) * 1000;
++	return (4050 + (reg - 0x06) * 10) * 1000;
++}
++
++/* the inverses, rounding down: never more than asked for */
++static unsigned int sm5714_charge_current_reg(int ua)
++{
++	if (ua < 109375)
++		return 0x07;
++	if (ua >= 3500000)
++		return 0xe0;
++	return 0x07 + (ua - 109375) / 15625;
++}
++
++static unsigned int sm5714_regulation_reg(int uv)
++{
++	int mv = uv / 1000;
++
++	if (mv < 3900)
++		return clamp(mv - 3700, 0, 150) / 50;
++	if (mv < 4050)
++		return 0x04 + (mv - 3900) / 100;
++	return min(0x06 + (mv - 4050) / 10, 0x3f);
++}
++
++static unsigned int sm5714_input_limit_reg(int ua)
++{
++	return clamp(ua / 1000 - 100, 0, 0x7f * 25) / 25;
++}
++
++static int sm5714_status(unsigned int st1, unsigned int st2)
++{
++	if (st2 & SM5714_STATUS2_TOPOFF)
++		return POWER_SUPPLY_STATUS_FULL;
++	if (st2 & SM5714_STATUS2_CHARGING)
++		return POWER_SUPPLY_STATUS_CHARGING;
++	if (st1 & SM5714_STATUS1_VBUS_OK)
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++	return POWER_SUPPLY_STATUS_DISCHARGING;
++}
++
++static int sm5714_charger_get_property(struct power_supply *psy,
++				       enum power_supply_property psp,
++				       union power_supply_propval *val)
++{
++	struct sm5714_charger *chg = power_supply_get_drvdata(psy);
++	unsigned int st1, st2, reg;
++	int ret;
++
++	ret = regmap_read(chg->regmap, SM5714_STATUS1, &st1);
++	if (ret)
++		return ret;
++	ret = regmap_read(chg->regmap, SM5714_STATUS2, &st2);
++	if (ret)
++		return ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = !!(st1 & SM5714_STATUS1_VBUS_OK);
++		break;
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = sm5714_status(st1, st2);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		if (!(st2 & SM5714_STATUS2_CHARGING))
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		else if (st2 & SM5714_STATUS2_TOPOFF)
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++		else
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		if (st1 & SM5714_STATUS1_VBUS_OVP)
++			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++		else
++			val->intval = READ_ONCE(chg->health);
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = regmap_read(chg->regmap, SM5714_VBUSCNTL, &reg);
++		if (ret)
++			return ret;
++		val->intval = sm5714_input_limit_ua(reg);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = regmap_read(chg->regmap, SM5714_CHGCNTL2, &reg);
++		if (ret)
++			return ret;
++		val->intval = sm5714_charge_current_ua(reg);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = regmap_read(chg->regmap, SM5714_CHGCNTL4, &reg);
++		if (ret)
++			return ret;
++		val->intval = sm5714_regulation_uv(reg);
++		break;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = sm5714_cables[READ_ONCE(chg->cable)].usb_type;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const enum power_supply_property sm5714_charger_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_USB_TYPE,
++};
++
++static const struct power_supply_desc sm5714_charger_desc = {
++	.name = "sm5714-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP),
++	.properties = sm5714_charger_props,
++	.num_properties = ARRAY_SIZE(sm5714_charger_props),
++	.get_property = sm5714_charger_get_property,
++};
++
++struct sm5714_battery_query {
++	const char *charger;
++	struct sm5714_battery *bat;
++	bool current_now;
++};
++
++static int sm5714_battery_prop(struct power_supply *psy,
++			       enum power_supply_property psp, int *out)
++{
++	union power_supply_propval val;
++	int ret;
++
++	ret = power_supply_get_property(psy, psp, &val);
++	if (!ret)
++		*out = val.intval;
++
++	return ret;
++}
++
++/* a battery this charger supplies: what it says */
++static int sm5714_battery_cb(struct power_supply *psy, void *data)
++{
++	struct sm5714_battery_query *q = data;
++	struct sm5714_battery *bat = q->bat;
++	size_t i;
++
++	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		return 0;
++	for (i = 0; i < psy->num_supplies; i++) {
++		if (strcmp(psy->supplied_from[i], q->charger))
++			continue;
++
++		bat->found = true;
++		bat->temp_ret = sm5714_battery_prop(psy, POWER_SUPPLY_PROP_TEMP,
++						    &bat->temp);
++		bat->has_temp = !bat->temp_ret;
++		bat->has_vbat = !sm5714_battery_prop(psy,
++						     POWER_SUPPLY_PROP_VOLTAGE_NOW,
++						     &bat->vbat_uv);
++		bat->has_capacity = !sm5714_battery_prop(psy,
++							 POWER_SUPPLY_PROP_CAPACITY,
++							 &bat->capacity);
++		bat->has_limits =
++			!sm5714_battery_prop(psy,
++					     POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++					     &bat->start) &&
++			!sm5714_battery_prop(psy,
++					     POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++					     &bat->end);
++		if (sm5714_battery_prop(psy, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++					&bat->full_uah) || bat->full_uah <= 0)
++			bat->full_uah = SM5714_DEFAULT_FULL_UAH;
++		if (q->current_now)
++			bat->has_current =
++				!sm5714_battery_prop(psy,
++						     POWER_SUPPLY_PROP_CURRENT_NOW,
++						     &bat->current_ua);
++		return 1;
++	}
++
++	return 0;
++}
++
++static void sm5714_read_battery(struct sm5714_charger *chg,
++				struct sm5714_battery *bat, bool current_now)
++{
++	struct sm5714_battery_query q = {
++		.charger = chg->psy->desc->name,
++		.bat = bat,
++		.current_now = current_now,
++	};
++
++	memset(bat, 0, sizeof(*bat));
++	bat->temp_ret = -ENODEV;
++	bat->full_uah = SM5714_DEFAULT_FULL_UAH;
++	power_supply_for_each_psy(&q, sm5714_battery_cb);
++
++	if (READ_ONCE(chg->override)) {
++		bat->temp = READ_ONCE(chg->override_temp);
++		bat->has_temp = true;
++		bat->temp_ret = 0;
++	}
++	if (READ_ONCE(chg->vbat_override)) {
++		bat->vbat_uv = READ_ONCE(chg->override_vbat);
++		bat->has_vbat = true;
++	}
++	if (bat->has_limits) {
++		bat->start = clamp(bat->start, 0, 100);
++		bat->end = clamp(bat->end, 0, 100);
++	}
++}
++
++static enum sm5714_band sm5714_next_band(enum sm5714_band cur, int t)
++{
++	if (t < SM5714_TEMP_MIN || t > SM5714_TEMP_MAX)
++		return SM5714_BAND_FAULT;
++	if (t >= SM5714_HOT_ENTER ||
++	    (cur == SM5714_BAND_HOT && t >= SM5714_HOT_LEAVE))
++		return SM5714_BAND_HOT;
++	if (t >= SM5714_WARM_ENTER ||
++	    ((cur == SM5714_BAND_HOT || cur == SM5714_BAND_WARM) &&
++	     t >= SM5714_WARM_LEAVE))
++		return SM5714_BAND_WARM;
++	if (t < SM5714_COLD_ENTER ||
++	    (cur == SM5714_BAND_COLD && t < SM5714_COLD_LEAVE))
++		return SM5714_BAND_COLD;
++	if (t < SM5714_COOL_ENTER ||
++	    ((cur == SM5714_BAND_COLD || cur == SM5714_BAND_COOL) &&
++	     t < SM5714_COOL_LEAVE))
++		return SM5714_BAND_COOL;
++
++	return SM5714_BAND_NORMAL;
++}
++
++/* the regulation voltage for an end threshold, 0 for none */
++static int sm5714_limit_batreg_uv(int end)
++{
++	size_t i;
++
++	if (end >= 100)
++		return 0;
++	if (end <= sm5714_limit_batreg[0].percent)
++		return sm5714_limit_batreg[0].uv;
++	for (i = 1; i < ARRAY_SIZE(sm5714_limit_batreg); i++) {
++		int p0 = sm5714_limit_batreg[i - 1].percent;
++		int p1 = sm5714_limit_batreg[i].percent;
++		int v0 = sm5714_limit_batreg[i - 1].uv;
++		int v1 = sm5714_limit_batreg[i].uv;
++
++		if (end <= p1)
++			return v0 + (v1 - v0) / (p1 - p0) * (end - p0);
++	}
++
++	return 0;
++}
++
++/* the lower of two limits, 0 being none */
++static int sm5714_min_limit(int a, int b)
++{
++	if (!a)
++		return b;
++	if (!b)
++		return a;
++	return min(a, b);
++}
++
++/* why this driver does not charge now: NULL when it does */
++static const char *sm5714_charger_stop_why(const struct sm5714_charger *chg)
++{
++	if (chg->ovp)
++		return "the battery's overvoltage";
++	if (chg->timer_expired)
++		return "the safety timer";
++	if (sm5714_bands[chg->band].stop)
++		return sm5714_bands[chg->band].stop;
++	if (chg->limit_hold)
++		return "the charge limit";
++	if (chg->sleeping && !chg->sleep_ok)
++		return "asleep outside the sleep's temperatures";
++	return NULL;
++}
++
++static void sm5714_charger_limits(struct sm5714_charger *chg,
++				  struct sm5714_limits *lim)
++{
++	const struct sm5714_band_cfg *cfg = &sm5714_bands[chg->band];
++
++	lim->charge = !sm5714_charger_stop_why(chg);
++	lim->current_ua = cfg->max_current_ua;
++	lim->batreg_uv = sm5714_min_limit(cfg->max_batreg_uv,
++					  sm5714_limit_batreg_uv(chg->limit_end));
++	if (chg->sleeping) {
++		lim->current_ua = sm5714_min_limit(lim->current_ua,
++						   SM5714_SLEEP_CURRENT_UA);
++		lim->batreg_uv = sm5714_min_limit(lim->batreg_uv,
++						  SM5714_SLEEP_BATREG_UV);
++	}
++}
++
++static int sm5714_charger_health(struct sm5714_charger *chg)
++{
++	if (chg->ovp)
++		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	if (chg->timer_expired)
++		return POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
++	return sm5714_bands[chg->band].health;
++}
++
++/*
++ * The input limit: up 100 mA at a time (the charger's AICL follows a
++ * source that sags), down at once
++ */
++static int sm5714_charger_set_input(struct sm5714_charger *chg,
++				    unsigned int target)
++{
++	unsigned int reg, cur;
++	int ret;
++
++	ret = regmap_read(chg->regmap, SM5714_VBUSCNTL, &reg);
++	if (ret)
++		return ret;
++	cur = FIELD_GET(SM5714_VBUSCNTL_LIMIT, reg);
++	if (cur > target)
++		return regmap_update_bits(chg->regmap, SM5714_VBUSCNTL,
++					  SM5714_VBUSCNTL_LIMIT, target);
++	while (cur < target) {
++		cur = min(cur + SM5714_INPUT_STEP, target);
++		ret = regmap_update_bits(chg->regmap, SM5714_VBUSCNTL,
++					 SM5714_VBUSCNTL_LIMIT, cur);
++		if (ret)
++			return ret;
++		if (cur < target)
++			usleep_range(SM5714_INPUT_STEP_US,
++				     SM5714_INPUT_STEP_US + 1000);
++	}
++
++	return 0;
++}
++
++/* the charge loop starts now: with the current and voltage set now */
++static void sm5714_charger_loop_started(struct sm5714_charger *chg)
++{
++	unsigned int cur, batreg;
++
++	if (regmap_read(chg->regmap, SM5714_CHGCNTL2, &cur) ||
++	    regmap_read(chg->regmap, SM5714_CHGCNTL4, &batreg)) {
++		chg->loop_current = -1;
++		chg->loop_batreg = -1;
++		return;
++	}
++	chg->loop_current = cur;
++	chg->loop_batreg = FIELD_GET(SM5714_CHGCNTL4_BATREG, batreg);
++}
++
++/* the battery's FET has gone on: the charge loop starts */
++static void sm5714_charger_fet_went_on(struct sm5714_charger *chg)
++{
++	chg->fet_seen_on = true;
++	chg->fet_ever_on = true;
++	sm5714_charger_loop_started(chg);
++}
++
++/*
++ * The battery's FET back on. Above 500 mA of input the charger takes the
++ * step from that limit, after a wait of a millisecond per 250 mA above it
++ * as Samsung's driver does, and the limit goes back up in steps, against
++ * a current peak.
++ */
++static int sm5714_charger_fet_on(struct sm5714_charger *chg)
++{
++	unsigned int vbus, cntl1, soft, ramp_us;
++	int limit, ret;
++
++	ret = regmap_read(chg->regmap, SM5714_CNTL1, &cntl1);
++	if (ret || (cntl1 & SM5714_CNTL1_ENQ4FET))
++		return ret;
++
++	ret = regmap_read(chg->regmap, SM5714_VBUSCNTL, &vbus);
++	if (ret)
++		return ret;
++	limit = sm5714_input_limit_ua(vbus);
++	if (limit <= SM5714_SOFT_START_UA) {
++		ret = regmap_set_bits(chg->regmap, SM5714_CNTL1,
++				      SM5714_CNTL1_ENQ4FET);
++		if (!ret)
++			sm5714_charger_fet_went_on(chg);
++		return ret;
++	}
++
++	soft = (SM5714_SOFT_START_UA / 1000 - 100) / 25;
++	ret = regmap_update_bits(chg->regmap, SM5714_VBUSCNTL,
++				 SM5714_VBUSCNTL_LIMIT, soft);
++	if (ret)
++		return ret;
++	ramp_us = (limit - SM5714_SOFT_START_UA) / 250;
++	usleep_range(ramp_us, ramp_us + 500);
++	ret = regmap_set_bits(chg->regmap, SM5714_CNTL1, SM5714_CNTL1_ENQ4FET);
++	if (!ret)
++		sm5714_charger_fet_went_on(chg);
++	sm5714_charger_set_input(chg, FIELD_GET(SM5714_VBUSCNTL_LIMIT, vbus));
++
++	return ret;
++}
++
++/*
++ * The charge loop again, with the current and voltage set now: the FET off
++ * for 10 ms and on again, from a 500 mA input (Samsung's driver does so
++ * when charging is done, to start the loop afresh)
++ */
++static int sm5714_charger_restart(struct sm5714_charger *chg)
++{
++	int was = chg->loop_current;
++	int ret;
++
++	ret = regmap_clear_bits(chg->regmap, SM5714_CNTL1, SM5714_CNTL1_ENQ4FET);
++	if (ret)
++		return ret;
++	chg->fet_seen_on = false;
++	usleep_range(SM5714_RESTART_US, SM5714_RESTART_US + 1000);
++	ret = sm5714_charger_fet_on(chg);
++	if (ret)
++		return ret;
++	chg->restarts++;
++	if (chg->loop_current >= 0)
++		dev_info(chg->dev, "charging restarted at %d mA, %d mV (it ran at %d mA)\n",
++			 sm5714_charge_current_ua(chg->loop_current) / 1000,
++			 sm5714_regulation_uv(chg->loop_batreg) / 1000,
++			 was >= 0 ? sm5714_charge_current_ua(was) / 1000 : -1);
++
++	return 0;
++}
++
++/* the charger's STATUS1 to STATUS5 */
++static int sm5714_read_status(struct sm5714_charger *chg, u8 *st)
++{
++	unsigned int val;
++	int i, ret;
++
++	for (i = 0; i < SM5714_NUM_INT; i++) {
++		ret = regmap_read(chg->regmap, SM5714_STATUS1 + i, &val);
++		if (ret)
++			return ret;
++		st[i] = val;
++	}
++
++	return 0;
++}
++
++/*
++ * What in the charger itself keeps the battery's FET off now, whatever
++ * this driver decides: no input, or a fault the charger flags. NULL: none.
++ */
++static const char *sm5714_chip_stop_why(const u8 *st)
++{
++	if (st[0] & SM5714_STATUS1_VBUS_OVP)
++		return "VBUS overvoltage";
++	if (!(st[0] & SM5714_STATUS1_VBUS_OK))
++		return "no VBUS";
++	if (st[1] & SM5714_STATUS2_NO_BATTERY)
++		return "the charger sees no battery";
++	if (st[1] & SM5714_STATUS2_BATOVP)
++		return "the charger's battery overvoltage";
++	if (st[2] & SM5714_STATUS3_THEMSHDN)
++		return "the charger's thermal shutdown";
++	return NULL;
++}
++
++/* VBUS long enough for the cable's detection to be believed */
++static bool sm5714_charger_cable_settled(struct sm5714_charger *chg)
++{
++	return chg->vbus && ktime_ms_delta(ktime_get_boottime(),
++					   chg->vbus_since) >=
++			    SM5714_CABLE_SETTLE_MS;
++}
++
++/* the battery's temperature band is known (or given up on: as if warm) */
++static bool sm5714_charger_band_known(struct sm5714_charger *chg)
++{
++	return chg->temp_seen || chg->band == SM5714_BAND_UNKNOWN;
++}
++
++/*
++ * The battery's FET is off and this driver charges: why it is off, into
++ * buf (from the charger's STATUS1 to STATUS5)
++ */
++static void sm5714_charger_off_why(struct sm5714_charger *chg, const u8 *st,
++				   char *buf, size_t len)
++{
++	bool boot = !(chg->boot_cntl1 & SM5714_CNTL1_ENQ4FET) &&
++		    !chg->fet_ever_on;
++	const char *chip = sm5714_chip_stop_why(st);
++	const char *why;
++
++	if (chg->fet_chip_off)
++		why = "the charger turned it off itself, left so until the cable is out";
++	else if (chip)
++		why = chip;
++	else if (!sm5714_charger_cable_settled(chg))
++		why = "the cable is being detected";
++	else if (!sm5714_charger_band_known(chg))
++		why = "waiting for the battery's temperature";
++	else
++		why = boot ? NULL : "not on yet";
++	scnprintf(buf, len, "off: %s%s%s", boot ? "the bootloader left it off" : "",
++		  boot && why ? "; " : "", why ?: "");
++}
++
++/*
++ * The limits into the charger, below a ceiling: the cable's (cable_limits
++ * on) or the bootloader's settings. Only what differs is written, so the
++ * settings also come back if the charger lost them. The input limit
++ * follows the cable; once cable_limits goes off it is the bootloader's
++ * again.
++ *
++ * The battery's FET: off when this driver does not charge; on when it
++ * does, VBUS is good, the cable has been detected and the charger flags no
++ * fault (take_over). The bootloader may leave it off (after a cold boot,
++ * as Samsung's kernel leaves it at power-off; Samsung's own kernel always
++ * turns it on itself for a cable): that does not hold for the boot. If the
++ * charger turns it off itself while this driver had it on, that stands
++ * until the cable is out. Without take_over (the driver goes away), it
++ * goes back on only if this driver turned it off.
++ */
++static int sm5714_charger_apply_below(struct sm5714_charger *chg,
++				      const struct sm5714_limits *lim,
++				      bool by_cable, bool take_over)
++{
++	unsigned int cur = chg->boot_current;
++	unsigned int batreg = FIELD_GET(SM5714_CHGCNTL4_BATREG,
++					chg->boot_batreg);
++	u8 st[SM5714_NUM_INT];
++	unsigned int cntl1, reg;
++	bool from_boot;
++	int ret;
++
++	if (by_cable)
++		cur = sm5714_charge_current_reg(sm5714_cables[chg->cable].current_ua);
++	if (lim->current_ua)
++		cur = min(cur, sm5714_charge_current_reg(lim->current_ua));
++	if (lim->batreg_uv)
++		batreg = min(batreg, sm5714_regulation_reg(lim->batreg_uv));
++
++	ret = regmap_read(chg->regmap, SM5714_CNTL1, &cntl1);
++	if (ret)
++		return ret;
++
++	/* off, and this driver left it on: the charger did it */
++	if (!chg->vbus) {
++		chg->fet_chip_off = false;
++	} else if (chg->fet_seen_on && !(cntl1 & SM5714_CNTL1_ENQ4FET) &&
++		   !chg->fet_chip_off) {
++		chg->fet_chip_off = true;
++		if (!sm5714_read_status(chg, st))
++			dev_warn(chg->dev, "charging went off in the charger itself (STATUS1-5 %*ph): left so until the cable is out\n",
++				 SM5714_NUM_INT, st);
++	}
++	chg->fet_seen_on = cntl1 & SM5714_CNTL1_ENQ4FET;
++	if (chg->fet_seen_on)
++		chg->fet_ever_on = true;
++	chg->fet_pending = false;
++
++	if (!lim->charge && (cntl1 & SM5714_CNTL1_ENQ4FET)) {
++		ret = regmap_clear_bits(chg->regmap, SM5714_CNTL1,
++					SM5714_CNTL1_ENQ4FET);
++		if (ret)
++			return ret;
++		chg->fet_off_by_us = true;
++		chg->fet_seen_on = false;
++		cntl1 &= ~SM5714_CNTL1_ENQ4FET;
++	}
++
++	ret = regmap_read(chg->regmap, SM5714_CHGCNTL2, &reg);
++	if (!ret && reg != cur)
++		ret = regmap_write(chg->regmap, SM5714_CHGCNTL2, cur);
++	if (ret)
++		return ret;
++	ret = regmap_read(chg->regmap, SM5714_CHGCNTL4, &reg);
++	if (!ret && FIELD_GET(SM5714_CHGCNTL4_BATREG, reg) != batreg)
++		ret = regmap_update_bits(chg->regmap, SM5714_CHGCNTL4,
++					 SM5714_CHGCNTL4_BATREG,
++					 FIELD_PREP(SM5714_CHGCNTL4_BATREG, batreg));
++	if (ret)
++		return ret;
++
++	/*
++	 * The input: the cable's, a USB port's at most asleep (nobody follows
++	 * the cable then) or without AICL; once cable_limits goes off, the
++	 * bootloader's again. Never touched while it has never been raised.
++	 */
++	if (by_cable) {
++		int ua = sm5714_cables[chg->cable].input_ua;
++
++		if (chg->sleeping || !(cntl1 & SM5714_CNTL1_AICLEN))
++			ua = min(ua, sm5714_cables[SM5714_CABLE_NONE].input_ua);
++		ret = sm5714_charger_set_input(chg, sm5714_input_limit_reg(ua));
++		if (ret)
++			return ret;
++		chg->input_by_cable = true;
++	} else if (chg->input_by_cable) {
++		ret = sm5714_charger_set_input(chg, FIELD_GET(SM5714_VBUSCNTL_LIMIT,
++							      chg->boot_vbus));
++		if (ret)
++			return ret;
++		chg->input_by_cable = false;
++	}
++
++	if (cntl1 & SM5714_CNTL1_ENQ4FET) {
++		/* charging: does the loop run with what is set now? */
++		if (READ_ONCE(restart_charging) && lim->charge && chg->vbus &&
++		    (chg->loop_current != (int)cur ||
++		     chg->loop_batreg != (int)batreg))
++			return sm5714_charger_restart(chg);
++		return 0;
++	}
++	if (!lim->charge)
++		return 0;
++	if (!take_over) {
++		if (!chg->fet_off_by_us)
++			return 0;
++	} else {
++		if (chg->fet_chip_off)
++			return 0;
++		ret = sm5714_read_status(chg, st);
++		if (ret)
++			return ret;
++		if (sm5714_chip_stop_why(st))
++			return 0;
++		/*
++		 * on with the cable's currents (not a 500 mA guess) and
++		 * the battery's temperature band
++		 */
++		if (!sm5714_charger_cable_settled(chg) ||
++		    !sm5714_charger_band_known(chg)) {
++			chg->fet_pending = true;
++			return 0;
++		}
++	}
++
++	from_boot = !chg->fet_off_by_us && !chg->took_over &&
++		    !(chg->boot_cntl1 & SM5714_CNTL1_ENQ4FET);
++	ret = sm5714_charger_fet_on(chg);
++	if (ret)
++		return ret;
++	if (from_boot) {
++		chg->took_over = true;
++		dev_info(chg->dev, "the bootloader left charging off: on now (%s, %d mA, %d mV)\n",
++			 sm5714_cables[chg->cable].name,
++			 sm5714_charge_current_ua(cur) / 1000,
++			 sm5714_regulation_uv(batreg) / 1000);
++	} else if (!chg->fet_off_by_us) {
++		dev_info(chg->dev, "charging on again (%s, %d mA, %d mV)\n",
++			 sm5714_cables[chg->cable].name,
++			 sm5714_charge_current_ua(cur) / 1000,
++			 sm5714_regulation_uv(batreg) / 1000);
++	}
++	chg->fet_off_by_us = false;
++
++	return 0;
++}
++
++static int sm5714_charger_apply(struct sm5714_charger *chg,
++				const struct sm5714_limits *lim)
++{
++	return sm5714_charger_apply_below(chg, lim, READ_ONCE(cable_limits),
++					  true);
++}
++
++/* the input limit is above the bootloader's and what any cable may take */
++static bool sm5714_input_raised(struct sm5714_charger *chg)
++{
++	unsigned int reg;
++
++	if (regmap_read(chg->regmap, SM5714_VBUSCNTL, &reg))
++		return chg->input_by_cable;
++	return sm5714_input_limit_ua(reg) >
++	       max(sm5714_cables[SM5714_CABLE_NONE].input_ua,
++		   sm5714_input_limit_ua(chg->boot_vbus));
++}
++
++static enum sm5714_cable sm5714_cable_of(unsigned int dev1)
++{
++	/* the lowest class any bit names */
++	if (dev1 & (SM5714_MUIC_DEV1_SDP | SM5714_MUIC_DEV1_DCD_OUT_SDP))
++		return SM5714_CABLE_SDP;
++	if (dev1 & SM5714_MUIC_DEV1_CDP)
++		return SM5714_CABLE_CDP;
++	if (dev1 & SM5714_MUIC_DEV1_CHARGERS)
++		return SM5714_CABLE_DCP;
++	return SM5714_CABLE_UNKNOWN;
++}
++
++/*
++ * The cable, from VBUS and the USB switch's detection: none without VBUS;
++ * not detected until VBUS has been there for a while (the result of the
++ * cable before may still stand until the detection is done). True when it
++ * changed.
++ */
++static bool sm5714_charger_follow_cable(struct sm5714_charger *chg,
++					unsigned int st1)
++{
++	bool vbus = st1 & SM5714_STATUS1_VBUS_OK;
++	enum sm5714_cable cable = SM5714_CABLE_NONE;
++	ktime_t now = ktime_get_boottime();
++	int raw = -1;
++
++	if (vbus && !chg->vbus) {
++		chg->vbus_since = now;
++		/* the loop started with VBUS, with what was set before it */
++		sm5714_charger_loop_started(chg);
++	}
++	chg->vbus = vbus;
++
++	if (vbus) {
++		cable = SM5714_CABLE_UNKNOWN;
++		if (chg->muic)
++			raw = i2c_smbus_read_byte_data(chg->muic,
++						       SM5714_MUIC_DEVICETYPE1);
++		if (raw >= 0 && ktime_ms_delta(now, chg->vbus_since) >=
++				SM5714_CABLE_SETTLE_MS)
++			cable = sm5714_cable_of(raw);
++	}
++	chg->cable_raw = raw;
++	if (cable == chg->cable)
++		return false;
++
++	if (cable == SM5714_CABLE_NONE)
++		dev_info(chg->dev, "the cable is out\n");
++	else
++		dev_info(chg->dev, "cable: %s (%02x)%s\n", sm5714_cables[cable].name,
++			 raw & 0xff, READ_ONCE(cable_limits) ? "" :
++			 ", cable_limits off: the bootloader's limits");
++	WRITE_ONCE(chg->cable, cable);
++	chg->cable_since = now;
++	chg->cable_logged = false;
++
++	return true;
++}
++
++/*
++ * What holds the charge back now, by the charger's own status: its input
++ * limit, AICL (the source's voltage), its temperature, the regulation
++ * voltage; the input and charging current as set, raw too
++ */
++static int sm5714_charger_loops(struct sm5714_charger *chg, char *buf,
++				size_t len)
++{
++	unsigned int vbus, cur;
++	u8 st[SM5714_NUM_INT];
++	int ret;
++
++	ret = sm5714_read_status(chg, st);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_VBUSCNTL, &vbus);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_CHGCNTL2, &cur);
++	if (ret)
++		return ret;
++
++	scnprintf(buf, len,
++		  "input %d mA (%02x), charging %d mA (%02x); at the input limit %d, AICL %d, chip temperature %d, CV %d, FET fully on %d, charging %d, top-off %d; STATUS1-5 %*ph",
++		  sm5714_input_limit_ua(vbus) / 1000, vbus,
++		  sm5714_charge_current_ua(cur) / 1000, cur,
++		  !!(st[0] & SM5714_STATUS1_VBUS_LIMIT),
++		  !!(st[1] & SM5714_STATUS2_AICL),
++		  !!(st[2] & SM5714_STATUS3_THEMREG),
++		  !!(st[3] & SM5714_STATUS4_CVMODE),
++		  !!(st[1] & SM5714_STATUS2_Q4FULLON),
++		  !!(st[1] & SM5714_STATUS2_CHARGING),
++		  !!(st[1] & SM5714_STATUS2_TOPOFF),
++		  SM5714_NUM_INT, st);
++
++	return 0;
++}
++
++#define SM5714_LOOPS_LEN		256
++/* a cable this long before the charger's state is logged once */
++#define SM5714_CABLE_LOG_MS		10000
++
++/* once a cable has settled: what the charger does with it, in the log */
++static void sm5714_charger_log_settled(struct sm5714_charger *chg)
++{
++	char buf[SM5714_LOOPS_LEN];
++	struct sm5714_battery bat;
++
++	if (chg->cable_logged || chg->cable < SM5714_CABLE_SDP ||
++	    ktime_ms_delta(ktime_get_boottime(), chg->cable_since) <
++	    SM5714_CABLE_LOG_MS)
++		return;
++	chg->cable_logged = true;
++
++	if (sm5714_charger_loops(chg, buf, sizeof(buf)))
++		return;
++	sm5714_read_battery(chg, &bat, true);
++	dev_info(chg->dev, "%s: %s; battery %d mA\n",
++		 sm5714_cables[chg->cable].name, buf,
++		 bat.has_current ? bat.current_ua / 1000 : 0);
++}
++
++/* the limits as they stand, into the charger */
++static int sm5714_charger_set_limits(struct sm5714_charger *chg)
++{
++	struct sm5714_limits lim;
++
++	sm5714_charger_limits(chg, &lim);
++	return sm5714_charger_apply(chg, &lim);
++}
++
++/* look at the cable again: soon while it settles, or while the input is raised */
++static void sm5714_charger_watch_cable(struct sm5714_charger *chg)
++{
++	s64 left = SM5714_CABLE_SETTLE_MS -
++		   ktime_ms_delta(ktime_get_boottime(), chg->vbus_since);
++
++	if (chg->vbus && left >= 0)
++		mod_delayed_work(system_freezable_wq, &chg->cable_work,
++				 msecs_to_jiffies(left) + 1);
++	else if (sm5714_input_raised(chg) ||
++		 /* without the interrupt: a result that comes late */
++		 (chg->vbus && !chg->irq_ok && chg->cable == SM5714_CABLE_UNKNOWN))
++		queue_delayed_work(system_freezable_wq, &chg->cable_work,
++				   SM5714_CABLE_POLL);
++}
++
++/* the cable alone (chg->lock held): what follows from a change goes in at once */
++static void sm5714_charger_check_cable(struct sm5714_charger *chg)
++{
++	unsigned int st1;
++	int ret;
++
++	if (chg->wdt_testing || regmap_read(chg->regmap, SM5714_STATUS1, &st1))
++		return;
++	if (sm5714_charger_follow_cable(chg, st1) || chg->fet_pending ||
++	    READ_ONCE(cable_limits) != chg->input_by_cable) {
++		ret = sm5714_charger_set_limits(chg);
++		if (ret)
++			dev_err_ratelimited(chg->dev, "cannot set the limits (%d)\n",
++					    ret);
++		power_supply_changed(chg->psy);
++	}
++	sm5714_charger_log_settled(chg);
++	sm5714_charger_watch_cable(chg);
++}
++
++static void sm5714_charger_cable_work(struct work_struct *work)
++{
++	struct sm5714_charger *chg = container_of(work, struct sm5714_charger,
++						  cable_work.work);
++
++	guard(mutex)(&chg->lock);
++	sm5714_charger_check_cable(chg);
++}
++
++#define SM5714_WHY_LEN			128
++
++/* the charger's side, when its FET is off: why (this driver's reason first) */
++static void sm5714_charger_fet_why(struct sm5714_charger *chg,
++				   unsigned int cntl1, char *buf, size_t len)
++{
++	const char *stop = sm5714_charger_stop_why(chg);
++	u8 st[SM5714_NUM_INT];
++
++	if (cntl1 & SM5714_CNTL1_ENQ4FET)
++		scnprintf(buf, len, "on");
++	else if (stop)
++		scnprintf(buf, len, "off: %s", stop);
++	else if (sm5714_read_status(chg, st))
++		scnprintf(buf, len, "off: ?");
++	else
++		sm5714_charger_off_why(chg, st, buf, len);
++}
++
++static void sm5714_charger_report(struct sm5714_charger *chg, const char *why)
++{
++	unsigned int cntl1 = 0, cur = 0, batreg = 0, vbus = 0;
++	char fet[SM5714_WHY_LEN];
++
++	regmap_read(chg->regmap, SM5714_CNTL1, &cntl1);
++	regmap_read(chg->regmap, SM5714_CHGCNTL2, &cur);
++	regmap_read(chg->regmap, SM5714_CHGCNTL4, &batreg);
++	regmap_read(chg->regmap, SM5714_VBUSCNTL, &vbus);
++	sm5714_charger_fet_why(chg, cntl1, fet, sizeof(fet));
++	dev_info(chg->dev, "%s: charging %s (%d mA, %d mV; input %d mA)\n", why,
++		 fet, sm5714_charge_current_ua(cur) / 1000,
++		 sm5714_regulation_uv(batreg) / 1000,
++		 sm5714_input_limit_ua(vbus) / 1000);
++}
++
++static void sm5714_charger_follow_temp(struct sm5714_charger *chg,
++				       const struct sm5714_battery *bat)
++{
++	enum sm5714_band band;
++
++	if (!bat->has_temp) {
++		/* no gauge (yet): a minute's patience, then as if warm */
++		if (chg->temp_missing < SM5714_TEMP_PATIENCE &&
++		    ++chg->temp_missing == SM5714_TEMP_PATIENCE)
++			dev_warn(chg->dev,
++				 "no battery temperature for a minute (%d): the warm band's limits\n",
++				 bat->temp_ret);
++		if (chg->temp_missing >= SM5714_TEMP_PATIENCE)
++			chg->band = SM5714_BAND_UNKNOWN;
++		return;
++	}
++	chg->temp_missing = 0;
++	chg->temp_seen = true;
++
++	band = sm5714_next_band(chg->band, bat->temp);
++	if (band != chg->band)
++		dev_info(chg->dev, "battery at %d.%d C: %s band\n",
++			 bat->temp / 10, abs(bat->temp % 10),
++			 sm5714_bands[band].name);
++	chg->band = band;
++}
++
++static void sm5714_charger_follow_voltage(struct sm5714_charger *chg,
++					  const struct sm5714_battery *bat)
++{
++	if (!bat->has_vbat)
++		return;
++
++	if (!chg->ovp) {
++		if (bat->vbat_uv <= SM5714_OVP_ENTER_UV) {
++			chg->ovp_count = 0;
++			return;
++		}
++		if (++chg->ovp_count < SM5714_OVP_POLLS)
++			return;
++		chg->ovp = true;
++		dev_warn(chg->dev, "battery at %d mV: overvoltage, no charging\n",
++			 bat->vbat_uv / 1000);
++	} else if (bat->vbat_uv < SM5714_OVP_LEAVE_UV) {
++		chg->ovp = false;
++		chg->ovp_count = 0;
++		dev_info(chg->dev, "battery at %d mV: overvoltage over\n",
++			 bat->vbat_uv / 1000);
++	}
++}
++
++static void sm5714_charger_timer_reset(struct sm5714_charger *chg)
++{
++	chg->timer_used = 0;
++	chg->timer_last_ua = 0;
++}
++
++static void sm5714_charger_follow_limit(struct sm5714_charger *chg,
++					const struct sm5714_battery *bat)
++{
++	int resume;
++
++	if (!bat->has_limits) {
++		/* no battery to ask: the charger's own end of charge */
++		chg->limit_end = 100;
++		chg->limit_hold = false;
++		return;
++	}
++	chg->limit_end = bat->end;
++	if (!bat->has_capacity)
++		return;
++
++	resume = bat->start > 0 && bat->start < bat->end ? bat->start :
++		 max(bat->end - SM5714_LIMIT_HYSTERESIS, 0);
++	if (!chg->limit_hold && bat->end < 100 && bat->capacity >= bat->end) {
++		chg->limit_hold = true;
++		/* a charge that ended: the next one has its full time */
++		sm5714_charger_timer_reset(chg);
++		dev_info(chg->dev, "battery at %d %%: the charge limit (%d %%) holds\n",
++			 bat->capacity, bat->end);
++	} else if (chg->limit_hold &&
++		   (bat->end >= 100 || bat->capacity < resume)) {
++		chg->limit_hold = false;
++		dev_info(chg->dev, "battery at %d %%: charging up to %d %% again\n",
++			 bat->capacity, bat->end);
++	}
++}
++
++/*
++ * The safety timer: the charge that went in while the charger charges
++ * (boottime, so time asleep counts too), by the gauge's current between
++ * 500 mA and the set current; the set current without a reading. A
++ * charge the input or the chip's own regulation holds back keeps its
++ * time; a gauge that reads too little still ends a charge within 15 h.
++ * It ends when the battery is full, at the charge limit, and when the
++ * cable is out; once over 3/2 of the battery's capacity it stops charging
++ * until the cable is out.
++ */
++static void sm5714_charger_follow_time(struct sm5714_charger *chg,
++				       unsigned int st1, unsigned int st2,
++				       const struct sm5714_battery *bat)
++{
++	bool charging = (st2 & SM5714_STATUS2_CHARGING) &&
++			!(st2 & SM5714_STATUS2_TOPOFF);
++	ktime_t now = ktime_get_boottime();
++	s64 dt_ms = max(ktime_ms_delta(now, chg->timer_last), 0LL);
++	unsigned int reg;
++	u64 budget;
++	int ua = 0;
++
++	chg->timer_last = now;
++
++	if (!(st1 & SM5714_STATUS1_VBUS_OK)) {
++		if (chg->timer_expired)
++			dev_info(chg->dev, "the cable is out: the safety timer starts again\n");
++		chg->timer_expired = false;
++		sm5714_charger_timer_reset(chg);
++		return;
++	}
++	if (st2 & SM5714_STATUS2_TOPOFF) {
++		sm5714_charger_timer_reset(chg);
++		return;
++	}
++
++	if (charging && !regmap_read(chg->regmap, SM5714_CHGCNTL2, &reg))
++		ua = sm5714_charge_current_ua(reg);
++	if (ua && bat->has_current)
++		ua = clamp(bat->current_ua, min(SM5714_TIMER_MIN_UA, ua), ua);
++	if (charging && chg->timer_last_ua)
++		chg->timer_used += div_u64((u64)max(ua, chg->timer_last_ua) *
++					   dt_ms, 1000);
++	chg->timer_last_ua = ua;
++
++	budget = div_u64((u64)bat->full_uah * 3600 * SM5714_TIMER_NUM,
++			 SM5714_TIMER_DEN);
++	if (!chg->timer_expired && chg->timer_used >= budget) {
++		chg->timer_expired = true;
++		dev_warn(chg->dev,
++			 "charged for too long (%llu mAh): no charging until the cable is out\n",
++			 div_u64(chg->timer_used, 3600 * 1000));
++	}
++}
++
++/*
++ * The chip has one interrupt line for its charger, fuel gauge and USB
++ * switch. The bootloader leaves the charger's interrupts unmasked and
++ * pending, which holds the line. All masked and cleared (the USB
++ * switch's too), the line is the fuel gauge's until this driver has its
++ * own handler on it; then the cable's interrupts open.
++ */
++static void sm5714_charger_quiet_irqs(struct sm5714_charger *chg)
++{
++	unsigned int val;
++	int i;
++
++	for (i = 0; i < SM5714_NUM_INT; i++)
++		regmap_write(chg->regmap, SM5714_INTMSK1 + i, 0xff);
++	for (i = 0; i < SM5714_NUM_INT; i++)
++		regmap_read(chg->regmap, SM5714_INT1 + i, &val);
++
++	if (chg->muic) {
++		i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_INTMASK1, 0xff);
++		i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_INTMASK2, 0xff);
++		i2c_smbus_read_byte_data(chg->muic, SM5714_MUIC_INT1);
++		i2c_smbus_read_byte_data(chg->muic, SM5714_MUIC_INT2);
++	}
++
++	if (!regmap_read(chg->regmap, SM5714_INT_SOURCE, &val) && val)
++		dev_dbg(chg->dev, "interrupts still pending: %02x\n", val);
++}
++
++static void sm5714_charger_mask_irqs(void *data)
++{
++	struct sm5714_charger *chg = data;
++
++	regmap_write(chg->regmap, SM5714_INTMSK1, 0xff);
++	i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_INTMASK1, 0xff);
++}
++
++/*
++ * The line, shared with the fuel gauge (whose handler may have cleared
++ * the flags first): this driver's flags cleared, then VBUS and the cable
++ * looked at. A cable out takes the input limit down here and now.
++ */
++static irqreturn_t sm5714_charger_irq(int irq, void *data)
++{
++	struct sm5714_charger *chg = data;
++	unsigned int int1 = 0;
++	int muic1;
++
++	regmap_read(chg->regmap, SM5714_INT1, &int1);
++	muic1 = i2c_smbus_read_byte_data(chg->muic, SM5714_MUIC_INT1);
++	if (muic1 < 0)
++		muic1 = 0;
++
++	scoped_guard(mutex, &chg->lock) {
++		chg->irqs++;
++		sm5714_charger_check_cable(chg);
++	}
++	/* the battery's side of it, the status for user space */
++	mod_delayed_work(system_freezable_wq, &chg->poll, 0);
++
++	return (int1 & SM5714_INT1_OPEN) || (muic1 & SM5714_MUIC_INT1_OPEN) ?
++	       IRQ_HANDLED : IRQ_NONE;
++}
++
++static void sm5714_charger_request_irq(struct sm5714_charger *chg, int irq)
++{
++	int ret;
++
++	if (irq <= 0 || !chg->muic) {
++		dev_info(chg->dev, "no interrupt: the cable is looked at every second\n");
++		return;
++	}
++	ret = devm_request_threaded_irq(chg->dev, irq, NULL, sm5714_charger_irq,
++					IRQF_SHARED | IRQF_ONESHOT |
++					irq_get_trigger_type(irq),
++					dev_name(chg->dev), chg);
++	if (ret) {
++		dev_warn(chg->dev, "no interrupt (%d): the cable is looked at every second\n",
++			 ret);
++		return;
++	}
++	if (devm_add_action_or_reset(chg->dev, sm5714_charger_mask_irqs, chg))
++		return;
++	regmap_write(chg->regmap, SM5714_INTMSK1, 0xff & ~SM5714_INT1_OPEN);
++	i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_INTMASK1,
++				  0xff & ~SM5714_MUIC_INT1_OPEN);
++	chg->irq_ok = true;
++}
++
++/* the battery, the limits that follow, into the charger */
++static void sm5714_charger_supervise(struct sm5714_charger *chg)
++{
++	enum sm5714_band band = chg->band;
++	bool ovp = chg->ovp, expired = chg->timer_expired;
++	bool hold = chg->limit_hold;
++	int end = chg->limit_end;
++	struct sm5714_battery bat;
++	struct sm5714_limits lim;
++	unsigned int st1, st2;
++	bool cable_changed;
++	int health, ret;
++
++	if (regmap_read(chg->regmap, SM5714_STATUS1, &st1) ||
++	    regmap_read(chg->regmap, SM5714_STATUS2, &st2))
++		return;
++
++	cable_changed = sm5714_charger_follow_cable(chg, st1);
++	sm5714_read_battery(chg, &bat, true);
++	/*
++	 * The shared line once the gauge is there: its driver has masked and
++	 * cleared its own interrupts by then, so nothing holds the line that
++	 * this driver's handler could not clear
++	 */
++	if (bat.found && !chg->irq_tried) {
++		chg->irq_tried = true;
++		sm5714_charger_request_irq(chg, chg->irq);
++	}
++	sm5714_charger_follow_temp(chg, &bat);
++	sm5714_charger_follow_voltage(chg, &bat);
++	sm5714_charger_follow_limit(chg, &bat);
++	sm5714_charger_follow_time(chg, st1, st2, &bat);
++
++	if ((st2 & SM5714_STATUS2_WDT_EXPIRED) && !chg->wdt_expired_warned) {
++		dev_warn(chg->dev, "the charger's watchdog has expired\n");
++		chg->wdt_expired_warned = true;
++	}
++
++	sm5714_charger_limits(chg, &lim);
++	ret = sm5714_charger_apply(chg, &lim);
++	if (ret)
++		dev_err_ratelimited(chg->dev, "cannot set the limits (%d)\n", ret);
++
++	if (band != chg->band || ovp != chg->ovp ||
++	    expired != chg->timer_expired || hold != chg->limit_hold ||
++	    end != chg->limit_end || cable_changed)
++		sm5714_charger_report(chg, sm5714_bands[chg->band].name);
++
++	sm5714_charger_log_settled(chg);
++	sm5714_charger_watch_cable(chg);
++
++	health = sm5714_charger_health(chg);
++	if (health != chg->health || cable_changed) {
++		WRITE_ONCE(chg->health, health);
++		power_supply_changed(chg->psy);
++	}
++}
++
++/* a cable in or out, charging started or done: tell the battery and user space */
++static void sm5714_charger_poll(struct work_struct *work)
++{
++	struct sm5714_charger *chg = container_of(work, struct sm5714_charger,
++						  poll.work);
++	unsigned int st1, st2;
++
++	mutex_lock(&chg->lock);
++	if (!chg->wdt_testing)
++		sm5714_charger_supervise(chg);
++	mutex_unlock(&chg->lock);
++
++	if (!regmap_read(chg->regmap, SM5714_STATUS1, &st1) &&
++	    !regmap_read(chg->regmap, SM5714_STATUS2, &st2) &&
++	    (st1 != chg->last_status1 || st2 != chg->last_status2)) {
++		chg->last_status1 = st1;
++		chg->last_status2 = st2;
++		power_supply_changed(chg->psy);
++	}
++
++	queue_delayed_work(system_freezable_wq, &chg->poll, SM5714_POLL);
++}
++
++/*
++ * The watchdog's measurement (debugfs): what does the charger do when its
++ * watchdog expires? It is armed once with the given time and never kicked;
++ * every second the charger's state is compared with the one before and
++ * the changes logged, until 5 s after the expiry (or 15 s after it should
++ * have come). Then everything goes back as it was. A setting above the
++ * one before ends it at once. The poll leaves the charger alone meanwhile,
++ * and the phone does not go to sleep.
++ */
++static void sm5714_wdt_log_battery(struct sm5714_charger *chg)
++{
++	struct sm5714_battery bat;
++
++	sm5714_read_battery(chg, &bat, true);
++	if (bat.has_current && bat.has_vbat)
++		dev_info(chg->dev, "watchdog test: +%u s: battery %d mA, %d mV\n",
++			 chg->wdt.elapsed, bat.current_ua / 1000,
++			 bat.vbat_uv / 1000);
++}
++
++static void sm5714_wdt_test_finish(struct sm5714_charger *chg, const char *why)
++{
++	struct sm5714_wdt_test *t = &chg->wdt;
++	unsigned int wdtcntl = t->before[7], cntl1 = t->before[2], now;
++	size_t i;
++
++	/* the watchdog off, its expiry cleared, its time as before */
++	regmap_write(chg->regmap, SM5714_WDTCNTL,
++		     (wdtcntl & ~SM5714_WDTCNTL_EN) | SM5714_WDTCNTL_CLEAR);
++	regmap_write(chg->regmap, SM5714_WDTCNTL, wdtcntl);
++	/* the mode, the limits: as before (never above the bootloader's) */
++	for (i = 3; i <= 6; i++)
++		if (!regmap_read(chg->regmap, sm5714_wdt_regs[i], &now) &&
++		    now != t->before[i])
++			regmap_write(chg->regmap, sm5714_wdt_regs[i], t->before[i]);
++	if (!regmap_read(chg->regmap, SM5714_CNTL1, &now) && now != cntl1) {
++		regmap_write(chg->regmap, SM5714_CNTL1,
++			     cntl1 & ~SM5714_CNTL1_ENQ4FET);
++		if (cntl1 & SM5714_CNTL1_ENQ4FET)
++			sm5714_charger_fet_on(chg);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(sm5714_wdt_regs); i++)
++		if (regmap_read(chg->regmap, sm5714_wdt_regs[i], &t->last[i]))
++			t->last[i] = 0xff;
++	dev_info(chg->dev,
++		 "watchdog test: %s; %s; restored: STATUS1 %02x STATUS2 %02x CNTL1 %02x CNTL2 %02x VBUSCNTL %02x CHGCNTL2 %02x CHGCNTL4 %02x WDTCNTL %02x\n",
++		 why, t->expired_at < 0 ? "no expiry seen" : "expired",
++		 t->last[0], t->last[1], t->last[2], t->last[3], t->last[4],
++		 t->last[5], t->last[6], t->last[7]);
++	chg->wdt_testing = false;
++	mod_delayed_work(system_freezable_wq, &chg->poll, 0);
++}
++
++static void sm5714_wdt_test_work(struct work_struct *work)
++{
++	struct sm5714_charger *chg = container_of(work, struct sm5714_charger,
++						  wdt_work.work);
++	struct sm5714_wdt_test *t = &chg->wdt;
++	unsigned int now[ARRAY_SIZE(sm5714_wdt_regs)];
++	const char *stop = NULL;
++	size_t i;
++
++	mutex_lock(&chg->lock);
++	if (!chg->wdt_testing)
++		goto out;
++	t->elapsed++;
++
++	for (i = 0; i < ARRAY_SIZE(sm5714_wdt_regs); i++) {
++		if (regmap_read(chg->regmap, sm5714_wdt_regs[i], &now[i])) {
++			stop = "cannot read the charger";
++			goto finish;
++		}
++		if (now[i] != t->last[i])
++			dev_info(chg->dev, "watchdog test: +%u s: %02x: %02x -> %02x\n",
++				 t->elapsed, sm5714_wdt_regs[i], t->last[i],
++				 now[i]);
++		t->last[i] = now[i];
++	}
++
++	if (FIELD_GET(SM5714_VBUSCNTL_LIMIT, now[4]) >
++	    FIELD_GET(SM5714_VBUSCNTL_LIMIT, t->before[4]) ||
++	    now[5] > t->before[5] ||
++	    FIELD_GET(SM5714_CHGCNTL4_BATREG, now[6]) >
++	    FIELD_GET(SM5714_CHGCNTL4_BATREG, t->before[6])) {
++		stop = "a limit above the one before: stopped";
++		goto finish;
++	}
++
++	if ((now[1] & SM5714_STATUS2_WDT_EXPIRED) && t->expired_at < 0) {
++		t->expired_at = t->elapsed;
++		dev_info(chg->dev, "watchdog test: +%u s: expired\n", t->elapsed);
++		sm5714_wdt_log_battery(chg);
++	} else if (!(t->elapsed % 5)) {
++		sm5714_wdt_log_battery(chg);
++	}
++
++	if (t->expired_at >= 0 && t->elapsed >= t->expired_at + 5)
++		stop = "done";
++	else if (t->elapsed >= t->timeout + 15)
++		stop = "timed out";
++	if (!stop) {
++		schedule_delayed_work(&chg->wdt_work, HZ);
++		goto out;
++	}
++
++finish:
++	sm5714_wdt_test_finish(chg, stop);
++out:
++	mutex_unlock(&chg->lock);
++}
++
++static int sm5714_wdt_test_start(struct sm5714_charger *chg, unsigned int s)
++{
++	struct sm5714_wdt_test *t = &chg->wdt;
++	unsigned int sel;
++	size_t i;
++	int ret;
++
++	switch (s) {
++	case 30:
++	case 60:
++	case 90:
++	case 120:
++		sel = s / 30 - 1;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	guard(mutex)(&chg->lock);
++	if (chg->wdt_testing)
++		return -EBUSY;
++	for (i = 0; i < ARRAY_SIZE(sm5714_wdt_regs); i++) {
++		ret = regmap_read(chg->regmap, sm5714_wdt_regs[i], &t->before[i]);
++		if (ret)
++			return ret;
++		t->last[i] = t->before[i];
++	}
++	if (t->before[7] & SM5714_WDTCNTL_EN)
++		return -EBUSY;
++	t->timeout = s;
++	t->elapsed = 0;
++	t->expired_at = -1;
++
++	dev_info(chg->dev,
++		 "watchdog test: %u s; before: STATUS1 %02x STATUS2 %02x CNTL1 %02x CNTL2 %02x VBUSCNTL %02x CHGCNTL2 %02x CHGCNTL4 %02x WDTCNTL %02x\n",
++		 s, t->before[0], t->before[1], t->before[2], t->before[3],
++		 t->before[4], t->before[5], t->before[6], t->before[7]);
++	sm5714_wdt_log_battery(chg);
++
++	/* the time first, then on; never kicked */
++	ret = regmap_update_bits(chg->regmap, SM5714_WDTCNTL,
++				 SM5714_WDTCNTL_TIMER,
++				 FIELD_PREP(SM5714_WDTCNTL_TIMER, sel));
++	if (!ret)
++		ret = regmap_set_bits(chg->regmap, SM5714_WDTCNTL,
++				      SM5714_WDTCNTL_EN);
++	if (ret) {
++		regmap_write(chg->regmap, SM5714_WDTCNTL, t->before[7]);
++		return ret;
++	}
++	chg->wdt_testing = true;
++	schedule_delayed_work(&chg->wdt_work, HZ);
++
++	return 0;
++}
++
++static void sm5714_charger_stop(void *data)
++{
++	struct sm5714_charger *chg = data;
++
++	cancel_delayed_work_sync(&chg->poll);
++	cancel_delayed_work_sync(&chg->cable_work);
++	cancel_delayed_work_sync(&chg->wdt_work);
++	mutex_lock(&chg->lock);
++	if (chg->wdt_testing)
++		sm5714_wdt_test_finish(chg, "the driver goes away");
++	mutex_unlock(&chg->lock);
++	cancel_delayed_work_sync(&chg->poll);
++	cancel_delayed_work_sync(&chg->cable_work);
++}
++
++/* the driver goes away: the bootloader's settings again */
++static void sm5714_charger_restore(void *data)
++{
++	struct sm5714_charger *chg = data;
++	struct sm5714_limits lim = { .charge = true };
++
++	mutex_lock(&chg->lock);
++	if (sm5714_charger_apply_below(chg, &lim, false, false))
++		dev_err(chg->dev, "cannot restore the charger's settings\n");
++	mutex_unlock(&chg->lock);
++}
++
++/*
++ * Asleep, the poll does not run (and nothing would wake the phone for
++ * it): the limits for the sleep go in now, cable or not, as one may come
++ * while the phone sleeps. Charging goes on only if the battery is well
++ * inside the normal band now; the input is a USB port's at most. Back
++ * awake, the poll sets the limits again.
++ */
++static int sm5714_charger_suspend(struct device *dev)
++{
++	struct sm5714_charger *chg = dev_get_drvdata(dev);
++	struct sm5714_battery bat;
++	struct sm5714_limits lim;
++	int ret;
++
++	guard(mutex)(&chg->lock);
++	if (chg->wdt_testing)
++		return -EBUSY;
++
++	sm5714_read_battery(chg, &bat, false);
++	chg->sleeping = true;
++	chg->sleep_ok = bat.has_temp && chg->band == SM5714_BAND_NORMAL &&
++			bat.temp >= SM5714_SLEEP_TEMP_MIN &&
++			bat.temp <= SM5714_SLEEP_TEMP_MAX;
++	sm5714_charger_limits(chg, &lim);
++	ret = sm5714_charger_apply(chg, &lim);
++	if (ret)
++		dev_err(dev, "cannot set the limits for the sleep (%d)\n", ret);
++	else
++		sm5714_charger_report(chg, "asleep");
++
++	return 0;
++}
++
++static int sm5714_charger_resume(struct device *dev)
++{
++	struct sm5714_charger *chg = dev_get_drvdata(dev);
++
++	mutex_lock(&chg->lock);
++	chg->sleeping = false;
++	mutex_unlock(&chg->lock);
++	mod_delayed_work(system_freezable_wq, &chg->poll, 0);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sm5714_charger_pm, sm5714_charger_suspend,
++				sm5714_charger_resume);
++
++/* signed values through the u64 of debugfs attributes */
++static int sm5714_override_get(void *data, u64 *val)
++{
++	struct sm5714_charger *chg = data;
++
++	*val = (s64)READ_ONCE(chg->override_temp);
++	return 0;
++}
++
++static int sm5714_override_set(void *data, u64 val)
++{
++	struct sm5714_charger *chg = data;
++	s64 temp = (s64)val;
++
++	if (temp < -1000 || temp > 1500)
++		return -EINVAL;
++	WRITE_ONCE(chg->override_temp, temp);
++	mod_delayed_work(system_freezable_wq, &chg->poll, 0);
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(sm5714_override_fops, sm5714_override_get,
++				sm5714_override_set, "%lld\n");
++
++static int sm5714_vbat_get(void *data, u64 *val)
++{
++	struct sm5714_charger *chg = data;
++
++	*val = READ_ONCE(chg->override_vbat);
++	return 0;
++}
++
++static int sm5714_vbat_set(void *data, u64 val)
++{
++	struct sm5714_charger *chg = data;
++
++	if (val > 5000000)
++		return -EINVAL;
++	WRITE_ONCE(chg->override_vbat, val);
++	mod_delayed_work(system_freezable_wq, &chg->poll, 0);
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(sm5714_vbat_fops, sm5714_vbat_get, sm5714_vbat_set,
++			 "%llu\n");
++
++/* the safety timer's count, in mAh at the set current: to try it out */
++static int sm5714_timer_get(void *data, u64 *val)
++{
++	struct sm5714_charger *chg = data;
++
++	guard(mutex)(&chg->lock);
++	*val = div_u64(chg->timer_used, 3600 * 1000);
++	return 0;
++}
++
++static int sm5714_timer_set(void *data, u64 val)
++{
++	struct sm5714_charger *chg = data;
++
++	if (val > 100000)
++		return -EINVAL;
++	scoped_guard(mutex, &chg->lock)
++		chg->timer_used = val * 3600 * 1000;
++	mod_delayed_work(system_freezable_wq, &chg->poll, 0);
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(sm5714_timer_fops, sm5714_timer_get, sm5714_timer_set,
++			 "%llu\n");
++
++static int sm5714_wdt_set(void *data, u64 val)
++{
++	return sm5714_wdt_test_start(data, val);
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(sm5714_wdt_fops, NULL, sm5714_wdt_set, "%llu\n");
++
++/* registers first..last, 16 to a line; "--" where a read fails */
++static void sm5714_dump(struct seq_file *s, const char *name,
++			struct sm5714_charger *chg, bool muic,
++			unsigned int first, unsigned int last)
++{
++	unsigned int reg, val;
++	int ret;
++
++	for (reg = first; reg <= last; reg++) {
++		if (reg == first || !(reg % 16))
++			seq_printf(s, "%s%s %02x:", reg == first ? "" : "\n",
++				   name, reg);
++		if (muic) {
++			ret = i2c_smbus_read_byte_data(chg->muic, reg);
++			val = ret;
++		} else {
++			ret = regmap_read(chg->regmap, reg, &val);
++		}
++		if (ret < 0)
++			seq_puts(s, " --");
++		else
++			seq_printf(s, " %02x", val & 0xff);
++	}
++	seq_putc(s, '\n');
++}
++
++/* the option bits, beside Samsung's */
++static void sm5714_show_options(struct seq_file *s, struct sm5714_charger *chg)
++{
++	struct i2c_client *client = to_i2c_client(chg->dev);
++	bool same = true;
++	unsigned int i;
++	int val;
++
++	seq_puts(s, "option bits ea ed e4 cb:");
++	for (i = 0; i < ARRAY_SIZE(sm5714_option_regs); i++) {
++		val = i2c_smbus_read_byte_data(client, sm5714_option_regs[i]);
++		if (val < 0) {
++			seq_puts(s, " --");
++			same = false;
++			continue;
++		}
++		seq_printf(s, " %02x", val);
++		same = same && val == sm5714_option_samsung[i];
++	}
++	seq_printf(s, " (Samsung's %*ph: %s)\n",
++		   (int)ARRAY_SIZE(sm5714_option_samsung), sm5714_option_samsung,
++		   same ? "same" : "differ");
++}
++
++/*
++ * Charging: what this driver decides, next to what the charger does (its
++ * battery FET as set, its own charging flags) and why it is off
++ */
++static void sm5714_show_charging(struct seq_file *s, struct sm5714_charger *chg)
++{
++	const char *stop = sm5714_charger_stop_why(chg);
++	char fet[SM5714_WHY_LEN];
++	u8 st[SM5714_NUM_INT];
++	unsigned int cntl1;
++
++	seq_printf(s, "the driver: charging %s%s%s\n", stop ? "off (" : "on",
++		   stop ?: "", stop ? ")" : "");
++	if (regmap_read(chg->regmap, SM5714_CNTL1, &cntl1) ||
++	    sm5714_read_status(chg, st)) {
++		seq_puts(s, "the charger: ? (cannot read it)\n");
++		return;
++	}
++	sm5714_charger_fet_why(chg, cntl1, fet, sizeof(fet));
++	seq_printf(s, "the charger: battery FET %s; ENQ4FET %d, charging %d, FET fully on %d, top-off %d, done %d\n",
++		   fet, !!(cntl1 & SM5714_CNTL1_ENQ4FET),
++		   !!(st[1] & SM5714_STATUS2_CHARGING),
++		   !!(st[1] & SM5714_STATUS2_Q4FULLON),
++		   !!(st[1] & SM5714_STATUS2_TOPOFF),
++		   !!(st[1] & SM5714_STATUS2_DONE));
++	seq_printf(s, "the bootloader left it: %s; taken over: %d\n",
++		   chg->boot_cntl1 & SM5714_CNTL1_ENQ4FET ? "on" : "off",
++		   chg->took_over);
++}
++
++static int sm5714_state_show(struct seq_file *s, void *unused)
++{
++	struct sm5714_charger *chg = s->private;
++	unsigned int cntl1, aicl, st2, pre;
++	char buf[SM5714_LOOPS_LEN];
++	struct sm5714_battery bat;
++	struct sm5714_limits lim;
++
++	guard(mutex)(&chg->lock);
++	sm5714_charger_limits(chg, &lim);
++	seq_printf(s, "band: %s\n", sm5714_bands[chg->band].name);
++	seq_printf(s, "overvoltage: %d\n", chg->ovp);
++	seq_printf(s, "charge limit: %d %%, holding: %d\n", chg->limit_end,
++		   chg->limit_hold);
++	seq_printf(s, "safety timer: %llu mAh, expired: %d\n",
++		   div_u64(chg->timer_used, 3600 * 1000), chg->timer_expired);
++	seq_printf(s, "asleep: %d, charging there: %d\n", chg->sleeping,
++		   chg->sleep_ok);
++	seq_printf(s, "below the ceiling: current %d mA, voltage %d mV (0: none)\n",
++		   lim.current_ua / 1000, lim.batreg_uv / 1000);
++	sm5714_show_charging(s, chg);
++	seq_printf(s, "watchdog test: %d\n", chg->wdt_testing);
++	seq_printf(s, "cable: %s, device type %02x, VBUS %d for %lld ms\n",
++		   sm5714_cables[chg->cable].name, chg->cable_raw & 0xff,
++		   chg->vbus, chg->vbus ?
++		   ktime_ms_delta(ktime_get_boottime(), chg->vbus_since) : 0);
++	seq_printf(s, "cable_limits: %d, input by the cable: %d, raised: %d\n",
++		   READ_ONCE(cable_limits), chg->input_by_cable,
++		   sm5714_input_raised(chg));
++	seq_printf(s, "interrupt: %d, events: %u, cable looked at every second: %d\n",
++		   chg->irq_ok, chg->irqs,
++		   delayed_work_pending(&chg->cable_work));
++	if (!regmap_read(chg->regmap, SM5714_CNTL1, &cntl1) &&
++	    !regmap_read(chg->regmap, SM5714_CHGCNTL11, &aicl) &&
++	    !regmap_read(chg->regmap, SM5714_STATUS2, &st2))
++		seq_printf(s, "AICL: %s at %d mV, holding the input back: %d\n",
++			   cntl1 & SM5714_CNTL1_AICLEN ? "on" : "off",
++			   4300 + 100 * (int)FIELD_GET(SM5714_CHGCNTL11_AICL_TH, aicl),
++			   !!(st2 & SM5714_STATUS2_AICL));
++	if (!sm5714_charger_loops(chg, buf, sizeof(buf)))
++		seq_printf(s, "charger: %s\n", buf);
++	seq_printf(s, "restart_charging: %d, restarts: %u, the loop started at ",
++		   READ_ONCE(restart_charging), chg->restarts);
++	if (chg->loop_current >= 0)
++		seq_printf(s, "%d mA, %d mV\n",
++			   sm5714_charge_current_ua(chg->loop_current) / 1000,
++			   sm5714_regulation_uv(chg->loop_batreg) / 1000);
++	else
++		seq_puts(s, "? (not seen)\n");
++	if (!regmap_read(chg->regmap, SM5714_CHGCNTL3, &pre))
++		seq_printf(s, "trickle current: %d mA (%02x)\n",
++			   sm5714_charge_current_ua(pre) / 1000, pre);
++	sm5714_show_options(s, chg);
++	sm5714_read_battery(chg, &bat, true);
++	if (bat.has_current && bat.has_vbat)
++		seq_printf(s, "battery: %d mA, %d mV\n", bat.current_ua / 1000,
++			   bat.vbat_uv / 1000);
++	sm5714_dump(s, "charger", chg, false, SM5714_DUMP1_FIRST,
++		    SM5714_DUMP1_LAST);
++	sm5714_dump(s, "charger", chg, false, SM5714_DUMP2_FIRST,
++		    SM5714_DUMP2_LAST);
++	if (chg->muic)
++		sm5714_dump(s, "USB switch", chg, true, SM5714_MUIC_DUMP_FIRST,
++			    SM5714_MUIC_DUMP_LAST);
++
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(sm5714_state);
++
++static void sm5714_charger_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++/*
++ * For tests, in debugfs/<i2c device>/:
++ * - battery_temp_override 1: battery_temp (0.1 C) instead of the gauge's;
++ * - battery_voltage_override 1: battery_voltage (uV) instead of the gauge's;
++ * - safety_timer: the safety timer's count (mAh at the set current);
++ * - watchdog_test: 30, 60, 90 or 120 measures the watchdog's expiry;
++ * - state: what the driver does, the cable, AICL, what holds the charge
++ *   back, the battery's current; the charger's registers 07-26 and 40-50
++ *   and the USB switch's 05-0c raw (none that a read clears).
++ */
++static void sm5714_charger_debugfs(struct sm5714_charger *chg)
++{
++	struct dentry *dir;
++
++	dir = debugfs_create_dir(dev_name(chg->dev), NULL);
++	debugfs_create_bool("battery_temp_override", 0600, dir, &chg->override);
++	debugfs_create_file_unsafe("battery_temp", 0600, dir, chg,
++				   &sm5714_override_fops);
++	debugfs_create_bool("battery_voltage_override", 0600, dir,
++			    &chg->vbat_override);
++	debugfs_create_file_unsafe("battery_voltage", 0600, dir, chg,
++				   &sm5714_vbat_fops);
++	debugfs_create_file_unsafe("safety_timer", 0600, dir, chg,
++				   &sm5714_timer_fops);
++	debugfs_create_file_unsafe("watchdog_test", 0200, dir, chg,
++				   &sm5714_wdt_fops);
++	debugfs_create_file("state", 0400, dir, chg, &sm5714_state_fops);
++	devm_add_action_or_reset(chg->dev, sm5714_charger_debugfs_remove, dir);
++}
++
++static int sm5714_charger_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct power_supply_config cfg = {};
++	struct sm5714_charger *chg;
++	unsigned int id1, id2;
++	int ret;
++
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++	chg->dev = dev;
++	i2c_set_clientdata(client, chg);
++	ret = devm_mutex_init(dev, &chg->lock);
++	if (ret)
++		return ret;
++
++	chg->regmap = devm_regmap_init_i2c(client, &sm5714_charger_regmap);
++	if (IS_ERR(chg->regmap))
++		return PTR_ERR(chg->regmap);
++
++	ret = regmap_read(chg->regmap, SM5714_PRODUCTID1, &id1);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_PRODUCTID2, &id2);
++	if (ret)
++		return dev_err_probe(dev, ret, "no answer\n");
++	/* "5714" */
++	if (id1 != 0x57 || id2 != 0x14)
++		return dev_err_probe(dev, -ENODEV, "not an SM5714 (%02x%02x)\n",
++				     id1, id2);
++
++	/* the bootloader's settings: the normal band's */
++	ret = regmap_read(chg->regmap, SM5714_CNTL1, &chg->boot_cntl1);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_CHGCNTL2, &chg->boot_current);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_CHGCNTL4, &chg->boot_batreg);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_VBUSCNTL, &chg->boot_vbus);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read the settings\n");
++	chg->band = SM5714_BAND_NORMAL;
++	chg->health = POWER_SUPPLY_HEALTH_GOOD;
++	chg->limit_end = 100;
++	chg->timer_last = ktime_get_boottime();
++	chg->cable = SM5714_CABLE_NONE;
++	chg->cable_raw = -1;
++	/* VBUS may be there already: the loop's start is not known */
++	chg->loop_current = -1;
++	chg->loop_batreg = -1;
++	dev_info(dev, "charging %s, %d mA to %d mV, input %d mA; cable_limits %d\n",
++		 chg->boot_cntl1 & SM5714_CNTL1_ENQ4FET ? "on" : "off",
++		 sm5714_charge_current_ua(chg->boot_current) / 1000,
++		 sm5714_regulation_uv(chg->boot_batreg) / 1000,
++		 sm5714_input_limit_ua(chg->boot_vbus) / 1000,
++		 READ_ONCE(cable_limits));
++
++	/* the USB switch: its detection result, its interrupts */
++	chg->muic = devm_i2c_new_dummy_device(dev, client->adapter,
++					      SM5714_MUIC_ADDR);
++	if (IS_ERR(chg->muic)) {
++		dev_warn(dev, "no USB switch (%ld): no cable detection\n",
++			 PTR_ERR(chg->muic));
++		chg->muic = NULL;
++	}
++	sm5714_charger_quiet_irqs(chg);
++
++	cfg.drv_data = chg;
++	cfg.fwnode = dev_fwnode(dev);
++	chg->psy = devm_power_supply_register(dev, &sm5714_charger_desc, &cfg);
++	if (IS_ERR(chg->psy))
++		return dev_err_probe(dev, PTR_ERR(chg->psy),
++				     "cannot register the power supply\n");
++
++	INIT_DELAYED_WORK(&chg->poll, sm5714_charger_poll);
++	INIT_DELAYED_WORK(&chg->cable_work, sm5714_charger_cable_work);
++	INIT_DELAYED_WORK(&chg->wdt_work, sm5714_wdt_test_work);
++	/* in this order, so that on removal the work stops first */
++	ret = devm_add_action_or_reset(dev, sm5714_charger_restore, chg);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, sm5714_charger_stop, chg);
++	if (ret)
++		return ret;
++	/* the interrupt with the gauge (the poll): on removal it goes first */
++	chg->irq = client->irq;
++	sm5714_charger_debugfs(chg);
++	queue_delayed_work(system_freezable_wq, &chg->poll, 0);
++
++	return 0;
++}
++
++static const struct of_device_id sm5714_charger_of_match[] = {
++	{ .compatible = "siliconmitus,sm5714-charger" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sm5714_charger_of_match);
++
++static struct i2c_driver sm5714_charger_driver = {
++	.driver = {
++		.name = "sm5714-charger",
++		.of_match_table = sm5714_charger_of_match,
++		.pm = pm_sleep_ptr(&sm5714_charger_pm),
++	},
++	.probe = sm5714_charger_probe,
++};
++module_i2c_driver(sm5714_charger_driver);
++
++MODULE_DESCRIPTION("Silicon Mitus SM5714 charger");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

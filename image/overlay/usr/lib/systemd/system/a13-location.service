@@ -1,0 +1,15 @@
+# The phone's GPS for GeoClue while an app asks: a13-gnss-run's session,
+# its NMEA passed on to GeoClue (usr/sbin/a13-location). Started by
+# a13-location.socket, exits by itself when no app has asked for a while.
+[Unit]
+Description=The phone's GPS for GeoClue (while an app asks)
+Requires=a13-location.socket
+After=a13-location.socket a13-vendor.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/a13-location
+ExecStart=/usr/sbin/a13-location
+# the GNSS session's own cleanup (a13-gnss-run --stop, then its traps)
+TimeoutStopSec=60
+KillMode=mixed

@@ -1,0 +1,234 @@
+From 438ff75e91197426b93a4b9f417fd3ddeb9416db Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 15:47:45 +0000
+Subject: [PATCH 06/14] soc: mediatek: pwrap: add the MT6768
+
+The MT6768's wrapper is laid out as the MT6779's (as its registers read
+on a running phone show), set up by the bootloader, which it is left to:
+without it the driver gives up rather than guess the setup. Its status
+update brings the PMIC's interrupt to the AP latched in EINT_STA, which
+stays set until cleared: mtk_pwrap_eint_ack() lets the PMIC's driver
+clear it once it has handled the PMIC's own status. Unexpected wrapper
+interrupts are reported at a limited rate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-pmic-wrap.c       | 104 ++++++++++++++++++++-
+ include/linux/soc/mediatek/mtk-pmic-wrap.h |  17 ++++
+ 2 files changed, 119 insertions(+), 2 deletions(-)
+ create mode 100644 include/linux/soc/mediatek/mtk-pmic-wrap.h
+
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+index 0bcd85826..02f7070e6 100644
+--- a/drivers/soc/mediatek/mtk-pmic-wrap.c
++++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
+@@ -13,6 +13,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/soc/mediatek/mtk-pmic-wrap.h>
+ 
+ #define PWRAP_POLL_DELAY_US	10
+ #define PWRAP_POLL_TIMEOUT_US	10000
+@@ -84,6 +85,8 @@
+ #define PWRAP_CAP_WDT_SRC1	BIT(4)
+ #define PWRAP_CAP_ARB		BIT(5)
+ #define PWRAP_CAP_ARB_MT8186	BIT(8)
++/* the PMIC's interrupt is latched in EINT_STA: its driver acks it */
++#define PWRAP_CAP_EINT_ACK	BIT(9)
+ 
+ /* defines for slave device wrapper registers */
+ enum dew_regs {
+@@ -383,6 +386,8 @@ enum pwrap_regs {
+ 	PWRAP_DCM_EN,
+ 	PWRAP_DCM_DBC_PRD,
+ 	PWRAP_EINT_STA0_ADR,
++	PWRAP_EINT_STA,
++	PWRAP_EINT_CLR,
+ 	PWRAP_EINT_STA1_ADR,
+ 	PWRAP_SWINF_2_WDATA_31_0,
+ 	PWRAP_SWINF_2_RDATA_31_0,
+@@ -601,6 +606,55 @@ static const int mt6765_regs[] = {
+ 	[PWRAP_DCM_DBC_PRD] =		0x1E0,
+ };
+ 
++/*
++ * The MT6768's, as the registers read on the phone show them (the MT6779's
++ * layout); LK sets the wrapper up. The PMIC's interrupt comes to the AP
++ * through the status update: the wrapper reads the PMIC's interrupt status
++ * (EINT_STA0_ADR) and latches it in EINT_STA, which stays set until it is
++ * cleared in EINT_CLR.
++ */
++static const int mt6768_regs[] = {
++	[PWRAP_MUX_SEL] =		0x0,
++	[PWRAP_WRAP_EN] =		0x4,
++	[PWRAP_DIO_EN] =		0x8,
++	[PWRAP_RDDMY] =			0x20,
++	[PWRAP_CSHEXT_WRITE] =		0x24,
++	[PWRAP_CSHEXT_READ] =		0x28,
++	[PWRAP_CSLEXT_WRITE] =		0x2C,
++	[PWRAP_CSLEXT_READ] =		0x30,
++	[PWRAP_EXT_CK_WRITE] =		0x34,
++	[PWRAP_STAUPD_CTRL] =		0x3C,
++	[PWRAP_STAUPD_GRPEN] =		0x40,
++	[PWRAP_EINT_STA0_ADR] =		0x44,
++	[PWRAP_EINT_STA] =		0x4C,
++	[PWRAP_EINT_CLR] =		0x50,
++	[PWRAP_HARB_HPRIO] =		0x68,
++	[PWRAP_HIPRIO_ARB_EN] =		0x6C,
++	[PWRAP_MAN_EN] =		0x7C,
++	[PWRAP_MAN_CMD] =		0x80,
++	[PWRAP_WACS0_EN] =		0x8C,
++	[PWRAP_INIT_DONE0] =		0x90,
++	[PWRAP_WACS1_EN] =		0x94,
++	[PWRAP_INIT_DONE1] =		0x98,
++	[PWRAP_WACS2_EN] =		0x9C,
++	[PWRAP_INIT_DONE2] =		0xA0,
++	[PWRAP_INT_EN] =		0xBC,
++	[PWRAP_INT_FLG_RAW] =		0xC0,
++	[PWRAP_INT_FLG] =		0xC4,
++	[PWRAP_INT_CLR] =		0xC8,
++	[PWRAP_INT1_EN] =		0xCC,
++	[PWRAP_INT1_FLG] =		0xD4,
++	[PWRAP_INT1_CLR] =		0xD8,
++	[PWRAP_TIMER_EN] =		0xF0,
++	[PWRAP_WDT_UNIT] =		0xF8,
++	[PWRAP_WDT_SRC_EN] =		0xFC,
++	[PWRAP_WDT_SRC_EN_1] =		0x100,
++	[PWRAP_WACS2_CMD] =		0xC20,
++	[PWRAP_WACS2_RDATA] =		0xC24,
++	[PWRAP_WACS2_VLDCLR] =		0xC28,
++};
++
++
+ static const int mt6779_regs[] = {
+ 	[PWRAP_MUX_SEL] =		0x0,
+ 	[PWRAP_WRAP_EN] =		0x4,
+@@ -1315,6 +1369,7 @@ enum pmic_type {
+ enum pwrap_type {
+ 	PWRAP_MT2701,
+ 	PWRAP_MT6765,
++	PWRAP_MT6768,
+ 	PWRAP_MT6779,
+ 	PWRAP_MT6795,
+ 	PWRAP_MT6797,
+@@ -1852,6 +1907,7 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
+ 	case PWRAP_MT7622:
+ 		pwrap_writel(wrp, 0, PWRAP_CIPHER_EN);
+ 		break;
++	case PWRAP_MT6768:	/* never initialised here, see pwrap_probe() */
+ 	case PWRAP_MT6873:
+ 	case PWRAP_MT8183:
+ 	case PWRAP_MT8195:
+@@ -2144,18 +2200,43 @@ static irqreturn_t pwrap_interrupt(int irqno, void *dev_id)
+ 	struct pmic_wrapper *wrp = dev_id;
+ 
+ 	rdata = pwrap_readl(wrp, PWRAP_INT_FLG);
+-	dev_err(wrp->dev, "unexpected interrupt int=0x%x\n", rdata);
++	dev_err_ratelimited(wrp->dev, "unexpected interrupt int=0x%x\n", rdata);
+ 	pwrap_writel(wrp, 0xffffffff, PWRAP_INT_CLR);
+ 
+ 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_INT1_EN)) {
+ 		rdata = pwrap_readl(wrp, PWRAP_INT1_FLG);
+-		dev_err(wrp->dev, "unexpected interrupt int1=0x%x\n", rdata);
++		dev_err_ratelimited(wrp->dev, "unexpected interrupt int1=0x%x\n", rdata);
+ 		pwrap_writel(wrp, 0xffffffff, PWRAP_INT1_CLR);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++/**
++ * mtk_pwrap_eint_ack - clear the PMIC's interrupt latched by the wrapper
++ * @dev: the wrapper, its PMIC's parent
++ *
++ * For the PMIC's interrupt handler, once it has cleared the PMIC's own
++ * status: the wrapper's next status update latches it again if anything
++ * is still pending. Does nothing on wrappers that do not latch it.
++ */
++static struct platform_driver pwrap_drv;
++
++void mtk_pwrap_eint_ack(struct device *dev)
++{
++	struct pmic_wrapper *wrp;
++
++	if (!dev || dev->driver != &pwrap_drv.driver)
++		return;
++
++	wrp = dev_get_drvdata(dev);
++	if (!wrp || !HAS_CAP(wrp->master->caps, PWRAP_CAP_EINT_ACK))
++		return;
++
++	pwrap_writel(wrp, pwrap_readl(wrp, PWRAP_EINT_STA), PWRAP_EINT_CLR);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_eint_ack);
++
+ static const struct regmap_config pwrap_regmap_config16 = {
+ 	.reg_bits = 16,
+ 	.val_bits = 16,
+@@ -2289,6 +2370,20 @@ static const struct pmic_wrapper_type pwrap_mt6765 = {
+ 	.init_soc_specific = NULL,
+ };
+ 
++static const struct pmic_wrapper_type pwrap_mt6768 = {
++	.regs = mt6768_regs,
++	.type = PWRAP_MT6768,
++	.arb_en_all = 0xfbb7f,
++	.int_en_all = 0xfffffffe,
++	.int1_en_all = 0,
++	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
++	.wdt_src = PWRAP_WDT_SRC_MASK_ALL,
++	.caps = PWRAP_CAP_EINT_ACK,
++	.init_reg_clock = pwrap_common_init_reg_clock,
++	.init_soc_specific = NULL,
++};
++
++
+ static const struct pmic_wrapper_type pwrap_mt6779 = {
+ 	.regs = mt6779_regs,
+ 	.type = PWRAP_MT6779,
+@@ -2447,6 +2542,7 @@ static const struct pmic_wrapper_type pwrap_mt8186 = {
+ static const struct of_device_id of_pwrap_match_tbl[] = {
+ 	{ .compatible = "mediatek,mt2701-pwrap", .data = &pwrap_mt2701 },
+ 	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
++	{ .compatible = "mediatek,mt6768-pwrap", .data = &pwrap_mt6768 },
+ 	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
+ 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
+ 	{ .compatible = "mediatek,mt6797-pwrap", .data = &pwrap_mt6797 },
+@@ -2534,6 +2630,10 @@ static int pwrap_probe(struct platform_device *pdev)
+ 	 * Skip initialization here in this case.
+ 	 */
+ 	if (!pwrap_readl(wrp, PWRAP_INIT_DONE2)) {
++		/* the MT6768's setup is known only as its bootloader does it */
++		if (wrp->master->type == PWRAP_MT6768)
++			return dev_err_probe(wrp->dev, -ENODEV,
++					     "not set up by the bootloader\n");
+ 		ret = pwrap_init(wrp);
+ 		if (ret) {
+ 			dev_dbg(wrp->dev, "init failed with %d\n", ret);
+diff --git a/include/linux/soc/mediatek/mtk-pmic-wrap.h b/include/linux/soc/mediatek/mtk-pmic-wrap.h
+new file mode 100644
+index 000000000..2faa9552d
+--- /dev/null
++++ b/include/linux/soc/mediatek/mtk-pmic-wrap.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The MediaTek PMIC wrapper, for its PMIC's drivers.
++ */
++
++#ifndef __SOC_MEDIATEK_MTK_PMIC_WRAP_H
++#define __SOC_MEDIATEK_MTK_PMIC_WRAP_H
++
++struct device;
++
++#if IS_REACHABLE(CONFIG_MTK_PMIC_WRAP)
++void mtk_pwrap_eint_ack(struct device *dev);
++#else
++static inline void mtk_pwrap_eint_ack(struct device *dev) { }
++#endif
++
++#endif /* __SOC_MEDIATEK_MTK_PMIC_WRAP_H */
+-- 
+2.53.0
+

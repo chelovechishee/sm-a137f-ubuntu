@@ -1,0 +1,45 @@
+From 0affedaa81bc69b75ae6895bde9af5479d5a5be7 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 16:46:07 +0000
+Subject: [PATCH 138/151] iio: accel: st_accel: no axis-enable write for the
+ LIS2DS12
+
+The LIS2DS12 settings carry the default axis-enable field (register
+0x20, mask 0x07). Older ST parts have Xen/Yen/Zen there; on the
+LIS2DS12 those are CTRL1's FS0, HF_ODR and BDU bits. Setting all
+three at the end of init_sensor turned the full-scale bits from 00
+(+-2 g) to 01 (+-16 g) while the driver kept reporting the +-2 g
+scale, so readings came out eight times too small: on the A13,
+CTRL1 read 0x07 at rest and 1 g measured about 1.2 m/s^2.
+
+The chip has no axis-enable bits; leave the field unset so the write
+is skipped (here and in the buffer pre/post-enable paths).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/accel/st_accel_core.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/iio/accel/st_accel_core.c b/drivers/iio/accel/st_accel_core.c
+index 4430583ef..c4b2634e9 100644
+--- a/drivers/iio/accel/st_accel_core.c
++++ b/drivers/iio/accel/st_accel_core.c
+@@ -1019,10 +1019,11 @@ static const struct st_sensor_settings st_accel_sensors_settings[] = {
+ 			.mask = 0xf0,
+ 			.value_off = ST_SENSORS_DEFAULT_POWER_OFF_VALUE,
+ 		},
+-		.enable_axis = {
+-			.addr = ST_SENSORS_DEFAULT_AXIS_ADDR,
+-			.mask = ST_SENSORS_DEFAULT_AXIS_MASK,
+-		},
++		/*
++		 * No axis-enable bits: CTRL1's low bits are FS0, HF_ODR and
++		 * BDU, and writing the default axis mask there selected
++		 * +-16 g behind a +-2 g scale.
++		 */
+ 		.fs = {
+ 			.addr = 0x20,
+ 			.mask = 0x0c,
+-- 
+2.53.0
+

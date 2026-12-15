@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for «Компас» (org.a13.Compass, /usr/lib/a13-compass), the A13
+# port's own app: text domain a13-compass, English msgids in the code.
+# build-rootfs.sh compiles this file into
+# /usr/share/locale/ru/LC_MESSAGES/a13-compass.mo. Regenerate the template:
+#   xgettext -L Python --from-code=UTF-8 -k_ -kN_ -kC_:1c,2 -kNC_:1c,2 \
+#     --add-comments=Translators compass-app.py compasslib.py metallib.py
+msgid ""
+msgstr ""
+"Project-Id-Version: a13-compass\n"
+"PO-Revision-Date: 2026-12-11 09:00+0000\n"
+"Last-Translator: A13 port\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgctxt "compass point"
+msgid "N"
+msgstr "С"
+
+msgid "Good accuracy"
+msgstr "Точность хорошая"
+
+msgid "Fair accuracy: there may be metal nearby"
+msgstr "Точность средняя: рядом может быть металл"
+
+msgid "The needle may be wrong: move away from metal and magnets"
+msgstr "Стрелка может ошибаться: отойдите от металла и магнитов"
+
+msgid "Compass"
+msgstr "Компас"
+
+msgid "Calibrate Again"
+msgstr "Настроить заново"
+
+#. Translators: %+g is the magnetic declination in degrees, e.g. +12
+#, python-format
+msgid "True North (correction %+g°)"
+msgstr "Истинный север (поправка %+g°)"
+
+msgid "True North (correction unknown)"
+msgstr "Истинный север (поправка неизвестна)"
+
+#. true north asked, no declination known: the heading stays magnetic
+msgid "magnetic: where is the phone?"
+msgstr "магнитный: где телефон — неизвестно"
+
+msgid "magnetic: no magnetic model"
+msgstr "магнитный: нет модели поля"
+
+msgid "magnetic"
+msgstr "магнитный"
+
+msgid "Menu"
+msgstr "Меню"
+
+msgid "The compass is off"
+msgstr "Компас сбился"
+
+msgid "Calibrate"
+msgstr "Настроить"
+
+msgid "No Sensor Found"
+msgstr "Датчик не найден"
+
+msgid "The compass cannot find the direction sensor in this phone."
+msgstr "Компас не видит датчик направления в этом телефоне."
+
+msgid "Metal"
+msgstr "Металл"
+
+msgid "µT"
+msgstr "мкТл"
+
+msgid "Zero"
+msgstr "Ноль"
+
+msgid "Count what is here now as zero"
+msgstr "Считать нулём то, что сейчас"
+
+msgid "Sound off"
+msgstr "Звук выключен"
+
+msgid "Sound on"
+msgstr "Звук включён"
+
+msgid "Compass Calibration"
+msgstr "Настройка компаса"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Six positions: in each, hold the phone still for a second; it gives a short buzz and the dot fills in. Keep away from metal."
+msgstr "Шесть положений, в каждом телефон держите секунду неподвижно: он коротко вздрогнет и точка закрасится. Подальше от металла."
+
+msgid "All six positions are done. Now slowly turn the phone over, as in the picture, until the ring closes."
+msgstr "Все шесть положений есть. Осталось медленно перевернуть телефон, как на картинке, пока кольцо не замкнётся."
+
+msgid "Metal or a magnet nearby bends the field, and the ring does not close. Move away from it and turn the phone over again, as in the picture."
+msgstr "Металл или магнит рядом искажает поле, и кольцо не замыкается. Отойдите от него и снова переворачивайте телефон, как на картинке."
+
+msgid "Compass is open"
+msgstr "Компас открыт"
+
+msgid "That did not work"
+msgstr "Не получилось"
+
+msgid "Try again, farther from metal."
+msgstr "Попробуйте ещё раз, подальше от металла."
+
+msgid "The compass is calibrated."
+msgstr "Компас настроен."
+
+#. Translators: after the direction word, "Northwest · true"
+msgctxt "true north"
+msgid "true"
+msgstr "истинный"
+
+msgctxt "compass point"
+msgid "NE"
+msgstr "СВ"
+
+msgctxt "compass point"
+msgid "E"
+msgstr "В"
+
+msgctxt "compass point"
+msgid "SE"
+msgstr "ЮВ"
+
+msgctxt "compass point"
+msgid "S"
+msgstr "Ю"
+
+msgctxt "compass point"
+msgid "SW"
+msgstr "ЮЗ"
+
+msgctxt "compass point"
+msgid "W"
+msgstr "З"
+
+msgctxt "compass point"
+msgid "NW"
+msgstr "СЗ"
+
+msgid "north"
+msgstr "север"
+
+msgid "northeast"
+msgstr "северо-восток"
+
+msgid "east"
+msgstr "восток"
+
+msgid "southeast"
+msgstr "юго-восток"
+
+msgid "south"
+msgstr "юг"
+
+msgid "southwest"
+msgstr "юго-запад"
+
+msgid "west"
+msgstr "запад"
+
+msgid "northwest"
+msgstr "северо-запад"
+
+msgid "screen up"
+msgstr "экраном вверх"
+
+msgid "Lay the phone screen up and hold it for a second"
+msgstr "Положите телефон экраном вверх и подержите секунду"
+
+msgid "screen down"
+msgstr "экраном вниз"
+
+msgid "Turn the phone screen down and hold it for a second"
+msgstr "Переверните телефон экраном вниз и подержите секунду"
+
+msgid "upright, top up"
+msgstr "стоя, верхом вверх"
+
+msgid "Stand the phone upright, top up, and hold it for a second"
+msgstr "Поставьте телефон стоя, верхом вверх, и подержите секунду"
+
+msgid "upside down"
+msgstr "вверх ногами"
+
+msgid "Turn the phone upside down, bottom up, and hold it for a second"
+msgstr "Переверните телефон вверх ногами, низом вверх, и подержите секунду"
+
+msgid "left side up"
+msgstr "левым боком вверх"
+
+msgid "Stand the phone on its edge, left side up, and hold it for a second"
+msgstr "Поставьте телефон на ребро, левым боком вверх, и подержите секунду"
+
+msgid "right side up"
+msgstr "правым боком вверх"
+
+msgid "Stand the phone on its edge, right side up, and hold it for a second"
+msgstr "Поставьте телефон на ребро, правым боком вверх, и подержите секунду"
+
+msgid "Slowly roll the phone over its side: screen up, on its side, screen down, on the other side"
+msgstr "Медленно перекатите телефон через бок: экраном вверх, на бок, экраном вниз, на другой бок"
+
+msgid "Slowly turn the phone over its top: screen up, upright, screen down, upside down"
+msgstr "Медленно переворачивайте телефон через верх: экраном вверх, стоя, экраном вниз, вверх ногами"
+
+msgid "Holding the phone upright, slowly turn it like a steering wheel, a full circle"
+msgstr "Держа телефон стоя, медленно поверните его, как руль, на полный круг"
+
+msgid "Hold it there…"
+msgstr "Держите так…"
+
+msgid "Move farther away from metal and magnets"
+msgstr "Отойдите подальше от металла и магнитов"
+
+msgid "Almost there…"
+msgstr "Ещё чуть-чуть…"
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "No metal"
+msgstr "Нет металла"
+
+msgid "Metal nearby"
+msgstr "Рядом металл"
+
+msgid "Very close"
+msgstr "Очень близко"
+
+msgid "Finds iron and magnets near the phone. Does not find copper, aluminium or gold."
+msgstr "Находит железо и магниты рядом с телефоном. Медь, алюминий и золото не находит."
+
+msgid "Hold the phone screen up and slowly sweep it over the place you search"
+msgstr "Держите телефон экраном вверх и медленно водите им над местом поиска"
+
+msgid "The arrow points to the iron. Do not turn the phone"
+msgstr "Стрелка показывает, где железо. Не поворачивайте телефон"
+
+msgid "The iron is right under the phone"
+msgstr "Железо прямо под телефоном"
+
+msgid "To get the arrow back, move the phone away from the metal and bring it near again"
+msgstr "Чтобы стрелка вернулась, отведите телефон от металла и поднесите снова"
+
+#. Translators: the decimal mark of a number such as 3.1
+msgctxt "decimal mark"
+msgid "."
+msgstr ","

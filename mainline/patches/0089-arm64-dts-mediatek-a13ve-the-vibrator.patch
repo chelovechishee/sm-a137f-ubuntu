@@ -1,0 +1,70 @@
+From d589cd38cb7ecf3cc6da5b091c57e2543e178ee5 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:56:47 +0000
+Subject: [PATCH 89/94] arm64: dts: mediatek: a13ve: the vibrator
+
+The A13's vibrator is a coin DC motor on the MT6358's VIBR LDO (Samsung's
+dc_vibrator, "COINDC", its supply the VIBR LDO, fixed at 3.0 V there).
+LK leaves the LDO off at 2.8 V. Describe the LDO, 2.0 to 3.0 V, and the
+motor as a regulator-haptic device: a force-feedback rumble device for
+user space, the LDO on while an effect plays, its voltage following the
+effect's magnitude up to 3.0 V for a full one.
+
+Samsung's 3.0 V is strong for a ringing call; 2.0 V allows a weaker
+effect. Within 2.0-3.0 V the LDO has 2.00-2.10 V and 2.80-2.90 V in
+10 mV steps, and 3.00 V; the core picks the lowest of them at or above
+the requested voltage, so magnitudes up to 10% run the motor at
+2.01-2.10 V, those up to 80% at 2.80 V, then 2.81-2.90 V and 3.00 V.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index fd0d144c1..a76ed1c05 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -261,6 +261,20 @@ vemc: regulator-vemc {
+ 		regulator-always-on;
+ 	};
+ 
++	/*
++	 * The vibrator: a coin DC motor on the PMIC's VIBR LDO, on while it
++	 * runs. The effect's magnitude picks the voltage from 2.0 V up to
++	 * 3.0 V (Samsung's, for every effect). The LDO has 2.0-2.1 V, 2.8-2.9 V
++	 * and 3.0 V here, so a weak effect runs at 2.0-2.1 V, a middle one at
++	 * 2.8 V
++	 */
++	vibrator {
++		compatible = "regulator-haptic";
++		haptic-supply = <&mt6358_vibr_reg>;
++		min-microvolt = <2000000>;
++		max-microvolt = <3000000>;
++	};
++
+ 	/*
+ 	 * Sound: the MT6358 codec (earpiece, headset, microphones) over the
+ 	 * ADDA interface, the loudspeaker on an AW88230 amplifier on I2S1
+@@ -657,6 +671,18 @@ mt6358_vcn33_reg: ldo_vcn33 {
+ 				regulator-max-microvolt = <3300000>;
+ 				regulator-enable-ramp-delay = <270>;
+ 			};
++
++			/*
++			 * The vibrator's motor (a coin DC motor): off, at
++			 * 2.8 V from LK; Samsung's kernel runs it at 3.0 V;
++			 * from 2.0 V here, for a weaker effect
++			 */
++			mt6358_vibr_reg: ldo_vibr {
++				regulator-name = "vibr";
++				regulator-min-microvolt = <2000000>;
++				regulator-max-microvolt = <3000000>;
++				regulator-enable-ramp-delay = <60>;
++			};
+ 		};
+ 
+ 		keys {
+-- 
+2.53.0
+

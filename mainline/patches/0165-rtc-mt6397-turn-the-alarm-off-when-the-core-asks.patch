@@ -1,0 +1,55 @@
+From 72eb7748b4b5ade63a5b32118cae42d2bbd49d58 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 13:00:11 +0000
+Subject: [PATCH 165/174] rtc: mt6397: turn the alarm off when the core asks
+
+The driver had no alarm_irq_enable, so the RTC core could not turn the
+alarm off: writing 0 to wakealarm, RTC_AIE_OFF, or the last RTC timer
+going all left the alarm armed in the RTC, to fire anyway. Set and clear
+its interrupt enable (one-shot) as set_alarm does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/rtc/rtc-mt6397.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index fdb43aa4a..0700cc4ab 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -238,11 +238,32 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 	return ret;
+ }
+ 
++/*
++ * The core turns the alarm off through this (wakealarm 0, RTC_AIE_OFF, the
++ * last timer gone); without it the alarm stayed armed in the RTC.
++ */
++static int mtk_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
++{
++	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&rtc->lock);
++	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
++				 RTC_IRQ_EN_ONESHOT_AL,
++				 enabled ? RTC_IRQ_EN_ONESHOT_AL : 0);
++	if (!ret)
++		ret = mtk_rtc_write_trigger(rtc);
++	mutex_unlock(&rtc->lock);
++
++	return ret;
++}
++
+ static const struct rtc_class_ops mtk_rtc_ops = {
+ 	.read_time  = mtk_rtc_read_time,
+ 	.set_time   = mtk_rtc_set_time,
+ 	.read_alarm = mtk_rtc_read_alarm,
+ 	.set_alarm  = mtk_rtc_set_alarm,
++	.alarm_irq_enable = mtk_rtc_alarm_irq_enable,
+ };
+ 
+ static int mtk_rtc_probe(struct platform_device *pdev)
+-- 
+2.53.0
+

@@ -1,0 +1,380 @@
+Description: Calls for the SM-A137F: the favourite contacts, big, at the top
+ of the contacts page
+ - Folks' favourites (is-favourite) were only sorted first in the list. Now they
+   also come as big tiles above the list: the photo (or the initials) at
+   96 px and the name in large bold type, three in a row; a tap calls the
+   contact's first number (app.dial). The tiles follow the contacts (a new
+   favourite, a new photo or number) and hide while searching and when
+   there are none.
+ - A long press on a contact in the list, or on a tile, offers «Добавить в
+   избранное» / «Убрать из избранного» (folks keeps it in the address book,
+   X-FOLKS-FAVOURITE; GNOME Contacts 49 has no favourites of its own).
+ - ru (pkg/gnome-calls/po-a13/ru.po): «Избранное» and the two menu items.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-01
+
+diff -ruN gnome-calls.orig/src/calls-contacts-box.c gnome-calls/src/calls-contacts-box.c
+--- a/src/calls-contacts-box.c	2025-10-14 14:07:54.000000000 +0000
++++ b/src/calls-contacts-box.c	2026-12-01 09:47:01.230658875 +0000
+@@ -40,15 +40,128 @@
+   GtkWidget        *contacts_frame;
+   GtkWidget        *contacts_listbox;
+   GtkWidget        *placeholder_empty;
++  GtkWidget        *favourites_box;
++  GtkWidget        *favourites_flow;
+ 
+   GListStore       *contacts_list;
+   GtkCustomSorter  *contacts_sorter;
+   FolksSimpleQuery *search_query;
+   GtkCustomFilter  *search_filter;
++  GtkCustomFilter  *favourites_filter;
++  GListModel       *favourites;
++  GtkWidget        *favourite_popover;
++  GtkWidget        *favourite_button;
++  FolksIndividual  *favourite_target;
+ };
+ 
+ G_DEFINE_TYPE (CallsContactsBox, calls_contacts_box, ADW_TYPE_BIN);
+ 
++/* a13: the favourite contacts (folks' is-favourite, kept in the address
++ * book) at the top of the page, as big tiles: the photo (or the initials)
++ * and the name; a tap calls the contact's first number. Hidden while
++ * searching and when there are none. A long press on a contact in the list
++ * or on a tile offers «Добавить в избранное» / «Убрать из избранного»
++ * (GNOME Contacts has no favourites of its own). */
++#define A13_FAVOURITE_AVATAR 96
++
++static void
++update_favourites (CallsContactsBox *self)
++{
++  const char *search = gtk_editable_get_text (GTK_EDITABLE (self->search_entry));
++  gboolean show = (!search || !*search) &&
++                  g_list_model_get_n_items (self->favourites) > 0;
++
++  gtk_widget_set_visible (self->favourites_box, show);
++}
++
++static gboolean
++favourites_filter_func (FolksIndividual *item,
++                        gpointer         unused)
++{
++  gboolean fav = FALSE;
++
++  g_object_get (G_OBJECT (item), "is-favourite", &fav, NULL);
++  return fav;
++}
++
++static void
++favourite_avatar_changed_cb (GtkWidget       *avatar,
++                             GParamSpec      *pspec,
++                             FolksIndividual *item)
++{
++  GLoadableIcon *icon = folks_avatar_details_get_avatar (FOLKS_AVATAR_DETAILS (item));
++  g_autoptr (GdkTexture) texture = NULL;
++
++  if (G_IS_FILE_ICON (icon))
++    texture = gdk_texture_new_from_file (g_file_icon_get_file (G_FILE_ICON (icon)), NULL);
++  adw_avatar_set_custom_image (ADW_AVATAR (avatar), texture ? GDK_PAINTABLE (texture) : NULL);
++}
++
++static void
++favourite_numbers_changed_cb (GtkWidget       *button,
++                              GParamSpec      *pspec,
++                              FolksIndividual *item)
++{
++  g_autoptr (GeeSet) numbers = NULL;
++  GeeIterator *iter;
++  g_autofree char *number = NULL;
++
++  g_object_get (item, "phone-numbers", &numbers, NULL);
++  if (numbers) {
++    iter = gee_iterable_iterator (GEE_ITERABLE (numbers));
++    while (!number && gee_iterator_next (iter)) {
++      g_autoptr (FolksAbstractFieldDetails) detail = gee_iterator_get (iter);
++
++      if (FOLKS_IS_PHONE_FIELD_DETAILS (detail))
++        number = folks_phone_field_details_get_normalised (FOLKS_PHONE_FIELD_DETAILS (detail));
++    }
++    g_object_unref (iter);
++  }
++
++  gtk_actionable_set_action_target (GTK_ACTIONABLE (button), "s", number ? number : "");
++  gtk_widget_set_sensitive (button, number && *number);
++}
++
++static GtkWidget *
++favourite_tile_new (FolksIndividual *item,
++                    gpointer         unused)
++{
++  GtkWidget *button = gtk_button_new ();
++  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
++  GtkWidget *avatar = adw_avatar_new (A13_FAVOURITE_AVATAR, NULL, TRUE);
++  GtkWidget *name = gtk_label_new (NULL);
++
++  gtk_widget_add_css_class (button, "flat");
++  gtk_widget_add_css_class (button, "a13-favourite");
++  gtk_actionable_set_action_name (GTK_ACTIONABLE (button), "app.dial");
++
++  gtk_label_set_wrap (GTK_LABEL (name), TRUE);
++  gtk_label_set_wrap_mode (GTK_LABEL (name), PANGO_WRAP_WORD_CHAR);
++  gtk_label_set_lines (GTK_LABEL (name), 2);
++  gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
++  gtk_label_set_justify (GTK_LABEL (name), GTK_JUSTIFY_CENTER);
++  gtk_label_set_max_width_chars (GTK_LABEL (name), 8);
++  gtk_widget_add_css_class (name, "a13-favourite-name");
++
++  gtk_box_append (GTK_BOX (box), avatar);
++  gtk_box_append (GTK_BOX (box), name);
++  gtk_button_set_child (GTK_BUTTON (button), box);
++
++  g_object_bind_property (item, "display-name", name, "label", G_BINDING_SYNC_CREATE);
++  g_object_bind_property (item, "display-name", avatar, "text", G_BINDING_SYNC_CREATE);
++  g_object_bind_property (item, "display-name", button, "tooltip-text", G_BINDING_SYNC_CREATE);
++
++  /* the tile goes before the contact: the handlers with it */
++  g_signal_connect_object (item, "notify::avatar",
++                           G_CALLBACK (favourite_avatar_changed_cb), avatar, G_CONNECT_SWAPPED);
++  g_signal_connect_object (item, "notify::phone-numbers",
++                           G_CALLBACK (favourite_numbers_changed_cb), button, G_CONNECT_SWAPPED);
++  favourite_avatar_changed_cb (avatar, NULL, item);
++  favourite_numbers_changed_cb (button, NULL, item);
++
++  return button;
++}
++
+ static void
+ search_changed_cb (CallsContactsBox *self,
+                    GtkEntry         *entry)
+@@ -60,6 +173,7 @@
+   folks_simple_query_set_query_string (self->search_query, search_text);
+ 
+   gtk_filter_changed (GTK_FILTER (self->search_filter), GTK_FILTER_CHANGE_DIFFERENT);
++  update_favourites (self);
+ }
+ 
+ static gboolean
+@@ -99,11 +213,108 @@
+ }
+ 
+ static void
++favourite_changed_cb (GObject      *object,
++                      GAsyncResult *result,
++                      gpointer      unused)
++{
++  g_autoptr (GError) error = NULL;
++
++  folks_favourite_details_change_is_favourite_finish (FOLKS_FAVOURITE_DETAILS (object), result, &error);
++  if (error)
++    g_warning ("Could not change the favourite: %s", error->message);
++}
++
++static void
++favourite_toggle_cb (CallsContactsBox *self)
++{
++  gboolean fav = FALSE;
++
++  gtk_popover_popdown (GTK_POPOVER (self->favourite_popover));
++  if (!self->favourite_target)
++    return;
++
++  g_object_get (G_OBJECT (self->favourite_target), "is-favourite", &fav, NULL);
++  folks_favourite_details_change_is_favourite (FOLKS_FAVOURITE_DETAILS (self->favourite_target),
++                                               !fav, favourite_changed_cb, NULL);
++  g_clear_object (&self->favourite_target);
++}
++
++/* the long-pressed contact: the menu to make it a favourite or not */
++static void
++favourite_menu (CallsContactsBox *self,
++                GtkGesture       *gesture,
++                FolksIndividual  *item,
++                double            x,
++                double            y)
++{
++  GtkWidget *widget = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
++  graphene_point_t point;
++  gboolean fav = FALSE;
++
++  if (!item ||
++      !gtk_widget_compute_point (widget, GTK_WIDGET (self), &GRAPHENE_POINT_INIT (x, y), &point))
++    return;
++
++  /* (no tap on the contact's button after the long press) */
++  gtk_gesture_set_state (gesture, GTK_EVENT_SEQUENCE_CLAIMED);
++
++  g_set_object (&self->favourite_target, item);
++  g_object_get (G_OBJECT (item), "is-favourite", &fav, NULL);
++  gtk_button_set_label (GTK_BUTTON (self->favourite_button),
++                        fav ? _("Remove from Favourites") : _("Add to Favourites"));
++  gtk_popover_set_pointing_to (GTK_POPOVER (self->favourite_popover),
++                               &(GdkRectangle) { (int) point.x, (int) point.y, 1, 1 });
++  gtk_popover_popup (GTK_POPOVER (self->favourite_popover));
++}
++
++static void
++list_long_pressed_cb (CallsContactsBox *self,
++                      double            x,
++                      double            y,
++                      GtkGesture       *gesture)
++{
++  GtkListBoxRow *row = gtk_list_box_get_row_at_y (GTK_LIST_BOX (self->contacts_listbox), (int) y);
++
++  if (CALLS_IS_CONTACTS_ROW (row))
++    favourite_menu (self, gesture, calls_contacts_row_get_item (CALLS_CONTACTS_ROW (row)), x, y);
++}
++
++static void
++tile_long_pressed_cb (CallsContactsBox *self,
++                      double            x,
++                      double            y,
++                      GtkGesture       *gesture)
++{
++  GtkFlowBoxChild *child = gtk_flow_box_get_child_at_pos (GTK_FLOW_BOX (self->favourites_flow),
++                                                          (int) x, (int) y);
++  g_autoptr (FolksIndividual) item = NULL;
++
++  if (!child)
++    return;
++  item = g_list_model_get_item (self->favourites, gtk_flow_box_child_get_index (child));
++  favourite_menu (self, gesture, item, x, y);
++}
++
++static void
++add_long_press (CallsContactsBox *self,
++                GtkWidget        *widget,
++                GCallback         callback)
++{
++  GtkGesture *gesture = gtk_gesture_long_press_new ();
++
++  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (gesture), FALSE);
++  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (gesture), GTK_PHASE_CAPTURE);
++  g_signal_connect_object (gesture, "pressed", callback, self, G_CONNECT_SWAPPED);
++  gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
++}
++
++static void
+ on_favourite_changed (CallsContactsBox *self)
+ {
+   g_assert (CALLS_IS_CONTACTS_BOX (self));
+ 
+   gtk_sorter_changed (GTK_SORTER (self->contacts_sorter), GTK_SORTER_CHANGE_DIFFERENT);
++  gtk_filter_changed (GTK_FILTER (self->favourites_filter), GTK_FILTER_CHANGE_DIFFERENT);
+ }
+ 
+ static void
+@@ -162,6 +373,10 @@
+   GtkWidget *child = self->child;
+ 
+   g_clear_pointer (&child, gtk_widget_unparent);
++  g_clear_object (&self->favourites);
++  g_clear_object (&self->favourites_filter);
++  g_clear_object (&self->favourite_target);
++  g_clear_pointer (&self->favourite_popover, gtk_widget_unparent);
+ }
+ 
+ 
+@@ -179,6 +394,8 @@
+   gtk_widget_class_bind_template_child (widget_class, CallsContactsBox, contacts_frame);
+   gtk_widget_class_bind_template_child (widget_class, CallsContactsBox, search_entry);
+   gtk_widget_class_bind_template_child (widget_class, CallsContactsBox, placeholder_empty);
++  gtk_widget_class_bind_template_child (widget_class, CallsContactsBox, favourites_box);
++  gtk_widget_class_bind_template_child (widget_class, CallsContactsBox, favourites_flow);
+ }
+ 
+ 
+@@ -203,6 +420,27 @@
+   self->contacts_sorter = gtk_custom_sorter_new ((GCompareDataFunc) contacts_sort_func, NULL, NULL);
+   sorted_contacts = gtk_sort_list_model_new (G_LIST_MODEL (g_object_ref (self->contacts_list)), GTK_SORTER (g_object_ref (self->contacts_sorter)));
+ 
++  self->favourites_filter = gtk_custom_filter_new ((GtkCustomFilterFunc) favourites_filter_func, NULL, NULL);
++  self->favourites = G_LIST_MODEL (gtk_filter_list_model_new (G_LIST_MODEL (g_object_ref (sorted_contacts)),
++                                                              GTK_FILTER (g_object_ref (self->favourites_filter))));
++  gtk_flow_box_bind_model (GTK_FLOW_BOX (self->favourites_flow),
++                           self->favourites,
++                           (GtkFlowBoxCreateWidgetFunc) favourite_tile_new,
++                           NULL,
++                           NULL);
++  g_signal_connect_object (self->favourites, "items-changed",
++                           G_CALLBACK (update_favourites), self, G_CONNECT_SWAPPED);
++
++  self->favourite_button = gtk_button_new ();
++  gtk_widget_add_css_class (self->favourite_button, "flat");
++  gtk_widget_add_css_class (self->favourite_button, "a13-favourite-toggle");
++  g_signal_connect_swapped (self->favourite_button, "clicked", G_CALLBACK (favourite_toggle_cb), self);
++  self->favourite_popover = gtk_popover_new ();
++  gtk_popover_set_child (GTK_POPOVER (self->favourite_popover), self->favourite_button);
++  gtk_widget_set_parent (self->favourite_popover, GTK_WIDGET (self));
++  add_long_press (self, self->contacts_listbox, G_CALLBACK (list_long_pressed_cb));
++  add_long_press (self, self->favourites_flow, G_CALLBACK (tile_long_pressed_cb));
++
+   self->search_query = folks_simple_query_new ("", query_fields, G_N_ELEMENTS (query_fields));
+   self->search_filter = gtk_custom_filter_new ((GtkCustomFilterFunc) contacts_filter_func, self, NULL);
+   filtered_contacts = gtk_filter_list_model_new (G_LIST_MODEL (sorted_contacts), GTK_FILTER (g_object_ref (self->search_filter)));
+diff -ruN gnome-calls.orig/src/style.css gnome-calls/src/style.css
+--- a/src/style.css	2025-10-14 14:07:54.000000000 +0000
++++ b/src/style.css	2026-12-01 09:47:01.230744955 +0000
+@@ -28,3 +28,23 @@
+ .no-background {
+   background: none;
+ }
++
++/* a13: the favourite contacts at the top of the contacts page, big */
++.a13-favourites-title {
++  font-size: 1.2em;
++}
++
++.a13-favourite {
++  padding: 8px 2px;
++  border-radius: 16px;
++}
++
++.a13-favourite-name {
++  font-size: 1.15em;
++  font-weight: bold;
++}
++
++.a13-favourite-toggle {
++  font-size: 1.2em;
++  padding: 14px 20px;
++}
+diff -ruN gnome-calls.orig/src/ui/contacts-box.ui gnome-calls/src/ui/contacts-box.ui
+--- a/src/ui/contacts-box.ui	2025-10-14 14:07:54.000000000 +0000
++++ b/src/ui/contacts-box.ui	2026-12-01 09:42:41.378690302 +0000
+@@ -38,6 +38,36 @@
+                     <property name="margin-start">12</property>
+                     <property name="margin-end">12</property>
+                     <child>
++                      <object class="GtkBox" id="favourites_box">
++                        <property name="orientation">vertical</property>
++                        <property name="spacing">6</property>
++                        <property name="visible">False</property>
++                        <child>
++                          <object class="GtkLabel">
++                            <property name="label" translatable="yes">Favourites</property>
++                            <property name="xalign">0</property>
++                            <style>
++                              <class name="heading"/>
++                              <class name="a13-favourites-title"/>
++                            </style>
++                          </object>
++                        </child>
++                        <child>
++                          <object class="GtkFlowBox" id="favourites_flow">
++                            <property name="selection-mode">none</property>
++                            <property name="homogeneous">True</property>
++                            <property name="min-children-per-line">3</property>
++                            <property name="max-children-per-line">3</property>
++                            <property name="row-spacing">6</property>
++                            <property name="column-spacing">6</property>
++                            <style>
++                              <class name="a13-favourites"/>
++                            </style>
++                          </object>
++                        </child>
++                      </object>
++                    </child>
++                    <child>
+                       <object class="GtkFrame" id="contacts_frame">
+                         <property name="child">
+                           <object class="GtkListBox" id="contacts_listbox">

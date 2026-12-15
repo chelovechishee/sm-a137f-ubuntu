@@ -1,0 +1,169 @@
+Description: Maps for the SM-A137F: the route panel under the map in portrait
+ On a narrow window the route sidebar covered the map from the side and
+ left a strip of map 75 px wide; it also focused the first entry, so the
+ on-screen keyboard came up at once and took half of what was left.
+ - A vertical GtkPaned holds the split view; while the window is narrow
+   (the existing breakpoint) the sidebar is its lower child instead of the
+   split view's sidebar. The map gets half of the height when the panel
+   opens and when the height changes (the keyboard), GTK clamping it to the
+   panel's minimum; the divider can be dragged. The route is fitted into
+   the map's half.
+ - With a touchscreen the panel does not focus an entry: the keyboard
+   comes only when a field is tapped.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-09
+
+diff -ruN a/data/gnome-maps.css b/data/gnome-maps.css
+--- a/data/gnome-maps.css
++++ b/data/gnome-maps.css
+@@ -189,3 +189,10 @@
+ .a13-toast-below {
+     margin: 4px 0 8px 0;
+ }
++
++/* a13: the route panel under the map on a narrow window
++ * (mainWindow.js _initRouteSheet): the divider is its top edge
++ */
++paned.a13-route-sheet > #sidebar {
++    border-left: none;
++}
+diff -ruN a/src/mainWindow.js b/src/mainWindow.js
+--- a/src/mainWindow.js
++++ b/src/mainWindow.js
+@@ -55,6 +55,8 @@
+ const _LOCATING_DIM = 0.55; // the location icon's opacity while searching
+ const _LOCATING_PULSE_PERIOD = 2.4; // secs
+ const _LOCATING_PULSE_STEP = 100; // msecs: a slow pulse needs few frames
++// a13: the map's part of the height above the route panel (_initRouteSheet)
++const _ROUTE_MAP_SHARE = 0.5;
+ 
+ export class MainWindow extends Adw.ApplicationWindow {
+ 
+@@ -114,8 +116,11 @@
+ 
+         this._splitView.sidebar = this._sidebar;
+         this._splitView.connect('notify::show-sidebar', () => {
+-            this._setRevealSidebar(this._splitView.show_sidebar);
++            // a13: the split view has no sidebar while it is under the map
++            if (!this._routeAtBottom)
++                this._setRevealSidebar(this._splitView.show_sidebar);
+         });
++        this._initRouteSheet();
+ 
+         /* for some reason, setting the title of the window through the .ui
+          * template does not work anymore (maybe has something to do with
+@@ -166,7 +171,9 @@
+ 
+     _onRouteQueryNotify() {
+         const query = Application.routeQuery;
+-        const sidebarShowing = this._splitView.show_sidebar;
++        // a13: the action's state, also when the sidebar is under the map
++        const sidebarShowing =
++            this.lookup_action('toggle-sidebar').state.get_boolean();
+ 
+         /* reveal sidebar if it wasn't already visible and there are now
+          * filled points
+@@ -549,7 +556,66 @@
+         this._actionBar.pack_end(this._actionBarRight);
+     }
+ 
++    /* a13: on a narrow window (the phone in portrait) the route panel goes
++     * under the map instead of over it from the side, where it left a strip
++     * of map 75 px wide. A vertical GtkPaned holds the split view above
++     * and, while narrow, the sidebar below; the map gets half of the
++     * height whenever the panel opens or the window's height changes (the
++     * keyboard), and fits the route in it. The divider can be dragged.
++     */
++    _initRouteSheet() {
++        this._routeAtBottom = false;
++
++        this._routePaned = new Gtk.Paned({ orientation: Gtk.Orientation.VERTICAL,
++                                           wide_handle: true,
++                                           resize_start_child: true,
++                                           resize_end_child: true,
++                                           shrink_start_child: false,
++                                           shrink_end_child: false,
++                                           hexpand: true,
++                                           vexpand: true,
++                                           css_classes: ['a13-route-sheet'] });
++        this._grid.remove(this._splitView);
++        this._routePaned.start_child = this._splitView;
++        this._grid.attach(this._routePaned, 0, 0, 1, 1);
++
++        this._routePaned.connect('notify::max-position',
++                                 () => this._placeRouteDivider());
++    }
++
++    _placeRouteDivider() {
++        let paned = this._routePaned;
++
++        /* max-position is the height less the panel's minimum: it changes
++         * with each new height, the position is GTK's to clamp
++         */
++        if (this._routeAtBottom && this._sidebar.visible)
++            paned.position = Math.round(paned.get_height() * _ROUTE_MAP_SHARE);
++    }
++
++    _setRouteAtBottom(bottom) {
++        let showing = this.lookup_action('toggle-sidebar').state.get_boolean();
++
++        if (bottom === this._routeAtBottom)
++            return;
++
++        this._routeAtBottom = bottom;
++        if (bottom) {
++            this._splitView.show_sidebar = false;
++            this._splitView.sidebar = null;
++            this._sidebar.visible = showing;
++            this._routePaned.end_child = this._sidebar;
++            this._placeRouteDivider();
++        } else {
++            this._routePaned.end_child = null;
++            this._sidebar.visible = true;
++            this._splitView.sidebar = this._sidebar;
++            this._splitView.show_sidebar = showing;
++        }
++    }
++
+     _onBreakpointApplied() {
++        this._setRouteAtBottom(true);
+         this.application.adaptive_mode = true;
+         this._headerBarLeft.hide();
+         this._headerBarRight.hide();
+@@ -558,6 +624,7 @@
+     }
+ 
+     _onBreakpointUnapplied() {
++        this._setRouteAtBottom(false);
+         this.application.adaptive_mode = false;
+         this._headerBarLeft.show();
+         this._headerBarRight.show();
+@@ -745,10 +812,24 @@
+         action.set_state(variant);
+ 
+         let reveal = variant.get_boolean();
+-        this._splitView.show_sidebar = reveal;
+ 
+-        if (reveal)
+-            this._splitView.sidebar.focusStartEntry();
++        // a13: under the map on a narrow window (_initRouteSheet)
++        if (this._routeAtBottom) {
++            this._sidebar.visible = reveal;
++            this._placeRouteDivider();
++        } else {
++            this._splitView.show_sidebar = reveal;
++        }
++
++        /* a13: with a touchscreen, no keyboard pops up over the panel until
++         * the person taps a field
++         */
++        let seat = Gdk.Display.get_default().get_default_seat();
++        let touch = seat &&
++            (seat.get_capabilities() & Gdk.SeatCapabilities.TOUCH) !== 0;
++
++        if (reveal && !touch)
++            this._sidebar.focusStartEntry();
+         else
+             this._mapView.map.grab_focus();
+     }

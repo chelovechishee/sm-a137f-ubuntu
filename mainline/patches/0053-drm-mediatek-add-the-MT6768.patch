@@ -1,0 +1,71 @@
+From f94ad85461abafd7cfb7d661322a61296397520f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:36 +0000
+Subject: [PATCH 53/84] drm/mediatek: add the MT6768
+
+The MT6768's main path as LK runs it: OVL0, RDMA0, DSI0, without the
+colour engines yet. SMI larb 0 holds OVL0, OVL0_2L, RDMA0 and WDMA0 on
+its ports 0-3 and is used with physical addresses; the mutex starts once
+the output is on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_drm_drv.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index 235594f58..f6010bb19 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -143,6 +143,13 @@ static const unsigned int mt8173_mtk_ddp_ext[] = {
+ 	DDP_COMPONENT_DPI0,
+ };
+ 
++/* the path LK runs: no colour engines yet */
++static const unsigned int mt6768_mtk_ddp_main[] = {
++	DDP_COMPONENT_OVL0,
++	DDP_COMPONENT_RDMA0,
++	DDP_COMPONENT_DSI0,
++};
++
+ static const unsigned int mt8183_mtk_ddp_main[] = {
+ 	DDP_COMPONENT_OVL0,
+ 	DDP_COMPONENT_OVL_2L0,
+@@ -275,6 +282,16 @@ static const struct mtk_mmsys_driver_data mt8173_mmsys_driver_data = {
+ 	.mmsys_dev_num = 1,
+ };
+ 
++static const struct mtk_mmsys_driver_data mt6768_mmsys_driver_data = {
++	.main_path = mt6768_mtk_ddp_main,
++	.main_len = ARRAY_SIZE(mt6768_mtk_ddp_main),
++	.mmsys_dev_num = 1,
++	/* SMI larb 0: OVL0, OVL0_2L, RDMA0, WDMA0 on its ports 0-3 */
++	.phys_larb = 0x14003000,
++	.phys_larb_ports = GENMASK(3, 0),
++	.mutex_after_output = true,
++};
++
+ static const struct mtk_mmsys_driver_data mt8183_mmsys_driver_data = {
+ 	.main_path = mt8183_mtk_ddp_main,
+ 	.main_len = ARRAY_SIZE(mt8183_mtk_ddp_main),
+@@ -340,6 +357,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
+ 	  .data = &mt7623_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt2712-mmsys",
+ 	  .data = &mt2712_mmsys_driver_data},
++	{ .compatible = "mediatek,mt6768-mmsys",
++	  .data = &mt6768_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8167-mmsys",
+ 	  .data = &mt8167_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8173-mmsys",
+@@ -805,6 +824,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt2712-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
++	{ .compatible = "mediatek,mt6768-disp-mutex",
++	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8167-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8173-disp-mutex",
+-- 
+2.53.0
+

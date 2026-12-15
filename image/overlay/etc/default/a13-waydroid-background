@@ -1,0 +1,17 @@
+# WhatsApp (in Waydroid) always ready: Android runs in the background from
+# the start of the person's session on, so that WhatsApp's messages and calls
+# come at once (a13-waydroid-session.service, a user unit), trimmed
+# (a13-waydroid-background.service, at each start of Android's container).
+# 1 = on, 0 = Android only while an Android app is opened (as before).
+A13_WA_BACKGROUND=1
+# Seconds after the session's start: after the shell's warm-up and the
+# person's first minute, so that the phone's start stays quick.
+A13_WA_DELAY_S=60
+# The apps that keep running in the background (Android's power whitelist);
+# every other app the person installed (RuStore, ...) is restricted there:
+# it runs while it is open, not behind the person's back.
+A13_WA_KEEP="com.whatsapp"
+# Android's CPU weight while nothing of it is in a call (the default of a
+# group is 100): the phone's own work goes first when both want the CPU.
+# a13-waydroid-route lifts it to 100 for a call.
+A13_WA_CPU_WEIGHT=30

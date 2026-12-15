@@ -1,0 +1,156 @@
+From 531fba4fd910fabb50b7635ba6e5026dd58fc44d Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 42/84] soc: mediatek: mmsys: add the MT6768
+
+The MT6768's routes between OVL0, RDMA0 and DSI0 (the path LK runs) and
+through COLOR0, CCORR0, AAL0, GAMMA0 and DITHER0, from Samsung's 4.19
+kernel. A multiple-output (MOUT) register has one bit per destination, a
+select (SEL) register the number of its source; the display resizer after
+RDMA0 is bypassed. Its clocks are clk-mt6768-mm's.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/video/mt6768/dispsys/ddp_path.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mt6768-mmsys.h | 95 +++++++++++++++++++++++++++++
+ drivers/soc/mediatek/mtk-mmsys.c    |  8 +++
+ 2 files changed, 103 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mt6768-mmsys.h
+
+diff --git a/drivers/soc/mediatek/mt6768-mmsys.h b/drivers/soc/mediatek/mt6768-mmsys.h
+new file mode 100644
+index 000000000..b87ab44d4
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6768-mmsys.h
+@@ -0,0 +1,95 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6768_MMSYS_H
++#define __SOC_MEDIATEK_MT6768_MMSYS_H
++
++/*
++ * The MT6768's display paths: OVL0 and RDMA0, then DSI0, as LK runs it
++ * (without the colour engines), or COLOR0, CCORR0, AAL0, GAMMA0 and
++ * DITHER0 between them. After RDMA0 sits the display resizer (RSZ0),
++ * which these routes leave out. A multiple output
++ * (MOUT) register has one bit per destination; a select (SEL) register
++ * takes the number of its source.
++ */
++
++#define MT6768_MDP_COLOR0_OUT_SEL_IN		0xf30
++#define MT6768_MDP_COLOR0_OUT_SEL_IN_MASK		BIT(0)
++#define MT6768_CCORR0_FROM_COLOR0			0
++
++#define MT6768_DISP_OVL0_MOUT_EN		0xf3c
++#define MT6768_OVL0_MOUT_EN_MASK			GENMASK(3, 0)
++#define MT6768_OVL0_MOUT_TO_RDMA0			BIT(0)
++
++#define MT6768_DISP_RDMA0_RSZ0_IN_SOUT_SEL	0xf48
++#define MT6768_RDMA0_RSZ0_IN_SOUT_MASK			BIT(0)
++#define MT6768_RDMA0_TO_RSZ0_BYPASS			0
++
++#define MT6768_DISP_RDMA0_SOUT_SEL		0xf4c
++#define MT6768_RDMA0_SOUT_SEL_MASK			GENMASK(1, 0)
++#define MT6768_RDMA0_SOUT_TO_DSI0			0
++#define MT6768_RDMA0_SOUT_TO_COLOR0			1
++
++#define MT6768_DISP_DITHER0_MOUT_EN		0xf50
++#define MT6768_DITHER0_MOUT_EN_MASK			GENMASK(1, 0)
++#define MT6768_DITHER0_MOUT_TO_DSI0			BIT(0)
++
++#define MT6768_DISP_PATH0_SEL_IN		0xf54
++#define MT6768_PATH0_SEL_IN_MASK			GENMASK(1, 0)
++#define MT6768_RDMA0_FROM_OVL0				0
++
++#define MT6768_DISP_RDMA0_RSZ0_SEL_IN		0xf60
++#define MT6768_RDMA0_RSZ0_SEL_IN_MASK			BIT(0)
++#define MT6768_RDMA0_FROM_RSZ0_BYPASS			0
++
++#define MT6768_DISP_DSI0_SEL_IN			0xf68
++#define MT6768_DSI0_SEL_IN_MASK				BIT(0)
++#define MT6768_DSI0_FROM_RDMA0				0
++#define MT6768_DSI0_FROM_DITHER0			1
++
++static const struct mtk_mmsys_routes mmsys_mt6768_routing_table[] = {
++	MMSYS_ROUTE(OVL, 0, RDMA, 0,
++		    MT6768_DISP_OVL0_MOUT_EN, MT6768_OVL0_MOUT_EN_MASK,
++		    MT6768_OVL0_MOUT_TO_RDMA0),
++	MMSYS_ROUTE(OVL, 0, RDMA, 0,
++		    MT6768_DISP_PATH0_SEL_IN, MT6768_PATH0_SEL_IN_MASK,
++		    MT6768_RDMA0_FROM_OVL0),
++	/* RDMA0 straight to DSI0, as LK runs it */
++	MMSYS_ROUTE(RDMA, 0, DSI, 0,
++		    MT6768_DISP_RDMA0_RSZ0_IN_SOUT_SEL,
++		    MT6768_RDMA0_RSZ0_IN_SOUT_MASK,
++		    MT6768_RDMA0_TO_RSZ0_BYPASS),
++	MMSYS_ROUTE(RDMA, 0, DSI, 0,
++		    MT6768_DISP_RDMA0_RSZ0_SEL_IN, MT6768_RDMA0_RSZ0_SEL_IN_MASK,
++		    MT6768_RDMA0_FROM_RSZ0_BYPASS),
++	MMSYS_ROUTE(RDMA, 0, DSI, 0,
++		    MT6768_DISP_RDMA0_SOUT_SEL, MT6768_RDMA0_SOUT_SEL_MASK,
++		    MT6768_RDMA0_SOUT_TO_DSI0),
++	MMSYS_ROUTE(RDMA, 0, DSI, 0,
++		    MT6768_DISP_DSI0_SEL_IN, MT6768_DSI0_SEL_IN_MASK,
++		    MT6768_DSI0_FROM_RDMA0),
++	/* or through the colour engines, COLOR0 to DITHER0 */
++	MMSYS_ROUTE(RDMA, 0, COLOR, 0,
++		    MT6768_DISP_RDMA0_RSZ0_IN_SOUT_SEL,
++		    MT6768_RDMA0_RSZ0_IN_SOUT_MASK,
++		    MT6768_RDMA0_TO_RSZ0_BYPASS),
++	MMSYS_ROUTE(RDMA, 0, COLOR, 0,
++		    MT6768_DISP_RDMA0_RSZ0_SEL_IN, MT6768_RDMA0_RSZ0_SEL_IN_MASK,
++		    MT6768_RDMA0_FROM_RSZ0_BYPASS),
++	MMSYS_ROUTE(RDMA, 0, COLOR, 0,
++		    MT6768_DISP_RDMA0_SOUT_SEL, MT6768_RDMA0_SOUT_SEL_MASK,
++		    MT6768_RDMA0_SOUT_TO_COLOR0),
++	/* CCORR has no instance number: no MMSYS_ROUTE() for it */
++	{
++		DDP_COMPONENT_COLOR0, DDP_COMPONENT_CCORR,
++		MT6768_MDP_COLOR0_OUT_SEL_IN, MT6768_MDP_COLOR0_OUT_SEL_IN_MASK,
++		MT6768_CCORR0_FROM_COLOR0
++	},
++	MMSYS_ROUTE(DITHER, 0, DSI, 0,
++		    MT6768_DISP_DITHER0_MOUT_EN, MT6768_DITHER0_MOUT_EN_MASK,
++		    MT6768_DITHER0_MOUT_TO_DSI0),
++	MMSYS_ROUTE(DITHER, 0, DSI, 0,
++		    MT6768_DISP_DSI0_SEL_IN, MT6768_DSI0_SEL_IN_MASK,
++		    MT6768_DSI0_FROM_DITHER0),
++};
++
++#endif /* __SOC_MEDIATEK_MT6768_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+index 2f3e0778b..2db2a8272 100644
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -14,6 +14,7 @@
+ #include <linux/soc/mediatek/mtk-mmsys.h>
+ 
+ #include "mtk-mmsys.h"
++#include "mt6768-mmsys.h"
+ #include "mt8167-mmsys.h"
+ #include "mt8173-mmsys.h"
+ #include "mt8183-mmsys.h"
+@@ -37,6 +38,12 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
+ 	.num_routes = ARRAY_SIZE(mmsys_default_routing_table),
+ };
+ 
++static const struct mtk_mmsys_driver_data mt6768_mmsys_driver_data = {
++	.clk_driver = "clk-mt6768-mm",
++	.routes = mmsys_mt6768_routing_table,
++	.num_routes = ARRAY_SIZE(mmsys_mt6768_routing_table),
++};
++
+ static const struct mtk_mmsys_driver_data mt6779_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt6779-mm",
+ };
+@@ -460,6 +467,7 @@ static void mtk_mmsys_remove(struct platform_device *pdev)
+ static const struct of_device_id of_match_mtk_mmsys[] = {
+ 	{ .compatible = "mediatek,mt2701-mmsys", .data = &mt2701_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt2712-mmsys", .data = &mt2712_mmsys_driver_data },
++	{ .compatible = "mediatek,mt6768-mmsys", .data = &mt6768_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
+-- 
+2.53.0
+

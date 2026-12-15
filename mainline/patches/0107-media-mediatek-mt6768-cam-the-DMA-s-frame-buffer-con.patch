@@ -1,0 +1,688 @@
+From 1a6ecff2d41519e9d6daa6f328d7f7696355c0a9 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 15:40:00 +0000
+Subject: [PATCH 107/131] media: mediatek: mt6768-cam: the DMA's frame buffer
+ control, an interrupt guard
+
+The first capture (boot-cam2, the test pattern at 1280x720 RAW8) saw one
+frame start, then an IMGO overrun at once and for good: about 400 000
+interrupts a second until the stream stopped, no frame written. The TG
+reports output requested but not ready (TG_INTER_ST 0x205), the DMA no
+error of its own (IMGO_ERR_STAT 0xffff0000 is the enable half, 31:16,
+with the status half clear), and SENINF's mux measures the generator's
+frames at 1280 x 723: the data arrives, the DMA does not take it.
+
+Against what the vendor's camera stack writes (its user-space CAMSV
+setup, the SMI driver's tables), the driver left out:
+- the frame buffer control: CTL1 is set to its mode bit at configuration,
+  the enable and bit 22 when the DMA starts, and every buffer is queued
+  by its address in FBC_IMGO_ENQ_ADDR and a raised count (IMGO_FBC bit
+  0). The driver now queues one address at every frame start (and the
+  first before the TG starts) instead of writing the base address; the
+  fbc parameter (read at stream start, writable at run time) brings back
+  the base-address way.
+- larb 3's setup: the command throttle (0x370223), the "configured" flag
+  and the outstanding request limit of each port.
+- the DMA FIFO's priority thresholds (CON2 0x0004f004, CON3 0x0002f002);
+  no frame headers (they would want an address of their own); TG_SEN_MODE
+  bit 16, which the vendor always sets.
+
+Which of these the DMA needs is not known yet: the CAM3 probe tries them
+one by one on boot-cam2.
+
+An overrun stays asserted while the DMA's FIFO is full, so an error
+source is now masked when it fires and armed again at the next frame
+start, and the interrupt rate has a budget (4000 a second): beyond it,
+or after 8 frames in a row with errors and no frame written, the TG and
+the interrupt sources go off and the queue reports an error. Sequence
+numbers are given at frame start; with the FBC, a frame end also checks
+the DMA's current address against the buffer it should have used and
+the FBC's drop counter. The register dump shows the FBC, the DMA's state
+registers and larb 3's, and a debugfs line with no value reads one
+register into the kernel log.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 393 +++++++++++++++---
+ 1 file changed, 340 insertions(+), 53 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 4ae7eb120..692081a73 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -18,6 +18,15 @@
+  * SMI larb 3 carries the camera's DMA. There is no IOMMU driver for this SoC
+  * yet, so the larb's ports are switched to physical addresses after every
+  * power-up of the domain, and buffers come from CMA below 4 GiB.
++ *
++ * The DMA (IMGO) takes its buffers through its frame buffer control (FBC),
++ * as the vendor's camera stack drives it: an address is queued, then the
++ * buffer count raised. With the fbc parameter off, the driver writes the
++ * base address at every frame start instead.
++ *
++ * An error interrupt is masked when it fires and armed again at the next
++ * frame start, and the interrupt rate has a budget: a DMA overrun stays
++ * asserted while the DMA's FIFO is full, and would fire at the pixel rate.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -110,12 +119,15 @@
+ #define CAMSV_INT_PASS1_DON		BIT(10)
+ #define CAMSV_INT_IMGO_ERR		BIT(16)
+ #define CAMSV_INT_IMGO_OVERRUN		BIT(17)
++#define CAMSV_INT_SW_PASS1_DON		BIT(20)	/* a frame into a queued buffer */
+ #define CAMSV_INT_ERRORS		(CAMSV_INT_TG_ERR | CAMSV_INT_TG_GBERR | \
+ 					 CAMSV_INT_IMGO_ERR | CAMSV_INT_IMGO_OVERRUN)
+ #define CAMSV_SW_CTL			0x0020
+ #define CAMSV_IMGO_RST_TRIG		BIT(0)
+ #define CAMSV_IMGO_RST_ST		BIT(1)
+ #define CAMSV_SW_RST			BIT(2)
++#define CAMSV_IMGO_FBC			0x002c
++#define CAMSV_IMGO_FBC_RCNT_INC		BIT(0)	/* one more buffer queued */
+ #define CAMSV_CLK_EN			0x0030
+ #define CAMSV_CLK_TG_DP			BIT(0)
+ #define CAMSV_CLK_PAK_DP		BIT(2)
+@@ -126,6 +138,22 @@
+ #define CAMSV_PAK_MODE			GENMASK(2, 0)
+ #define CAMSV_PAK_RAW10			2
+ #define CAMSV_PAK_RAW8			3
++
++/*
++ * IMGO's frame buffer control: the mode bit is set at configuration, the
++ * enable and bit 22 when the DMA starts (bit 22's meaning is not known;
++ * the vendor sets it). The second register counts: buffers available
++ * (6:0), queued (13:8), written (21:16) and frames dropped (31:24).
++ */
++#define CAMSV_FBC_IMGO_CTL1		0x0110
++#define CAMSV_FBC_EN			BIT(15)
++#define CAMSV_FBC_MODE			BIT(16)
++#define CAMSV_FBC_BIT22			BIT(22)
++#define CAMSV_FBC_IMGO_CTL2		0x0114
++#define CAMSV_FBC_DROP_CNT		GENMASK(31, 24)
++#define CAMSV_FBC_IMGO_ENQ_ADDR		0x0118
++#define CAMSV_FBC_IMGO_CUR_ADDR		0x011c
++
+ #define CAMSV_IMGO_BASE_ADDR		0x0220
+ #define CAMSV_IMGO_OFST_ADDR		0x0228
+ #define CAMSV_IMGO_XSIZE		0x0230
+@@ -135,10 +163,17 @@
+ #define CAMSV_STRIDE_BUS_SIZE_EN	BIT(24)
+ #define CAMSV_IMGO_CON			0x023c
+ #define CAMSV_IMGO_CON_VAL		0x80000080	/* burst 8, FIFO 0x80 */
++/* the FIFO's priority thresholds, as the vendor writes them */
++#define CAMSV_IMGO_CON2			0x0240
++#define CAMSV_IMGO_CON2_VAL		0x0004f004
++#define CAMSV_IMGO_CON3			0x0244
++#define CAMSV_IMGO_CON3_VAL		0x0002f002
+ #define CAMSV_IMGO_CROP			0x0248
+-#define CAMSV_IMGO_ERR_STAT		0x0444
++#define CAMSV_IMGO_ERR_STAT		0x0444	/* status 15:0, enables 31:16 */
++#define CAMSV_DMA_FRAME_HEADER_EN	0x0e00	/* bit 0: a header per frame */
+ #define CAMSV_TG_SEN_MODE		0x0500
+ #define CAMSV_TG_CMOS_EN		BIT(0)
++#define CAMSV_TG_BIT16			BIT(16)	/* the vendor sets it always */
+ #define CAMSV_TG_VF_CON			0x0504
+ #define CAMSV_TG_VFDATA_EN		BIT(0)
+ #define CAMSV_TG_GRAB_PXL		0x0508
+@@ -151,11 +186,30 @@
+ #define CAMSV_TG_FRMSIZE_ST		0x0538
+ #define CAMSV_TG_INTER_ST		0x053c
+ 
+-/* SMI larb 3: a port uses physical addresses with its MMU_EN bit clear */
++/*
++ * SMI larb 3: a port uses physical addresses with its MMU_EN bit clear.
++ * The command throttle, the "configured" flag and the ports' outstanding
++ * request limits hold what the vendor's SMI driver writes for larb 3.
++ */
++#define SMI_LARB_STAT			0x0000
++#define SMI_LARB_CMD_THRT_CON		0x0024
++#define SMI_LARB_CMD_THRT_VAL		0x00370223
++#define SMI_LARB_SW_FLAG		0x0040
++#define SMI_LARB_FIFO_STAT		0x00b0
++#define SMI_LARB_BUS_STAT		0x00b4
++#define SMI_LARB_OSTDL_PORT(port)	(0x0200 + 4 * (port))
+ #define SMI_LARB_NONSEC_CON(port)	(0x0380 + 4 * (port))
+ #define SMI_LARB_MMU_EN			BIT(0)
+ #define SMI_LARB3_PORTS			21
+ 
++/* the IRQ budget: far above three interrupts per frame at 120 fps */
++#define MTK_CAM_IRQ_BUDGET		4000	/* a second */
++#define MTK_CAM_BAD_FRAMES		8	/* frames with errors, no data */
++
++static bool fbc = true;
++module_param(fbc, bool, 0644);
++MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control (read at stream start)");
++
+ #define MTK_CAM_MIN_W			64
+ #define MTK_CAM_MIN_H			64
+ #define MTK_CAM_MAX_W			4096
+@@ -217,10 +271,15 @@ struct mtk_cam_stats {
+ 	u32 irqs;
+ 	u32 sof;
+ 	u32 done;
++	u32 sw_done;
+ 	u32 scratch;
+ 	u32 errors;
++	u32 overruns;
++	u32 dropped;
++	u32 addr_mismatch;
+ 	u32 last_status;
+ 	u32 last_error;
++	u32 last_cur_addr;
+ };
+ 
+ struct mtk_cam {
+@@ -262,6 +321,17 @@ struct mtk_cam {
+ 	u32 sequence;
+ 	struct mtk_cam_stats stats;
+ 
++	/* the stream's settings and the interrupt guard, under irqlock */
++	bool fbc;		/* the fbc parameter, read at stream start */
++	bool storm;		/* the budget ran out: interrupts off */
++	u32 int_en;		/* the sources armed now */
++	u32 int_en_all;		/* the sources armed at a frame start */
++	u32 frame_errors;	/* error sources seen since the frame start */
++	u32 bad_frames;		/* frames in a row with errors and no data */
++	u32 drop_cnt;		/* FBC's drop counter at the last frame end */
++	unsigned long budget_end;	/* jiffies: the budget's window */
++	u32 budget_irqs;
++
+ 	struct dentry *debugfs;
+ };
+ 
+@@ -320,14 +390,26 @@ static const struct mtk_cam_format *mtk_cam_find_code(u32 code)
+ 	return NULL;
+ }
+ 
++/* the outstanding request limit of each of larb 3's ports, by port */
++static const u8 mtk_cam_larb3_ostdl[SMI_LARB3_PORTS] = {
++	0x16, 0x14, 0x02, 0x02, 0x02, 0x02, 0x04, 0x02, 0x02, 0x02, 0x02,
++	0x02, 0x04, 0x04, 0x04, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
++};
++
+ /* SMI larb 3: lost with the domain, so set after every power-up */
+-static void mtk_cam_larb_physical(struct mtk_cam *cam)
++static void mtk_cam_larb_setup(struct mtk_cam *cam)
+ {
+ 	unsigned int port;
+ 
+-	for (port = 0; port < SMI_LARB3_PORTS; port++)
++	mtk_cam_wr(cam, cam->larb, SMI_LARB_CMD_THRT_CON,
++		   SMI_LARB_CMD_THRT_VAL);
++	mtk_cam_wr(cam, cam->larb, SMI_LARB_SW_FLAG, 1);
++	for (port = 0; port < SMI_LARB3_PORTS; port++) {
++		mtk_cam_wr(cam, cam->larb, SMI_LARB_OSTDL_PORT(port),
++			   mtk_cam_larb3_ostdl[port]);
+ 		mtk_cam_mask(cam, cam->larb, SMI_LARB_NONSEC_CON(port),
+ 			     SMI_LARB_MMU_EN, 0);
++	}
+ }
+ 
+ /* ------------------------------------------------------------------------
+@@ -527,6 +609,28 @@ static int mtk_camsv_reset(struct mtk_cam *cam)
+ 	return ret;
+ }
+ 
++/*
++ * Queue a buffer to the frame buffer control: its address, then one more
++ * in the count. Called with the device powered (streaming, or the IRQ).
++ */
++static void mtk_camsv_fbc_push(struct mtk_cam *cam, dma_addr_t addr)
++{
++	void __iomem *c = cam->camsv;
++
++	writel(lower_32_bits(addr), c + CAMSV_FBC_IMGO_ENQ_ADDR);
++	writel(readl(c + CAMSV_IMGO_FBC) | CAMSV_IMGO_FBC_RCNT_INC,
++	       c + CAMSV_IMGO_FBC);
++}
++
++/* the buffer for the frame after the one starting now */
++static void mtk_camsv_program(struct mtk_cam *cam, dma_addr_t addr)
++{
++	if (cam->fbc)
++		mtk_camsv_fbc_push(cam, addr);
++	else
++		writel(lower_32_bits(addr), cam->camsv + CAMSV_IMGO_BASE_ADDR);
++}
++
+ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ {
+ 	const struct mtk_cam_format *cf = cam->cfmt;
+@@ -544,7 +648,7 @@ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ 		   CAMSV_CLK_TG_DP | CAMSV_CLK_PAK_DP | CAMSV_CLK_DMA_DP);
+ 
+ 	/* the TG grabs the whole frame, one pixel per clock, from (0, 0) */
+-	mtk_cam_wr(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_CMOS_EN);
++	mtk_cam_wr(cam, c, CAMSV_TG_SEN_MODE, CAMSV_TG_CMOS_EN | CAMSV_TG_BIT16);
+ 	mtk_cam_wr(cam, c, CAMSV_TG_VF_CON, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_TG_PATH_CFG, CAMSV_TG_PATH_CFG_VAL);
+ 	mtk_cam_wr(cam, c, CAMSV_TG_GRAB_PXL,
+@@ -558,11 +662,28 @@ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_STRIDE, bpl | CAMSV_STRIDE_BUS_SIZE_EN |
+ 		   FIELD_PREP(CAMSV_STRIDE_BUS_SIZE, 1));
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_CON, CAMSV_IMGO_CON_VAL);
++	mtk_cam_wr(cam, c, CAMSV_IMGO_CON2, CAMSV_IMGO_CON2_VAL);
++	mtk_cam_wr(cam, c, CAMSV_IMGO_CON3, CAMSV_IMGO_CON3_VAL);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_CROP, 0);
++	/* no frame headers: they would go to an address of their own */
++	mtk_cam_wr(cam, c, CAMSV_DMA_FRAME_HEADER_EN, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_BASE_ADDR, lower_32_bits(first));
+ 
+-	mtk_cam_wr(cam, c, CAMSV_INT_EN, CAMSV_INT_SOF | CAMSV_INT_PASS1_DON |
+-		   CAMSV_INT_ERRORS);
++	/* the frame buffer control: configured, enabled, the first buffer */
++	mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, 0);
++	if (cam->fbc) {
++		mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_MODE);
++		mtk_cam_wr(cam, c, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_MODE |
++			   CAMSV_FBC_EN | CAMSV_FBC_BIT22);
++		mtk_camsv_fbc_push(cam, first);
++	}
++	cam->drop_cnt = FIELD_GET(CAMSV_FBC_DROP_CNT,
++				  mtk_cam_rd(cam, c, CAMSV_FBC_IMGO_CTL2));
++
++	cam->int_en_all = CAMSV_INT_SOF | CAMSV_INT_PASS1_DON |
++			  CAMSV_INT_SW_PASS1_DON | CAMSV_INT_ERRORS;
++	cam->int_en = cam->int_en_all;
++	mtk_cam_wr(cam, c, CAMSV_INT_EN, cam->int_en);
+ 	mtk_cam_wr(cam, c, CAMSV_MODULE_EN, CAMSV_TG_EN | CAMSV_PAK_EN |
+ 		   CAMSV_IMGO_EN | CAMSV_DB_EN);
+ 	mtk_cam_wr(cam, c, CAMSV_TG_VF_CON, CAMSV_TG_VFDATA_EN);
+@@ -573,6 +694,8 @@ static void mtk_camsv_stop(struct mtk_cam *cam)
+ 	mtk_cam_wr(cam, cam->camsv, CAMSV_TG_VF_CON, 0);
+ 	mtk_cam_wr(cam, cam->camsv, CAMSV_INT_EN, 0);
+ 	mtk_cam_wr(cam, cam->camsv, CAMSV_MODULE_EN, 0);
++	/* no queued address may outlive the stream's buffers */
++	mtk_cam_wr(cam, cam->camsv, CAMSV_FBC_IMGO_CTL1, 0);
+ 	mtk_camsv_reset(cam);
+ }
+ 
+@@ -589,19 +712,123 @@ static dma_addr_t mtk_cam_take_next(struct mtk_cam *cam)
+ 	return buf ? buf->addr : cam->scratch_addr;
+ }
+ 
++/* the sequence number was given at the frame's start */
+ static void mtk_cam_complete(struct mtk_cam *cam, struct mtk_cam_buffer *buf,
+ 			     enum vb2_buffer_state state)
+ {
+ 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
+-	buf->vb.sequence = cam->sequence;
+ 	buf->vb.field = V4L2_FIELD_NONE;
+ 	vb2_buffer_done(&buf->vb.vb2_buf, state);
+ }
+ 
++/*
++ * The interrupt guard's last resort, under irqlock: the TG and every
++ * interrupt source off for the rest of the stream, and the queue in error,
++ * so that userspace learns at once and stops the stream.
++ */
++static void mtk_cam_irq_give_up(struct mtk_cam *cam, const char *why)
++{
++	void __iomem *c = cam->camsv;
++
++	cam->storm = true;
++	cam->int_en = 0;
++	writel(0, c + CAMSV_INT_EN);
++	writel(0, c + CAMSV_TG_VF_CON);
++	dev_err(cam->dev,
++		"%s: CAMSV stopped; last status 0x%08x, IMGO 0x%08x, TG 0x%08x, FBC 0x%08x\n",
++		why, cam->stats.last_status, readl(c + CAMSV_IMGO_ERR_STAT),
++		readl(c + CAMSV_TG_INTER_ST), readl(c + CAMSV_FBC_IMGO_CTL2));
++	vb2_queue_error(&cam->queue);
++}
++
++/* true once this second's interrupts exceed the budget */
++static bool mtk_cam_irq_over_budget(struct mtk_cam *cam)
++{
++	if (time_after(jiffies, cam->budget_end)) {
++		cam->budget_end = jiffies + HZ;
++		cam->budget_irqs = 0;
++	}
++	return ++cam->budget_irqs > MTK_CAM_IRQ_BUDGET;
++}
++
++/* a frame written: it went to the buffer latched at its start */
++static void mtk_cam_frame_done(struct mtk_cam *cam)
++{
++	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
++	void __iomem *c = cam->camsv;
++	u32 drops, cur;
++
++	cam->stats.done++;
++	cam->bad_frames = 0;
++
++	if (cam->frame_errors & (CAMSV_INT_IMGO_ERR | CAMSV_INT_IMGO_OVERRUN))
++		state = VB2_BUF_STATE_ERROR;
++
++	if (cam->fbc) {
++		/* a frame the FBC dropped wrote nothing */
++		drops = FIELD_GET(CAMSV_FBC_DROP_CNT,
++				  readl(c + CAMSV_FBC_IMGO_CTL2));
++		if (drops != cam->drop_cnt) {
++			cam->stats.dropped += (drops - cam->drop_cnt) & 0xff;
++			cam->drop_cnt = drops;
++			state = VB2_BUF_STATE_ERROR;
++		}
++
++		/* which buffer the DMA used: kept to check the bookkeeping */
++		cur = readl(c + CAMSV_FBC_IMGO_CUR_ADDR);
++		cam->stats.last_cur_addr = cur;
++		if (cam->cur && cur != lower_32_bits(cam->cur->addr) &&
++		    cam->stats.addr_mismatch++ < 3)
++			dev_info(cam->dev,
++				 "frame %u ended at DMA address 0x%08x, its buffer is at 0x%08x\n",
++				 cam->cur->vb.sequence, cur,
++				 lower_32_bits(cam->cur->addr));
++	}
++
++	if (cam->cur) {
++		mtk_cam_complete(cam, cam->cur, state);
++		cam->cur = NULL;
++	} else {
++		cam->stats.scratch++;
++	}
++}
++
++/*
++ * A frame starts: the buffer programmed before it is latched now (the
++ * registers are double-buffered, the FBC hands out its queued addresses in
++ * order), so program the one after it.
++ */
++static void mtk_cam_frame_start(struct mtk_cam *cam)
++{
++	cam->stats.sof++;
++
++	if (cam->frame_errors && ++cam->bad_frames >= MTK_CAM_BAD_FRAMES) {
++		mtk_cam_irq_give_up(cam, "frames keep failing");
++		return;
++	}
++	cam->frame_errors = 0;
++
++	/* the error sources masked in the last frame are armed again */
++	if (cam->int_en != cam->int_en_all) {
++		cam->int_en = cam->int_en_all;
++		writel(cam->int_en, cam->camsv + CAMSV_INT_EN);
++	}
++
++	if (cam->cur) {
++		/* the last frame's end was not seen: give it back */
++		mtk_cam_complete(cam, cam->cur, VB2_BUF_STATE_ERROR);
++	}
++	cam->cur = cam->next;
++	if (cam->cur)
++		cam->cur->vb.sequence = cam->sequence;
++	cam->sequence++;
++	mtk_camsv_program(cam, mtk_cam_take_next(cam));
++}
++
+ static irqreturn_t mtk_cam_irq(int irq, void *data)
+ {
+ 	struct mtk_cam *cam = data;
+-	u32 status;
++	u32 status, errors;
+ 
+ 	/* the domain may be off: then the block is not ours to read */
+ 	if (!READ_ONCE(cam->powered))
+@@ -615,43 +842,51 @@ static irqreturn_t mtk_cam_irq(int irq, void *data)
+ 	cam->stats.irqs++;
+ 	cam->stats.last_status = status;
+ 
+-	if (status & CAMSV_INT_ERRORS) {
++	/* a late one after the guard gave up: the sources stay off */
++	if (cam->storm) {
++		writel(0, cam->camsv + CAMSV_INT_EN);
++		goto out;
++	}
++	if (mtk_cam_irq_over_budget(cam)) {
++		mtk_cam_irq_give_up(cam, "interrupt storm");
++		goto out;
++	}
++
++	/*
++	 * An error source is masked until the next frame start: an overrun
++	 * stays asserted while the DMA's FIFO is full.
++	 */
++	errors = status & CAMSV_INT_ERRORS;
++	if (errors) {
+ 		cam->stats.errors++;
++		if (errors & CAMSV_INT_IMGO_OVERRUN)
++			cam->stats.overruns++;
+ 		cam->stats.last_error = status;
++		cam->int_en &= ~errors;
++		writel(cam->int_en, cam->camsv + CAMSV_INT_EN);
+ 		dev_warn_ratelimited(cam->dev,
+-				     "CAMSV error: status 0x%08x, IMGO 0x%08x, TG 0x%08x\n",
++				     "CAMSV error: status 0x%08x, IMGO 0x%08x, TG 0x%08x, FBC 0x%08x\n",
+ 				     status,
+ 				     readl(cam->camsv + CAMSV_IMGO_ERR_STAT),
+-				     readl(cam->camsv + CAMSV_TG_INTER_ST));
+-	}
+-
+-	/* a frame written: it went to the buffer latched at its start */
+-	if (status & CAMSV_INT_PASS1_DON) {
+-		cam->stats.done++;
+-		if (cam->cur) {
+-			mtk_cam_complete(cam, cam->cur, VB2_BUF_STATE_DONE);
+-			cam->cur = NULL;
+-		} else {
+-			cam->stats.scratch++;
+-		}
+-		cam->sequence++;
++				     readl(cam->camsv + CAMSV_TG_INTER_ST),
++				     readl(cam->camsv + CAMSV_FBC_IMGO_CTL2));
+ 	}
+ 
+ 	/*
+-	 * A frame starts: the address written before it is latched now (the
+-	 * registers are double-buffered), so program the one after it.
++	 * Errors that come with a frame's end belong to that frame; any
++	 * other, to the frame running (or starting) now.
+ 	 */
+-	if (status & CAMSV_INT_SOF) {
+-		cam->stats.sof++;
+-		if (cam->cur) {
+-			/* the last frame's end was not seen: give it back */
+-			mtk_cam_complete(cam, cam->cur, VB2_BUF_STATE_ERROR);
+-			cam->sequence++;
+-		}
+-		cam->cur = cam->next;
+-		writel(lower_32_bits(mtk_cam_take_next(cam)),
+-		       cam->camsv + CAMSV_IMGO_BASE_ADDR);
++	if (status & CAMSV_INT_SW_PASS1_DON)
++		cam->stats.sw_done++;
++	if (status & CAMSV_INT_PASS1_DON) {
++		cam->frame_errors |= errors;
++		errors = 0;
++		mtk_cam_frame_done(cam);
+ 	}
++	if (status & CAMSV_INT_SOF)
++		mtk_cam_frame_start(cam);
++	cam->frame_errors |= errors;
++out:
+ 	spin_unlock(&cam->irqlock);
+ 
+ 	return IRQ_HANDLED;
+@@ -918,6 +1153,12 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	spin_lock_irqsave(&cam->irqlock, flags);
+ 	cam->sequence = 0;
+ 	memset(&cam->stats, 0, sizeof(cam->stats));
++	cam->fbc = READ_ONCE(fbc);
++	cam->storm = false;
++	cam->frame_errors = 0;
++	cam->bad_frames = 0;
++	cam->budget_end = jiffies + HZ;
++	cam->budget_irqs = 0;
+ 	cam->cur = NULL;
+ 	first = mtk_cam_take_next(cam);
+ 	spin_unlock_irqrestore(&cam->irqlock, flags);
+@@ -927,8 +1168,9 @@ static int mtk_cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (ret)
+ 		goto err_camsv;
+ 
+-	dev_dbg(cam->dev, "streaming %ux%u %p4cc\n", cam->fmt.width,
+-		cam->fmt.height, &cam->fmt.pixelformat);
++	dev_info(cam->dev, "streaming %ux%u %p4cc, %s\n", cam->fmt.width,
++		 cam->fmt.height, &cam->fmt.pixelformat,
++		 cam->fbc ? "buffers through the FBC" : "buffers by base address");
+ 	return 0;
+ 
+ err_camsv:
+@@ -956,9 +1198,12 @@ static void mtk_cam_stop_streaming(struct vb2_queue *q)
+ 	mtk_camsv_stop(cam);
+ 	synchronize_irq(cam->irq);
+ 
+-	dev_info(cam->dev, "stopped: %u frame starts, %u frames, %u to scratch, %u errors\n",
+-		 cam->stats.sof, cam->stats.done, cam->stats.scratch,
+-		 cam->stats.errors);
++	dev_info(cam->dev,
++		 "stopped: %u frame starts, %u frames (%u by the FBC), %u to scratch, %u errors (%u overruns), %u dropped, %u address mismatches, %u interrupts%s\n",
++		 cam->stats.sof, cam->stats.done, cam->stats.sw_done,
++		 cam->stats.scratch, cam->stats.errors, cam->stats.overruns,
++		 cam->stats.dropped, cam->stats.addr_mismatch, cam->stats.irqs,
++		 cam->storm ? ", the guard stopped it" : "");
+ 
+ 	pm_runtime_put_sync(cam->dev);
+ 	video_device_pipeline_stop(&cam->vdev);
+@@ -1015,8 +1260,14 @@ static const struct {
+ 	{ "CAMSV_DATE_CODE", MTK_CAM_BLOCK_CAMSV, CAMSV_DATE_CODE },
+ 	{ "CAMSV_PROJ_CODE", MTK_CAM_BLOCK_CAMSV, CAMSV_PROJ_CODE },
+ 	{ "CAMSV_PAK", MTK_CAM_BLOCK_CAMSV, CAMSV_PAK },
+-	{ "CAMSV_FBC_IMGO_CTL1", MTK_CAM_BLOCK_CAMSV, 0x0110 },
+-	{ "CAMSV_FBC_IMGO_CTL2", MTK_CAM_BLOCK_CAMSV, 0x0114 },
++	{ "CAMSV_FBC_IMGO_CTL1", MTK_CAM_BLOCK_CAMSV, CAMSV_FBC_IMGO_CTL1 },
++	{ "CAMSV_FBC_IMGO_CTL2", MTK_CAM_BLOCK_CAMSV, CAMSV_FBC_IMGO_CTL2 },
++	{ "CAMSV_FBC_IMGO_ENQ_ADDR", MTK_CAM_BLOCK_CAMSV, CAMSV_FBC_IMGO_ENQ_ADDR },
++	{ "CAMSV_FBC_IMGO_CUR_ADDR", MTK_CAM_BLOCK_CAMSV, CAMSV_FBC_IMGO_CUR_ADDR },
++	{ "CAMSV_DMA_SOFT_RSTSTAT", MTK_CAM_BLOCK_CAMSV, 0x0200 },
++	{ "CAMSV_DMA_SOFT_RESET", MTK_CAM_BLOCK_CAMSV, 0x0210 },
++	{ "CAMSV_LAST_ULTRA_EN", MTK_CAM_BLOCK_CAMSV, 0x0214 },
++	{ "CAMSV_SPECIAL_FUN_EN", MTK_CAM_BLOCK_CAMSV, 0x0218 },
+ 	{ "CAMSV_IMGO_BASE_ADDR", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_BASE_ADDR },
+ 	{ "CAMSV_IMGO_OFST_ADDR", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_OFST_ADDR },
+ 	{ "CAMSV_IMGO_XSIZE", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_XSIZE },
+@@ -1025,7 +1276,13 @@ static const struct {
+ 	{ "CAMSV_IMGO_CON", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_CON },
+ 	{ "CAMSV_IMGO_CON2", MTK_CAM_BLOCK_CAMSV, 0x0240 },
+ 	{ "CAMSV_IMGO_CON3", MTK_CAM_BLOCK_CAMSV, 0x0244 },
++	{ "CAMSV_DMA_ERR_CTRL", MTK_CAM_BLOCK_CAMSV, 0x0440 },
+ 	{ "CAMSV_IMGO_ERR_STAT", MTK_CAM_BLOCK_CAMSV, CAMSV_IMGO_ERR_STAT },
++	{ "CAMSV_DMA_DEBUG_ADDR", MTK_CAM_BLOCK_CAMSV, 0x046c },
++	{ "CAMSV_DMA_DEBUG_SEL", MTK_CAM_BLOCK_CAMSV, 0x0488 },
++	{ "CAMSV_DMA_BW_SELF_TEST", MTK_CAM_BLOCK_CAMSV, 0x048c },
++	{ "CAMSV_FRAME_HEADER_EN", MTK_CAM_BLOCK_CAMSV, CAMSV_DMA_FRAME_HEADER_EN },
++	{ "CAMSV_IMGO_FH_BASE_ADDR", MTK_CAM_BLOCK_CAMSV, 0x0e04 },
+ 	{ "CAMSV_TG_SEN_MODE", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_SEN_MODE },
+ 	{ "CAMSV_TG_VF_CON", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_VF_CON },
+ 	{ "CAMSV_TG_GRAB_PXL", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_GRAB_PXL },
+@@ -1039,8 +1296,21 @@ static const struct {
+ 	{ "CAMSV_TG_FRM_CNT_ST", MTK_CAM_BLOCK_CAMSV, 0x0534 },
+ 	{ "CAMSV_TG_FRMSIZE_ST", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_FRMSIZE_ST },
+ 	{ "CAMSV_TG_INTER_ST", MTK_CAM_BLOCK_CAMSV, CAMSV_TG_INTER_ST },
++	{ "CAMSV_TG_TIME_STAMP", MTK_CAM_BLOCK_CAMSV, 0x0570 },
++	{ "LARB3_STAT", MTK_CAM_BLOCK_LARB, SMI_LARB_STAT },
++	{ "LARB3_CON", MTK_CAM_BLOCK_LARB, 0x0010 },
++	{ "LARB3_CMD_THRT_CON", MTK_CAM_BLOCK_LARB, SMI_LARB_CMD_THRT_CON },
++	{ "LARB3_SW_FLAG", MTK_CAM_BLOCK_LARB, SMI_LARB_SW_FLAG },
++	{ "LARB3_FIFO_STAT", MTK_CAM_BLOCK_LARB, SMI_LARB_FIFO_STAT },
++	{ "LARB3_BUS_STAT", MTK_CAM_BLOCK_LARB, SMI_LARB_BUS_STAT },
++	{ "LARB3_EXT_ONGOING", MTK_CAM_BLOCK_LARB, 0x00c8 },
++	{ "LARB3_INT_ONGOING", MTK_CAM_BLOCK_LARB, 0x00cc },
++	{ "LARB3_OSTDL_PORT0", MTK_CAM_BLOCK_LARB, SMI_LARB_OSTDL_PORT(0) },
++	{ "LARB3_OSTDL_PORT12", MTK_CAM_BLOCK_LARB, SMI_LARB_OSTDL_PORT(12) },
+ 	{ "LARB3_NONSEC_CON0", MTK_CAM_BLOCK_LARB, SMI_LARB_NONSEC_CON(0) },
+ 	{ "LARB3_NONSEC_CON12", MTK_CAM_BLOCK_LARB, SMI_LARB_NONSEC_CON(12) },
++	{ "LARB3_NONSEC_CON13", MTK_CAM_BLOCK_LARB, SMI_LARB_NONSEC_CON(13) },
++	{ "LARB3_NONSEC_CON14", MTK_CAM_BLOCK_LARB, SMI_LARB_NONSEC_CON(14) },
+ };
+ 
+ static void __iomem *mtk_cam_block(struct mtk_cam *cam, unsigned int block)
+@@ -1061,16 +1331,24 @@ static int mtk_cam_regs_show(struct seq_file *m, void *unused)
+ 	struct mtk_cam_stats stats;
+ 	unsigned long flags;
+ 	unsigned int i;
++	bool storm, mode;
++	u32 int_en;
+ 
+ 	spin_lock_irqsave(&cam->irqlock, flags);
+ 	stats = cam->stats;
++	storm = cam->storm;
++	mode = cam->fbc;
++	int_en = cam->int_en;
+ 	spin_unlock_irqrestore(&cam->irqlock, flags);
+ 
+-	seq_printf(m, "irqs %u sof %u done %u scratch %u errors %u\n",
++	/* the first line's start is what the capture scripts parse */
++	seq_printf(m, "irqs %u sof %u done %u scratch %u errors %u overruns %u sw_done %u dropped %u mismatch %u storm %d fbc %d\n",
+ 		   stats.irqs, stats.sof, stats.done, stats.scratch,
+-		   stats.errors);
+-	seq_printf(m, "last status 0x%08x, last error 0x%08x\n",
+-		   stats.last_status, stats.last_error);
++		   stats.errors, stats.overruns, stats.sw_done, stats.dropped,
++		   stats.addr_mismatch, storm, mode);
++	seq_printf(m, "last status 0x%08x, last error 0x%08x, armed 0x%08x, last DMA address 0x%08x\n",
++		   stats.last_status, stats.last_error, int_en,
++		   stats.last_cur_addr);
+ 
+ 	if (pm_runtime_get_if_active(cam->dev) <= 0) {
+ 		seq_puts(m, "powered off: no registers\n");
+@@ -1091,7 +1369,11 @@ static int mtk_cam_regs_open(struct inode *inode, struct file *file)
+ 	return single_open(file, mtk_cam_regs_show, inode->i_private);
+ }
+ 
+-/* "<seninf|camsv|larb> <offset> <value>" in hex, only while powered */
++/*
++ * "<seninf|camsv|larb> <offset> <value>" in hex writes a register, and
++ * "<seninf|camsv|larb> <offset>" reads one into the kernel log (not CAMSV
++ * 0x1c: that read clears the interrupt status). Only while powered.
++ */
+ static ssize_t mtk_cam_regs_write(struct file *file, const char __user *ubuf,
+ 				  size_t len, loff_t *ppos)
+ {
+@@ -1099,7 +1381,7 @@ static ssize_t mtk_cam_regs_write(struct file *file, const char __user *ubuf,
+ 	char buf[64], name[8];
+ 	unsigned int block;
+ 	u32 reg, val;
+-	int ret;
++	int n, ret;
+ 
+ 	if (len >= sizeof(buf))
+ 		return -EINVAL;
+@@ -1107,7 +1389,8 @@ static ssize_t mtk_cam_regs_write(struct file *file, const char __user *ubuf,
+ 		return -EFAULT;
+ 	buf[len] = '\0';
+ 
+-	if (sscanf(buf, "%7s %x %x", name, &reg, &val) != 3 || reg & 3)
++	n = sscanf(buf, "%7s %x %x", name, &reg, &val);
++	if (n < 2 || reg & 3)
+ 		return -EINVAL;
+ 	if (!strcmp(name, "seninf") && reg < 0x8000)
+ 		block = MTK_CAM_BLOCK_SENINF;
+@@ -1121,10 +1404,14 @@ static ssize_t mtk_cam_regs_write(struct file *file, const char __user *ubuf,
+ 	ret = pm_runtime_get_if_active(cam->dev);
+ 	if (ret <= 0)
+ 		return -EAGAIN;
+-	mtk_cam_wr(cam, mtk_cam_block(cam, block), reg, val);
++	if (n == 2)
++		val = mtk_cam_rd(cam, mtk_cam_block(cam, block), reg);
++	else
++		mtk_cam_wr(cam, mtk_cam_block(cam, block), reg, val);
+ 	pm_runtime_put(cam->dev);
+ 
+-	dev_info(cam->dev, "debugfs: %s 0x%04x = 0x%08x\n", name, reg, val);
++	dev_info(cam->dev, "debugfs: %s 0x%04x %s 0x%08x\n", name, reg,
++		 n == 2 ? "reads" : "=", val);
+ 	return len;
+ }
+ 
+@@ -1152,7 +1439,7 @@ static int mtk_cam_runtime_resume(struct device *dev)
+ 		return ret;
+ 
+ 	WRITE_ONCE(cam->powered, true);
+-	mtk_cam_larb_physical(cam);
++	mtk_cam_larb_setup(cam);
+ 	enable_irq(cam->irq);
+ 	return 0;
+ }
+-- 
+2.53.0
+

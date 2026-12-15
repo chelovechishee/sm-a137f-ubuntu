@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-report: a file about the phone for whoever helps with a problem, in
+# Documents, in a window that says where the file is and what to do with
+# it. In the app grid's Utilities folder (a13-phone's UTILITIES).
+[Desktop Entry]
+Type=Application
+Name=Problem report
+Name[ru]=Отчёт о проблеме
+Comment=A file about the phone for whoever helps you with a problem
+Comment[ru]=Файл о телефоне для того, кто помогает с проблемой
+Keywords=report;problem;bug;logs;journal;
+Keywords[ru]=отчёт;проблема;ошибка;журнал;
+Exec=a13-report --window
+Icon=text-x-generic
+Terminal=false
+StartupNotify=true
+Categories=Utility;X-GNOME-Utilities;

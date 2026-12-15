@@ -1,0 +1,135 @@
+From 82b0a2f53231634a65d73edcdf180b523a17d109 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 18:57:19 +0000
+Subject: [PATCH 163/174] arm64: dts: mediatek: a13ve: the eMMC in HS400
+
+The eMMC's pins get the settings Samsung's kernel gives them (drive 4,
+CMD/DAT/RST pulled up and CLK/DS pulled down through R1/R0; LK leaves
+drive 1), and the card HS200 and HS400 at 1.8 V with Samsung's data
+strobe delay. Its I/O supply is the PMIC's VIO18, fixed at 1.8 V and
+always on, so there is no vqmmc and no voltage switch, as in Samsung's
+DT, which runs this card in HS400. From the 384 MHz MSDCPLL LK sets up
+the bus runs at 192 MHz.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/cust_mt6768_msdc.dtsi
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/a13ve_eur_open_w00_r00.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 83 +++++++++++++++++--
+ 1 file changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index d77781f92..bf5c034b9 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -15,8 +15,8 @@
+  * shows a log of this one after a restart.
+  *
+  * Stage 0: the cores, the memory, the framebuffer. Stage 1: the clocks,
+- * the eMMC (at High Speed for now), the USB device port. Stage 2: the
+- * pins, the PMIC (MT6358) and the keys, the touchscreen. Stage 3: sound.
++ * the eMMC, the USB device port. Stage 2: the pins, the PMIC (MT6358)
++ * and the keys, the touchscreen. Stage 3: sound.
+  */
+ 
+ /dts-v1/;
+@@ -1223,14 +1223,26 @@ &mipi_tx0 {
+ 	status = "okay";
+ };
+ 
++/*
++ * The eMMC (Samsung, eMMC 5.1) on MSDC0. Its I/O supply (VCCQ) is the
++ * PMIC's VIO18, a fixed 1.8 V that is always on, and VCC is VEMC: there
++ * is no voltage to switch, so no vqmmc, as in Samsung's DT, which runs
++ * the same card in HS400 at the same pin settings. HS200 is tuned from
++ * the 384 MHz MSDCPLL LK sets up (192 MHz), then HS400 with Samsung's
++ * data strobe delay (DLY1 tuned, DLY3 its value). A failed or narrow
++ * tuning or a run of bus errors steps the card down to HS200, then to
++ * High Speed; mtk_sd.max_timing=hs or =hs200 limits it from the start.
++ */
+ &mmc0 {
+-	/* the pins as LK set them up: no pin controller yet */
+ 	pinctrl-names = "default", "state_uhs";
+-	pinctrl-0 = <>;
+-	pinctrl-1 = <>;
++	pinctrl-0 = <&mmc0_pins>;
++	pinctrl-1 = <&mmc0_pins_uhs>;
+ 	bus-width = <8>;
+-	max-frequency = <52000000>;
++	max-frequency = <200000000>;
+ 	cap-mmc-highspeed;
++	mmc-hs200-1_8v;
++	mmc-hs400-1_8v;
++	hs400-ds-delay = <0x12814>;
+ 	non-removable;
+ 	no-sd;
+ 	no-sdio;
+@@ -1438,6 +1450,65 @@ pins-i2s {
+ 		};
+ 	};
+ 
++	/*
++	 * The eMMC's pins as Samsung's kernel sets them: drive 4 (the raw
++	 * field), CMD, DAT and RST pulled up and CLK and DS pulled down
++	 * through R1/R0. LK leaves the same pulls with drive 1. The 1.8 V
++	 * state is never chosen (no vqmmc) and only repeats the drive.
++	 */
++	mmc0_pins: mmc0-pins {
++		pins-cmd-dat {
++			pinmux = <PINMUX_GPIO123__FUNC_MSDC0_DAT0>,
++				 <PINMUX_GPIO128__FUNC_MSDC0_DAT1>,
++				 <PINMUX_GPIO125__FUNC_MSDC0_DAT2>,
++				 <PINMUX_GPIO132__FUNC_MSDC0_DAT3>,
++				 <PINMUX_GPIO126__FUNC_MSDC0_DAT4>,
++				 <PINMUX_GPIO129__FUNC_MSDC0_DAT5>,
++				 <PINMUX_GPIO127__FUNC_MSDC0_DAT6>,
++				 <PINMUX_GPIO130__FUNC_MSDC0_DAT7>,
++				 <PINMUX_GPIO122__FUNC_MSDC0_CMD>;
++			input-enable;
++			drive-strength = <4>;
++			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
++		};
++
++		pins-clk {
++			pinmux = <PINMUX_GPIO124__FUNC_MSDC0_CLK>;
++			drive-strength = <4>;
++			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
++		};
++
++		pins-ds {
++			pinmux = <PINMUX_GPIO131__FUNC_MSDC0_DSL>;
++			drive-strength = <4>;
++			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
++		};
++
++		pins-rst {
++			pinmux = <PINMUX_GPIO133__FUNC_MSDC0_RSTB>;
++			drive-strength = <4>;
++			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
++		};
++	};
++
++	mmc0_pins_uhs: mmc0-uhs-pins {
++		pins-all {
++			pinmux = <PINMUX_GPIO122__FUNC_MSDC0_CMD>,
++				 <PINMUX_GPIO123__FUNC_MSDC0_DAT0>,
++				 <PINMUX_GPIO124__FUNC_MSDC0_CLK>,
++				 <PINMUX_GPIO125__FUNC_MSDC0_DAT2>,
++				 <PINMUX_GPIO126__FUNC_MSDC0_DAT4>,
++				 <PINMUX_GPIO127__FUNC_MSDC0_DAT6>,
++				 <PINMUX_GPIO128__FUNC_MSDC0_DAT1>,
++				 <PINMUX_GPIO129__FUNC_MSDC0_DAT5>,
++				 <PINMUX_GPIO130__FUNC_MSDC0_DAT7>,
++				 <PINMUX_GPIO131__FUNC_MSDC0_DSL>,
++				 <PINMUX_GPIO132__FUNC_MSDC0_DAT3>,
++				 <PINMUX_GPIO133__FUNC_MSDC0_RSTB>;
++			drive-strength = <4>;
++		};
++	};
++
+ 	spi4_pins: spi4-pins {
+ 		pins-spi {
+ 			pinmux = <PINMUX_GPIO17__FUNC_SPI4_MI>,
+-- 
+2.53.0
+

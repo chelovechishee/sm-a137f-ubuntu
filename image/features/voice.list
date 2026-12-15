@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "voice" of the release image: one package a13-feature-voice of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-voice), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# Voice input (the keyboard's microphone key, and the assistant's ears):
+# speech recognition with a model the person adds (none ships in the release)
+/usr/libexec/a13-dictation
+/usr/share/dbus-1/services/org.a13.Dictation.service
+/usr/lib/systemd/user/a13-dictation.service
+# needs a13-asr (today /usr/lib/a13-assistant/a13-asr, see assistant.list)
+# and a speech model: the person's (~/.local/share/a13-assistant/speech) or,
+# in the owner profile, one in /usr/share/a13-assistant/

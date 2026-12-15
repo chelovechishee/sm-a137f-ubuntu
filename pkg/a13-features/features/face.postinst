@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# face unlock may follow a PIN accepted by gdm-password (the login and lock
+# screens), after common-auth: a wrong PIN never reaches it
+P=/etc/pam.d/gdm-password
+if [ "$1" = configure ] && [ -f "$P" ] && ! grep -q a13-face-pin "$P"; then
+	sed -i "/^@include common-auth/r /usr/share/a13-face/pam-face.insert" "$P"
+fi

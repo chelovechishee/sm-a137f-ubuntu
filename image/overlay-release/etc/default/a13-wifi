@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The Wi-Fi regulatory country (ISO 3166 alpha-2), for a13-wifi-country.
+# The release image takes it from the time zone chosen at the first run
+# (a13-tz-country: the zone's country in tzdata's zone.tab); without one
+# (UTC, a zone of no country) the world domain (00) stays. A build with
+# WIFI_COUNTRY=XX (image/build-rootfs.sh) writes that country here instead.
+# This file is read by sh (a13-wifi-country, a13-wifi-country-tz) only.
+WIFI_COUNTRY=$(/usr/sbin/a13-tz-country 2>/dev/null)

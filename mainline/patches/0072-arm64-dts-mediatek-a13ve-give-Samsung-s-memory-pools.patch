@@ -1,0 +1,92 @@
+From 490dacf7d908c6f2d2f055a339b9b5b1206c1dd5 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 72/84] arm64: dts: mediatek: a13ve: give Samsung's memory
+ pools back
+
+Samsung's kernel reserved more than the bootloader and the secure world
+keep: its own pools (SSMR and the zone-movable pool above 4 GiB, the
+default CMA area below) were kept away whole while it was not known which
+could be given back. They are plain memory now: about 3.4 of 4 GB.
+
+The modem's regions get names and the sizes LK sets up (its shared
+memory, its image, the cacheable shared memory, LK's tags about it), for
+the modem's driver.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/mt6768.dts
+Data-Source: this phone's stock boot log (Samsung's kernel)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 36 +++++++++++--------
+ 1 file changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index f9d37671c..23681a755 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -7,11 +7,12 @@
+  * by the display engine LK started.
+  *
+  * The memory is the System RAM of Samsung's kernel on this phone, less
+- * every region that kernel found reserved (the modem's, the TEE's, the
+- * bootloader's: kept away whole, without knowing yet which can be given
+- * back). The console also goes to ramoops where Samsung's kernel keeps its
+- * own, with the same layout, so that kernel shows a log of this one after
+- * a restart.
++ * the regions the bootloader and the secure world keep (the modem's, the
++ * TEE's, LK's, ATF's, the SSPM's). The pools that kernel made for itself
++ * at boot (SSMR and the zone-movable pool above 4 GiB, the default CMA area
++ * below it) are plain memory here. The console also goes to ramoops where
++ * Samsung's kernel keeps its own, with the same layout, so that kernel
++ * shows a log of this one after a restart.
+  *
+  * Stage 0: the cores, the memory, the framebuffer. Stage 1: the clocks,
+  * the eMMC (at High Speed for now), the USB device port. Stage 2: the
+@@ -101,29 +102,34 @@ reserved@4c080000 {
+ 			no-map;
+ 		};
+ 
+-		/* the modem's shared memory */
+-		reserved@62000000 {
++		/*
++		 * The modem's, as LK sets them up: its shared memory (the MD's
++		 * 0x40000000; the last 64 KiB are the secure world's), its image
++		 * (the MD's 0), the cacheable shared memory (the MD's 0x46000000).
++		 */
++		md_smem: modem-smem@62000000 {
+ 			reg = <0x0 0x62000000 0x0 0x00910000>;
+ 			no-map;
+ 		};
+ 
+-		reserved@66000000 {
+-			reg = <0x0 0x66000000 0x0 0x11600000>;
++		md_image: modem-image@66000000 {
++			reg = <0x0 0x66000000 0x0 0x10000000>;
+ 			no-map;
+ 		};
+ 
+-		reserved@bfff0000 {
+-			reg = <0x0 0xbfff0000 0x0 0x00001000>;
++		md_csmem: modem-csmem@76000000 {
++			reg = <0x0 0x76000000 0x0 0x01600000>;
+ 			no-map;
+ 		};
+ 
+-		reserved@feff6000 {
+-			reg = <0x0 0xfeff6000 0x0 0x0100a000>;
++		/* LK's tags for the kernel about the modem, outside the memory */
++		md_lk_tags: modem-tags@9fff0000 {
++			reg = <0x0 0x9fff0000 0x0 0x00010000>;
+ 			no-map;
+ 		};
+ 
+-		reserved@113000000 {
+-			reg = <0x1 0x13000000 0x0 0x2c000000>;
++		reserved@bfff0000 {
++			reg = <0x0 0xbfff0000 0x0 0x00001000>;
+ 			no-map;
+ 		};
+ 	};
+-- 
+2.53.0
+

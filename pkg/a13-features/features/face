@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-face
+Depends: python3, python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-libcamera, libopencv-calib3d410, libopencv-imgproc410, libopencv-core410, libstdc++6, libgcc-s1, libc6
+X-A13-RAM: 150
+X-A13-Background: no
+X-A13-Estimate: 15 24
+Description: Face unlock (optional feature)
+ Unlock with your face after the PIN, with a liveness check. Your face
+ stays on the phone. Face unlock needs two model files that you add in
+ Settings (Face and Unlock): a face detection model and a face
+ recognition model (ONNX, for OpenCV).

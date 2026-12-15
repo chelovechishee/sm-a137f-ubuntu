@@ -1,0 +1,38 @@
+# /etc/apt/preferences.d/a13-port.pref
+# Packages that must never come onto the SM-A137F port. The kernel, its
+# initramfs and the DTB are built on the PC (mainline/make-boot.sh) and
+# written to the BOOT partition by hand; nothing on the phone may try to
+# manage them, nor take over the modem, nor touch firmware.
+
+# kernels and firmware bundles: our kernel is monolithic (CONFIG_MODULES
+# is off) and our firmware lives in /vendor and /usr/lib/firmware/{mediatek,tsp_himax}
+Package: linux-image-* linux-headers-* linux-modules-* linux-generic* linux-oem-* linux-raspi* linux-firmware* linux-signed-*
+Pin: release a=*
+Pin-Priority: -1
+
+# boot loaders, initramfs builders and kexec: LK boots our own boot.img
+Package: grub* shim* flash-kernel u-boot* dracut dracut-core initramfs-tools kdump-tools kexec-tools efibootmgr os-prober
+Pin: release a=*
+Pin-Priority: -1
+
+# cloud-init rewrites the hostname, the network (netplan) and the ssh
+# host keys; ModemManager would send AT commands to the CCCI ports (some
+# lock the modem channel); needrestart restarts services by itself
+# (a13-modem must never be restarted); fwupd has nothing to update here
+# and an eMMC plugin; callaudiod and mmsd-tng: a13-mm and a13-callaudio
+# have the names of ModemManager and callaudiod (a13-telephony-provides),
+# and there is no mobile data for MMS
+Package: cloud-init* modemmanager callaudiod mmsd-tng needrestart fwupd fwupd-signed
+Pin: release a=*
+Pin-Priority: -1
+
+# snapd cannot run on our kernel (no squashfs, no FUSE, no AppArmor):
+# lift this pin when the kernel has them
+Package: snapd
+Pin: release a=*
+Pin-Priority: -1
+
+# Ubuntu's firefox/thunderbird debs only install the snaps
+Package: firefox* thunderbird*
+Pin: release o=Ubuntu
+Pin-Priority: -1

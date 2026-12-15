@@ -1,0 +1,1127 @@
+{
+ "locale": "ru",
+ "name": "Russian",
+ "levels": [
+  {
+   "level": "default",
+   "mode": "default",
+   "rows": [
+    [
+     {
+      "keyval": "0xff1b",
+      "width": 1.5,
+      "label": "Esc"
+     },
+     {
+      "keyval": "0xff09",
+      "width": 1.5,
+      "label": "Tab"
+     },
+     {
+      "action": "modifier",
+      "label": "Ctrl",
+      "keyval": "0xffe3",
+      "width": 1.5
+     },
+     {
+      "action": "modifier",
+      "label": "Alt",
+      "keyval": "0xffe9",
+      "width": 1.5
+     },
+     {
+      "keyval": "0xff51",
+      "width": 1,
+      "iconName": "go-previous-symbolic"
+     },
+     {
+      "keyval": "0xff52",
+      "width": 1,
+      "iconName": "go-up-symbolic"
+     },
+     {
+      "keyval": "0xff54",
+      "width": 1,
+      "iconName": "go-down-symbolic"
+     },
+     {
+      "keyval": "0xff53",
+      "width": 1,
+      "iconName": "go-next-symbolic"
+     },
+     {
+      "strings": [
+       "/"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "й"
+      ]
+     },
+     {
+      "strings": [
+       "ц"
+      ]
+     },
+     {
+      "strings": [
+       "у"
+      ]
+     },
+     {
+      "strings": [
+       "к"
+      ]
+     },
+     {
+      "strings": [
+       "е",
+       "ё"
+      ]
+     },
+     {
+      "strings": [
+       "н"
+      ]
+     },
+     {
+      "strings": [
+       "г"
+      ]
+     },
+     {
+      "strings": [
+       "ш"
+      ]
+     },
+     {
+      "strings": [
+       "щ"
+      ]
+     },
+     {
+      "strings": [
+       "з"
+      ]
+     },
+     {
+      "strings": [
+       "х"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "ф"
+      ]
+     },
+     {
+      "strings": [
+       "ы"
+      ]
+     },
+     {
+      "strings": [
+       "в"
+      ]
+     },
+     {
+      "strings": [
+       "а"
+      ]
+     },
+     {
+      "strings": [
+       "п"
+      ]
+     },
+     {
+      "strings": [
+       "р"
+      ]
+     },
+     {
+      "strings": [
+       "о"
+      ]
+     },
+     {
+      "strings": [
+       "л"
+      ]
+     },
+     {
+      "strings": [
+       "д"
+      ]
+     },
+     {
+      "strings": [
+       "ж"
+      ]
+     },
+     {
+      "strings": [
+       "э"
+      ]
+     }
+    ],
+    [
+     {
+      "action": "levelSwitch",
+      "level": "shift",
+      "iconName": "osk-shift-symbolic",
+      "width": 1
+     },
+     {
+      "strings": [
+       "я"
+      ]
+     },
+     {
+      "strings": [
+       "ч"
+      ]
+     },
+     {
+      "strings": [
+       "с"
+      ]
+     },
+     {
+      "strings": [
+       "м"
+      ]
+     },
+     {
+      "strings": [
+       "и"
+      ]
+     },
+     {
+      "strings": [
+       "т"
+      ]
+     },
+     {
+      "strings": [
+       "ь",
+       "ъ"
+      ]
+     },
+     {
+      "strings": [
+       "б"
+      ]
+     },
+     {
+      "strings": [
+       "ю"
+      ]
+     },
+     {
+      "action": "delete",
+      "iconName": "osk-delete-symbolic",
+      "width": 1
+     }
+    ],
+    [
+     {
+      "action": "hide",
+      "iconName": "osk-hide-symbolic"
+     },
+     {
+      "action": "levelSwitch",
+      "level": "opt",
+      "label": "?123",
+      "width": 1.5
+     },
+     {
+      "strings": [
+       ","
+      ]
+     },
+     {
+      "action": "languageMenu",
+      "iconName": "osk-layout-symbolic"
+     },
+     {
+      "strings": [
+       " "
+      ],
+      "label": "Русский",
+      "width": 3.5
+     },
+     {
+      "strings": [
+       ".",
+       "!",
+       "?",
+       ",",
+       ":",
+       ";",
+       "-",
+       "…",
+       "«",
+       "»"
+      ]
+     },
+     {
+      "keyval": "0xff0d",
+      "iconName": "osk-enter-symbolic",
+      "width": 2
+     }
+    ]
+   ]
+  },
+  {
+   "level": "shift",
+   "mode": "latched",
+   "rows": [
+    [
+     {
+      "keyval": "0xff1b",
+      "width": 1.5,
+      "label": "Esc"
+     },
+     {
+      "keyval": "0xff09",
+      "width": 1.5,
+      "label": "Tab"
+     },
+     {
+      "action": "modifier",
+      "label": "Ctrl",
+      "keyval": "0xffe3",
+      "width": 1.5
+     },
+     {
+      "action": "modifier",
+      "label": "Alt",
+      "keyval": "0xffe9",
+      "width": 1.5
+     },
+     {
+      "keyval": "0xff51",
+      "width": 1,
+      "iconName": "go-previous-symbolic"
+     },
+     {
+      "keyval": "0xff52",
+      "width": 1,
+      "iconName": "go-up-symbolic"
+     },
+     {
+      "keyval": "0xff54",
+      "width": 1,
+      "iconName": "go-down-symbolic"
+     },
+     {
+      "keyval": "0xff53",
+      "width": 1,
+      "iconName": "go-next-symbolic"
+     },
+     {
+      "strings": [
+       "/"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "Й"
+      ]
+     },
+     {
+      "strings": [
+       "Ц"
+      ]
+     },
+     {
+      "strings": [
+       "У"
+      ]
+     },
+     {
+      "strings": [
+       "К"
+      ]
+     },
+     {
+      "strings": [
+       "Е",
+       "Ё"
+      ]
+     },
+     {
+      "strings": [
+       "Н"
+      ]
+     },
+     {
+      "strings": [
+       "Г"
+      ]
+     },
+     {
+      "strings": [
+       "Ш"
+      ]
+     },
+     {
+      "strings": [
+       "Щ"
+      ]
+     },
+     {
+      "strings": [
+       "З"
+      ]
+     },
+     {
+      "strings": [
+       "Х"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "Ф"
+      ]
+     },
+     {
+      "strings": [
+       "Ы"
+      ]
+     },
+     {
+      "strings": [
+       "В"
+      ]
+     },
+     {
+      "strings": [
+       "А"
+      ]
+     },
+     {
+      "strings": [
+       "П"
+      ]
+     },
+     {
+      "strings": [
+       "Р"
+      ]
+     },
+     {
+      "strings": [
+       "О"
+      ]
+     },
+     {
+      "strings": [
+       "Л"
+      ]
+     },
+     {
+      "strings": [
+       "Д"
+      ]
+     },
+     {
+      "strings": [
+       "Ж"
+      ]
+     },
+     {
+      "strings": [
+       "Э"
+      ]
+     }
+    ],
+    [
+     {
+      "action": "levelSwitch",
+      "level": "default",
+      "iconName": "osk-shift-symbolic",
+      "width": 1
+     },
+     {
+      "strings": [
+       "Я"
+      ]
+     },
+     {
+      "strings": [
+       "Ч"
+      ]
+     },
+     {
+      "strings": [
+       "С"
+      ]
+     },
+     {
+      "strings": [
+       "М"
+      ]
+     },
+     {
+      "strings": [
+       "И"
+      ]
+     },
+     {
+      "strings": [
+       "Т"
+      ]
+     },
+     {
+      "strings": [
+       "Ь",
+       "Ъ"
+      ]
+     },
+     {
+      "strings": [
+       "Б"
+      ]
+     },
+     {
+      "strings": [
+       "Ю"
+      ]
+     },
+     {
+      "action": "delete",
+      "iconName": "osk-delete-symbolic",
+      "width": 1
+     }
+    ],
+    [
+     {
+      "action": "hide",
+      "iconName": "osk-hide-symbolic"
+     },
+     {
+      "action": "levelSwitch",
+      "level": "opt",
+      "label": "?123",
+      "width": 1.5
+     },
+     {
+      "strings": [
+       ","
+      ]
+     },
+     {
+      "action": "languageMenu",
+      "iconName": "osk-layout-symbolic"
+     },
+     {
+      "strings": [
+       " "
+      ],
+      "label": "Русский",
+      "width": 3.5
+     },
+     {
+      "strings": [
+       ".",
+       "!",
+       "?",
+       ",",
+       ":",
+       ";",
+       "-",
+       "…",
+       "«",
+       "»"
+      ]
+     },
+     {
+      "keyval": "0xff0d",
+      "iconName": "osk-enter-symbolic",
+      "width": 2
+     }
+    ]
+   ]
+  },
+  {
+   "level": "opt",
+   "mode": "locked",
+   "rows": [
+    [
+     {
+      "keyval": "0xff1b",
+      "width": 1,
+      "label": "Esc"
+     },
+     {
+      "keyval": "0xff09",
+      "width": 1,
+      "label": "Tab"
+     },
+     {
+      "action": "modifier",
+      "label": "Ctrl",
+      "keyval": "0xffe3",
+      "width": 1.5
+     },
+     {
+      "action": "modifier",
+      "label": "Alt",
+      "keyval": "0xffe9",
+      "width": 1.5
+     },
+     {
+      "keyval": "0xff51",
+      "width": 1,
+      "iconName": "go-previous-symbolic"
+     },
+     {
+      "keyval": "0xff52",
+      "width": 1,
+      "iconName": "go-up-symbolic"
+     },
+     {
+      "keyval": "0xff54",
+      "width": 1,
+      "iconName": "go-down-symbolic"
+     },
+     {
+      "keyval": "0xff53",
+      "width": 1,
+      "iconName": "go-next-symbolic"
+     },
+     {
+      "strings": [
+       "/"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "1",
+       "¹",
+       "½",
+       "⅓",
+       "¼"
+      ]
+     },
+     {
+      "strings": [
+       "2",
+       "²",
+       "⅔"
+      ]
+     },
+     {
+      "strings": [
+       "3",
+       "³",
+       "¾"
+      ]
+     },
+     {
+      "strings": [
+       "4",
+       "⁴"
+      ]
+     },
+     {
+      "strings": [
+       "5"
+      ]
+     },
+     {
+      "strings": [
+       "6"
+      ]
+     },
+     {
+      "strings": [
+       "7"
+      ]
+     },
+     {
+      "strings": [
+       "8"
+      ]
+     },
+     {
+      "strings": [
+       "9"
+      ]
+     },
+     {
+      "strings": [
+       "0",
+       "°"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "@"
+      ]
+     },
+     {
+      "strings": [
+       "#",
+       "№"
+      ]
+     },
+     {
+      "strings": [
+       "₽",
+       "$",
+       "€",
+       "£",
+       "¥",
+       "¢"
+      ]
+     },
+     {
+      "strings": [
+       "%",
+       "‰"
+      ]
+     },
+     {
+      "strings": [
+       "&"
+      ]
+     },
+     {
+      "strings": [
+       "-",
+       "_",
+       "–",
+       "—",
+       "·"
+      ]
+     },
+     {
+      "strings": [
+       "+",
+       "±"
+      ]
+     },
+     {
+      "strings": [
+       "(",
+       "<",
+       "{",
+       "["
+      ]
+     },
+     {
+      "strings": [
+       ")",
+       ">",
+       "}",
+       "]"
+      ]
+     },
+     {
+      "strings": [
+       "/",
+       "\\",
+       "|"
+      ]
+     }
+    ],
+    [
+     {
+      "action": "levelSwitch",
+      "level": "opt+shift",
+      "label": "=\\<",
+      "width": 1.5
+     },
+     {
+      "strings": [
+       "*",
+       "†",
+       "★"
+      ]
+     },
+     {
+      "strings": [
+       "\"",
+       "«",
+       "»",
+       "„",
+       "“",
+       "”"
+      ]
+     },
+     {
+      "strings": [
+       "'",
+       "‘",
+       "’"
+      ]
+     },
+     {
+      "strings": [
+       ":"
+      ]
+     },
+     {
+      "strings": [
+       ";"
+      ]
+     },
+     {
+      "strings": [
+       "!",
+       "¡"
+      ]
+     },
+     {
+      "strings": [
+       "?",
+       "¿"
+      ]
+     },
+     {
+      "action": "delete",
+      "iconName": "osk-delete-symbolic",
+      "width": 1.5
+     }
+    ],
+    [
+     {
+      "action": "hide",
+      "iconName": "osk-hide-symbolic"
+     },
+     {
+      "action": "levelSwitch",
+      "level": "default",
+      "label": "АБВ",
+      "width": 1.5
+     },
+     {
+      "action": "emoji",
+      "iconName": "osk-emoji-picker-symbolic"
+     },
+     {
+      "action": "languageMenu",
+      "iconName": "osk-layout-symbolic"
+     },
+     {
+      "strings": [
+       " "
+      ],
+      "label": "Русский",
+      "width": 2.5
+     },
+     {
+      "strings": [
+       ".",
+       "!",
+       "?",
+       ",",
+       ":",
+       ";",
+       "-",
+       "…",
+       "«",
+       "»"
+      ]
+     },
+     {
+      "keyval": "0xff0d",
+      "iconName": "osk-enter-symbolic",
+      "width": 2
+     }
+    ]
+   ]
+  },
+  {
+   "level": "opt+shift",
+   "mode": "locked",
+   "rows": [
+    [
+     {
+      "keyval": "0xff1b",
+      "width": 1,
+      "label": "Esc"
+     },
+     {
+      "keyval": "0xff09",
+      "width": 1,
+      "label": "Tab"
+     },
+     {
+      "action": "modifier",
+      "label": "Ctrl",
+      "keyval": "0xffe3",
+      "width": 1.5
+     },
+     {
+      "action": "modifier",
+      "label": "Alt",
+      "keyval": "0xffe9",
+      "width": 1.5
+     },
+     {
+      "keyval": "0xff51",
+      "width": 1,
+      "iconName": "go-previous-symbolic"
+     },
+     {
+      "keyval": "0xff52",
+      "width": 1,
+      "iconName": "go-up-symbolic"
+     },
+     {
+      "keyval": "0xff54",
+      "width": 1,
+      "iconName": "go-down-symbolic"
+     },
+     {
+      "keyval": "0xff53",
+      "width": 1,
+      "iconName": "go-next-symbolic"
+     },
+     {
+      "strings": [
+       "/"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "~"
+      ]
+     },
+     {
+      "strings": [
+       "`"
+      ]
+     },
+     {
+      "strings": [
+       "|"
+      ]
+     },
+     {
+      "strings": [
+       "•",
+       "♪",
+       "♥",
+       "♠",
+       "♦",
+       "♣"
+      ]
+     },
+     {
+      "strings": [
+       "√"
+      ]
+     },
+     {
+      "strings": [
+       "π",
+       "Π"
+      ]
+     },
+     {
+      "strings": [
+       "÷"
+      ]
+     },
+     {
+      "strings": [
+       "×"
+      ]
+     },
+     {
+      "strings": [
+       "§",
+       "¶"
+      ]
+     },
+     {
+      "strings": [
+       "∆"
+      ]
+     }
+    ],
+    [
+     {
+      "strings": [
+       "£"
+      ]
+     },
+     {
+      "strings": [
+       "¢"
+      ]
+     },
+     {
+      "strings": [
+       "€"
+      ]
+     },
+     {
+      "strings": [
+       "¥"
+      ]
+     },
+     {
+      "strings": [
+       "^",
+       "↑",
+       "↓",
+       "←",
+       "→"
+      ]
+     },
+     {
+      "strings": [
+       "°",
+       "′",
+       "″"
+      ]
+     },
+     {
+      "strings": [
+       "=",
+       "≠",
+       "≈",
+       "∞"
+      ]
+     },
+     {
+      "strings": [
+       "{"
+      ]
+     },
+     {
+      "strings": [
+       "}"
+      ]
+     },
+     {
+      "strings": [
+       "\\"
+      ]
+     }
+    ],
+    [
+     {
+      "action": "levelSwitch",
+      "level": "opt",
+      "label": "?123",
+      "width": 1.5
+     },
+     {
+      "strings": [
+       "<",
+       "≤",
+       "‹",
+       "«"
+      ]
+     },
+     {
+      "strings": [
+       ">",
+       "≥",
+       "›",
+       "»"
+      ]
+     },
+     {
+      "strings": [
+       "["
+      ]
+     },
+     {
+      "strings": [
+       "]"
+      ]
+     },
+     {
+      "strings": [
+       "©"
+      ]
+     },
+     {
+      "strings": [
+       "®"
+      ]
+     },
+     {
+      "strings": [
+       "™"
+      ]
+     },
+     {
+      "action": "delete",
+      "iconName": "osk-delete-symbolic",
+      "width": 1.5
+     }
+    ],
+    [
+     {
+      "action": "hide",
+      "iconName": "osk-hide-symbolic"
+     },
+     {
+      "action": "levelSwitch",
+      "level": "default",
+      "label": "АБВ",
+      "width": 1.5
+     },
+     {
+      "action": "emoji",
+      "iconName": "osk-emoji-picker-symbolic"
+     },
+     {
+      "action": "languageMenu",
+      "iconName": "osk-layout-symbolic"
+     },
+     {
+      "strings": [
+       " "
+      ],
+      "label": "Русский",
+      "width": 2.5
+     },
+     {
+      "strings": [
+       ".",
+       "!",
+       "?",
+       ",",
+       ":",
+       ";",
+       "-",
+       "…",
+       "«",
+       "»"
+      ]
+     },
+     {
+      "keyval": "0xff0d",
+      "iconName": "osk-enter-symbolic",
+      "width": 2
+     }
+    ]
+   ]
+  }
+ ]
+}

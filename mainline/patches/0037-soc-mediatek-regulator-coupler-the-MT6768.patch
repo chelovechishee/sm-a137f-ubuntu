@@ -1,0 +1,31 @@
+From 82ce2b764246098b870e2b9c7713eb2752fef51d Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:34 +0000
+Subject: [PATCH 37/84] soc: mediatek: regulator-coupler: the MT6768
+
+The MT6768's GPU has VGPU and VSRAM_GPU, as the MT8183's: VSRAM_GPU 0.1 V
+above VGPU, never below 0.85 V. The coupler keeps them so.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/gpu/mediatek/gpufreq/mt6768/mtk_gpufreq_core.h
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-regulator-coupler.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mtk-regulator-coupler.c b/drivers/soc/mediatek/mtk-regulator-coupler.c
+index 0b6a28841..ce247071a 100644
+--- a/drivers/soc/mediatek/mtk-regulator-coupler.c
++++ b/drivers/soc/mediatek/mtk-regulator-coupler.c
+@@ -145,7 +145,8 @@ static struct mediatek_regulator_coupler mediatek_coupler = {
+ 
+ static int mediatek_regulator_coupler_init(void)
+ {
+-	if (!of_machine_is_compatible("mediatek,mt8183") &&
++	if (!of_machine_is_compatible("mediatek,mt6768") &&
++	    !of_machine_is_compatible("mediatek,mt8183") &&
+ 	    !of_machine_is_compatible("mediatek,mt8186") &&
+ 	    !of_machine_is_compatible("mediatek,mt8188") &&
+ 	    !of_machine_is_compatible("mediatek,mt8192"))
+-- 
+2.53.0
+

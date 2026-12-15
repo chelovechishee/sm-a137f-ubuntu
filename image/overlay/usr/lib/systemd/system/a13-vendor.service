@@ -1,0 +1,16 @@
+[Unit]
+Description=Samsung's vendor partition at /vendor (read-only, from super)
+Requires=dev-disk-by\x2dpartlabel-super.device
+After=dev-disk-by\x2dpartlabel-super.device
+DefaultDependencies=no
+Before=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/a13-vendor
+ExecStop=-/bin/umount /vendor
+ExecStop=-/usr/sbin/dmsetup remove vendor
+
+[Install]
+WantedBy=local-fs.target

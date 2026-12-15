@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# BOOT keeps the image it has: the phone still starts. The kept images and
+# the stock parts taken from the phone go only with purge.
+set -e
+if [ "$1" = purge ]; then
+	rm -rf /var/lib/a13-kernel
+fi
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+exit 0

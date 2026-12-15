@@ -1,0 +1,7 @@
+# The touchscreen's ear detection for calls (kernel patch 0091: the IIO
+# device "hx83112f", in_proximity_raw): the shell (a13-phone@a13,
+# proximity.js) switches it on for a call at the ear and off after it, as the
+# person (group users), not as root. Off by default.
+ACTION=="add", SUBSYSTEM=="iio", ATTR{name}=="hx83112f", \
+  RUN+="/usr/bin/chgrp users /sys%p/in_proximity_ear_detect", \
+  RUN+="/usr/bin/chmod 0664 /sys%p/in_proximity_ear_detect"

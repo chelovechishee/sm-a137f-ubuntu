@@ -1,0 +1,84 @@
+From 0a532be1dfa377a2412d8ee608d41e1b8e4d6d41 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:25:20 +0000
+Subject: [PATCH 92/94] arm64: dts: mediatek: a13ve: the magnetometer
+
+AKM's AK09918C, which Samsung's sensor hub firmware reads on the SCP's
+I2C0: GPIO175/176, which LK leaves in that function (SCP_SCL0/SDA0,
+pulled up). Their function 1 is the AP's I2C7, at 0x0c the AK09918
+(register compatible with the AK09912). Samsung's DT gives it no supply,
+reset or interrupt, so there is none here; the driver polls. 100 kHz,
+as the loudspeaker amplifier's bus, until the pins' pull-up strength is
+known. The alias keeps it bus 7.
+
+The magnetometer node is disabled for now: on the phone the address
+is acknowledged, but WIA1 and WIA2 read 00 00 (the driver's "Unexpected
+device"; every AKM part has 0x48 in WIA1), with SCL and SDA idle high.
+Not a compatible to change: no chip answer at all. The bus stays
+enabled for i2c-dev.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index fe310f938..6c383a09e 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -37,6 +37,7 @@ aliases {
+ 		i2c2 = &i2c2;
+ 		i2c3 = &i2c3;
+ 		i2c6 = &i2c6;
++		i2c7 = &i2c7;
+ 	};
+ 
+ 	/*
+@@ -560,6 +561,28 @@ speaker_amp: audio-codec@34 {
+ 	};
+ };
+ 
++/*
++ * The magnetometer: AKM's AK09918C (Android's sensor list), on the SCP's
++ * I2C0 under Samsung's kernel; the same pins are the AP's I2C7 in their
++ * function 1. Samsung's DT gives it no supply, reset or interrupt (only
++ * its position for the sensor hub's firmware): the readings are polled.
++ * Off for now: at 0x0c the bus sees an acknowledge, but WIA1 and WIA2
++ * read 00 00 (every AKM part has 0x48 in WIA1), while SCL and SDA idle
++ * high. The bus stays, for i2c-dev.
++ */
++&i2c7 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c7_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
++
++	magnetometer@c {
++		compatible = "asahi-kasei,ak09918", "asahi-kasei,ak09912";
++		reg = <0x0c>;
++		status = "disabled";
++	};
++};
++
+ &afe {
+ 	status = "okay";
+ };
+@@ -861,6 +884,15 @@ pins-bus {
+ 		};
+ 	};
+ 
++	/* LK leaves them the SCP's SCL0/SDA0, pulled up: here the AP's I2C7 */
++	i2c7_pins: i2c7-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO175__FUNC_SCL7>,
++				 <PINMUX_GPIO176__FUNC_SDA7>;
++			bias-pull-up;
++		};
++	};
++
+ 	/*
+ 	 * The MTKAIF to the MT6358 (clock, sync and two data lines each
+ 	 * way), and I2S1 to the amplifier with I2S2's data input (its
+-- 
+2.53.0
+

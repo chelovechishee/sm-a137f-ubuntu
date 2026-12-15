@@ -1,0 +1,121 @@
+# Android apps in a container: Waydroid 1.6 and LXC 6, on top of
+# a13.fragment. Everything built in, like the rest.
+#
+# Binder through binderfs. No static nodes (Ubuntu's choice): Waydroid
+# mounts binderfs on /dev/binderfs, asks binder-control for its own
+# anbox-binder, anbox-vndbinder and anbox-hwbinder, and links them into
+# /dev. ashmem is gone upstream (5.18); without /dev/ashmem Waydroid sets
+# sys.use_memfd=true and Android takes shared memory from memfd
+# (MEMFD_CREATE, above). Zygote needs process_vm_readv/writev.
+CONFIG_ANDROID_BINDER_IPC=y
+CONFIG_ANDROID_BINDERFS=y
+CONFIG_ANDROID_BINDER_DEVICES=""
+CONFIG_CROSS_MEMORY_ATTACH=y
+# dma-buf heaps: Android's Codec2 software codecs take their linear
+# buffers from /dev/dma_heap/system when there is no ION (video playback)
+CONFIG_DMABUF_HEAPS=y
+CONFIG_DMABUF_HEAPS_SYSTEM=y
+# 32-bit programs at EL0 (the A55 and A75 have AArch32 there): the
+# waydroid_arm64 image starts a second, 32-bit zygote beside the 64-bit
+# one (init restarts both while it fails), and armeabi-v7a-only apps run
+# in it. No compat vDSO: there is no 32-bit cross compiler here, so their
+# clock_gettime is a real system call.
+CONFIG_COMPAT=y
+# Android's MediaProvider serves /sdcard over FUSE (FUSE_FS, above);
+# passthrough lets reads and writes of opened files skip the daemon
+CONFIG_FUSE_PASSTHROUGH=y
+
+# the container's network: a veth pair into the waydroid0 bridge, NAT
+# from the bridge to wlan0 or the modem. Policy routing for Android's netd
+# (its rules per network and per UID); TUN for Android VPN apps; the
+# socket diagnostics netd and lxc-checkconfig use (netd closes sockets
+# of a lost network with SOCK_DESTROY). veth, macvlan and TUN sit under
+# NET_CORE
+CONFIG_NET_CORE=y
+CONFIG_VETH=y
+CONFIG_BRIDGE=y
+CONFIG_BRIDGE_VLAN_FILTERING=y
+CONFIG_VLAN_8021Q=y
+CONFIG_MACVLAN=y
+CONFIG_TUN=y
+CONFIG_IP_ADVANCED_ROUTER=y
+CONFIG_IP_MULTIPLE_TABLES=y
+CONFIG_IPV6_MULTIPLE_TABLES=y
+CONFIG_UNIX_DIAG=y
+CONFIG_INET_DIAG=y
+CONFIG_INET_UDP_DIAG=y
+CONFIG_INET_DIAG_DESTROY=y
+CONFIG_PACKET_DIAG=y
+CONFIG_NETLINK_DIAG=y
+
+# netfilter. waydroid-net.sh writes its NAT with nft (Debian's package
+# needs nftables) or with iptables; Ubuntu's iptables is iptables-nft,
+# which runs the xtables targets (MASQUERADE, CHECKSUM) over NFT_COMPAT.
+# The legacy tables too: iptables-legacy still works, and lxc-checkconfig
+# and the Android netd inside look for the classic tables. Connection
+# tracking and NAT for IPv4 and IPv6.
+CONFIG_NETFILTER=y
+CONFIG_NETFILTER_ADVANCED=y
+CONFIG_NF_CONNTRACK=y
+CONFIG_NF_NAT=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NFT_CT=y
+CONFIG_NFT_NAT=y
+CONFIG_NFT_MASQ=y
+CONFIG_NFT_REJECT=y
+CONFIG_NFT_LOG=y
+CONFIG_NFT_LIMIT=y
+CONFIG_NFT_COMPAT=y
+CONFIG_NETFILTER_XTABLES=y
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_NETFILTER_XT_NAT=y
+CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
+CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
+CONFIG_NETFILTER_XT_TARGET_MARK=y
+CONFIG_NETFILTER_XT_TARGET_CONNMARK=y
+CONFIG_NETFILTER_XT_TARGET_CT=y
+CONFIG_NETFILTER_XT_TARGET_IDLETIMER=y
+CONFIG_NETFILTER_XT_TARGET_NFLOG=y
+CONFIG_NETFILTER_XT_TARGET_TCPMSS=y
+CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+CONFIG_NETFILTER_XT_MATCH_BPF=y
+CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+CONFIG_NETFILTER_XT_MATCH_CONNMARK=y
+CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
+CONFIG_NETFILTER_XT_MATCH_IPRANGE=y
+CONFIG_NETFILTER_XT_MATCH_LENGTH=y
+CONFIG_NETFILTER_XT_MATCH_LIMIT=y
+CONFIG_NETFILTER_XT_MATCH_MAC=y
+CONFIG_NETFILTER_XT_MATCH_MARK=y
+CONFIG_NETFILTER_XT_MATCH_OWNER=y
+CONFIG_NETFILTER_XT_MATCH_PKTTYPE=y
+CONFIG_NETFILTER_XT_MATCH_QUOTA=y
+CONFIG_NETFILTER_XT_MATCH_SOCKET=y
+CONFIG_NETFILTER_XT_MATCH_STATE=y
+CONFIG_NETFILTER_XT_MATCH_STATISTIC=y
+CONFIG_NETFILTER_XT_MATCH_U32=y
+CONFIG_IP_NF_IPTABLES=y
+CONFIG_IP_NF_IPTABLES_LEGACY=y
+CONFIG_IP_NF_FILTER=y
+CONFIG_IP_NF_TARGET_REJECT=y
+CONFIG_IP_NF_NAT=y
+CONFIG_IP_NF_TARGET_MASQUERADE=y
+CONFIG_IP_NF_MANGLE=y
+CONFIG_IP_NF_RAW=y
+CONFIG_IP6_NF_IPTABLES=y
+CONFIG_IP6_NF_IPTABLES_LEGACY=y
+CONFIG_IP6_NF_FILTER=y
+CONFIG_IP6_NF_TARGET_REJECT=y
+CONFIG_IP6_NF_NAT=y
+CONFIG_IP6_NF_TARGET_MASQUERADE=y
+CONFIG_IP6_NF_MANGLE=y
+CONFIG_IP6_NF_RAW=y
+
+# 32-bit time system calls (clock_gettime and friends for 32-bit code):
+# allnoconfig leaves them out, and 32-bit Android code then gets ENOSYS
+# from clock_gettime; BoringSSL's 32-bit self-test segfaults on it and
+# Android's init stops the container.
+CONFIG_COMPAT_32BIT_TIME=y

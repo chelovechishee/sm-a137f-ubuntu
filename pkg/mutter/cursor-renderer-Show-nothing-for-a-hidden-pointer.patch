@@ -1,0 +1,90 @@
+From: A13 port <root@localhost>
+Date: Mon, 14 Dec 2026 15:00:00 +0000
+Subject: cursor-renderer: Show nothing for a hidden pointer
+
+On a touch-only device the pointer is hidden from the start (no pointer
+device), yet an arrow could stay on screen at the pointer's initial
+position (90 % of the primary monitor), on the lock screen too, and
+touches did not remove it: the pointer was already hidden, so nothing
+asked the renderer again.
+
+The renderer is told what to show along more than one path, and only
+meta_sprite_update_cursor() checks the cursor tracker's visibility:
+
+ - meta_cursor_renderer_set_sprite(), when the seat hands the native
+   renderer back to the pointer sprite (after unfocus was uninhibited
+   and inhibited again, e.g. by the screen shield hiding the pointer),
+   shows the sprite's cursor as is;
+ - meta_cursor_renderer_force_update() (monitors changed, cursor
+   animation, Wayland cursor surfaces) shows the last displayed cursor,
+   also when the renderer has no sprite any more;
+ - meta_cursor_renderer_set_cursor() then skips the hidden pointer's
+   NULL when the displayed cursor already was NULL, though the overlay
+   shows the arrow set by one of the paths above.
+
+Let the pointer's renderer (owned by the pointer sprite, or by none)
+show nothing while the tracker hides the pointer, and let set_cursor()
+skip only when the overlay shows the same cursor too.
+
+Forwarded: no
+---
+--- a/src/backends/meta-cursor-renderer.c
++++ b/src/backends/meta-cursor-renderer.c
+@@ -34,6 +34,7 @@
+ #include "cogl/cogl.h"
+ #include "core/boxes-private.h"
+ #include "meta/meta-backend.h"
++#include "meta/meta-cursor-tracker.h"
+ #include "meta/util.h"
+ #include "mtk/mtk.h"
+ 
+@@ -481,6 +482,27 @@
+   return highest_scale;
+ }
+ 
++/* The pointer's renderer (owned by the pointer sprite, or by no sprite)
++ * shows nothing while the cursor tracker hides the pointer, whichever path
++ * asks: meta_cursor_renderer_set_sprite() passes the sprite's cursor
++ * unfiltered, and meta_cursor_renderer_force_update() the last displayed one.
++ */
++static gboolean
++is_hidden_pointer (MetaCursorRenderer *renderer)
++{
++  MetaCursorRendererPrivate *priv =
++    meta_cursor_renderer_get_instance_private (renderer);
++  MetaCursorTracker *cursor_tracker =
++    meta_backend_get_cursor_tracker (priv->backend);
++
++  if (!cursor_tracker ||
++      meta_cursor_tracker_get_pointer_visible (cursor_tracker))
++    return FALSE;
++
++  return (!priv->sprite ||
++          clutter_sprite_get_role (priv->sprite) == CLUTTER_SPRITE_ROLE_POINTER);
++}
++
+ static void
+ meta_cursor_renderer_update_cursor (MetaCursorRenderer *renderer,
+                                     ClutterCursor      *cursor)
+@@ -488,6 +510,9 @@
+   MetaCursorRendererPrivate *priv =
+     meta_cursor_renderer_get_instance_private (renderer);
+ 
++  if (cursor && is_hidden_pointer (renderer))
++    cursor = NULL;
++
+   if (cursor)
+     {
+       float scale = find_highest_logical_monitor_scale (renderer, cursor);
+@@ -517,7 +542,10 @@
+ {
+   MetaCursorRendererPrivate *priv = meta_cursor_renderer_get_instance_private (renderer);
+ 
+-  if (priv->displayed_cursor == cursor)
++  /* (also when only the overlay differs: it may have been set by another
++   * path, see is_hidden_pointer()) */
++  if (priv->displayed_cursor == cursor &&
++      priv->overlay_cursor == cursor)
+     return;
+   g_set_object (&priv->displayed_cursor, cursor);
+ 

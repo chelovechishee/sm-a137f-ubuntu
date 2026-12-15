@@ -1,0 +1,165 @@
+Description: MT6768 rear camera: the S5KJN1's focus pixels left out
+ +a13.6 (PHOTO), on libcamera-a13-camera2.patch:
+ - Soft ISP, 2x2 binning of the S5KJN1's 4080x3072 GRBG readout: its
+   phase-detection pixels (2 red and 2 blue in every 8x8 tile, which see
+   about a green pixel's light) are filled in on each binned line from the
+   quads left and right of them, and in the unpacked lines the statistics
+   take from their same-colour neighbours: no red/blue dot pattern on the
+   screen, and the grey-world white balance no longer counts them (its
+   red gain was about 11 % low). The still header says pdaf_clean=1 so
+   a13-still keeps the clean colour.
+Author: chelovechishee
+Forwarded: not-needed
+---
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index f5970d3..f05a1fc 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -665,6 +665,22 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 		    ~(inputConfig_.patternSize.width - 1);
+ 	window_.y = ((inputCfg.size.height - window_.height) / 2) &
+ 		    ~(inputConfig_.patternSize.height - 1);
++	/*
++	 * The S5KJN1's 4080x3072 readout (GRBG, the only sensor here with it):
++	 * its focus pixels. Other sizes and orders: none known, left alone.
++	 */
++	{
++		BayerFormat bf = BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
++		pdafOn_ = binning_ && bf.order == BayerFormat::GRBG &&
++			  inputCfg.size == Size(4080, 3072);
++		DebayerOutputConfig oc;
++		if (pdafOn_ && getOutputConfig(outputCfg.pixelFormat, oc) == 0)
++			pdafBpp_ = oc.bpp / 8;
++		else
++			pdafOn_ = false;
++		if (pdafOn_)
++			LOG(Debayer, Info) << "Focus pixels filled in (S5KJN1 layout)";
++	}
+ 	if (binning_)
+ 		LOG(Debayer, Debug)
+ 			<< "Binning 2x2: " << window_ << " of " << inputCfg.size
+@@ -953,6 +969,65 @@ void DebayerCpu::process4(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ 	}
+ }
+ 
++/* the focus pixels in the sensor's GRBG frame: row, column, colour */
++namespace {
++struct PdafPixel {
++	unsigned int y, x;
++	bool red;
++};
++constexpr PdafPixel kPdaf[] = {
++	{ 0, 1, true }, { 4, 7, true }, { 3, 2, false }, { 7, 4, false }
++};
++} /* namespace */
++
++/*
++ * An unpacked 8-bit line of the window (window row y): each focus pixel
++ * the mean of its same-colour neighbours on the line.
++ */
++void DebayerCpu::pdafFillLine(uint8_t *line, unsigned int y) const
++{
++	const unsigned int width = window_.width;
++	const unsigned int ay = (window_.y + y) & 7;
++
++	for (const PdafPixel &p : kPdaf) {
++		if (p.y != ay)
++			continue;
++		for (unsigned int x = (p.x + 8 - (window_.x & 7)) & 7; x < width; x += 8) {
++			unsigned int l = x >= 2 ? line[x - 2] : line[x + 2];
++			unsigned int r = x + 2 < width ? line[x + 2] : line[x - 2];
++			line[x] = (l + r + 1) / 2;
++		}
++	}
++}
++
++/*
++ * A binned output line (quad row qy): the red or blue of each quad with
++ * a focus pixel the mean of the quads left and right of it (the same
++ * colour two pixels away). The stores put the sensor's blue first and
++ * its red third; with a colour matrix all three take the mean.
++ */
++void DebayerCpu::pdafFillOutput(uint8_t *dst, unsigned int qy) const
++{
++	const unsigned int width = window_.width / 2;
++	const unsigned int bpp = pdafBpp_;
++	const unsigned int ay = (window_.y + 2 * qy) & 6;
++
++	for (const PdafPixel &p : kPdaf) {
++		if ((p.y & 6) != ay)
++			continue;
++		const unsigned int q0 = (((p.x & 6) + 8 - (window_.x & 6)) & 7) / 2;
++		const unsigned int c0 = ccmEnabled_ ? 0 : p.red ? 2 : 0;
++		const unsigned int c1 = ccmEnabled_ ? 2 : c0;
++		for (unsigned int qx = q0; qx < width; qx += 4) {
++			uint8_t *px = dst + qx * bpp;
++			const uint8_t *l = qx >= 1 ? px - bpp : px + bpp;
++			const uint8_t *r = qx + 1 < width ? px + bpp : px - bpp;
++			for (unsigned int c = c0; c <= c1; c++)
++				px[c] = (l[c] + r[c] + 1) / 2;
++		}
++	}
++}
++
+ /*
+  * Binning: the window lines yBegin to yEnd (even), a pair (copied out
+  * first: copy_input_buffer) to an output line, straight from the packed
+@@ -979,6 +1054,8 @@ void DebayerCpu::binLines(unsigned int yBegin, unsigned int yEnd,
+ 		rows[0] = rows[1];
+ 
+ 		(this->*binLine_)(dst, rows);
++		if (pdafOn_)
++			pdafFillOutput(dst, y / 2);
+ 
+ 		src += 2 * inputConfig_.stride;
+ 		dst += outputConfig_.stride;
+@@ -1027,6 +1104,10 @@ void DebayerCpu::processBin(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ 		unpackMtispLine(lineBuffers_[0].data(), row, window_.width);
+ 		unpackMtispLine(lineBuffers_[1].data(), row + inputConfig_.stride,
+ 				window_.width);
++		if (pdafOn_) {
++			pdafFillLine(lineBuffers_[0].data(), y);
++			pdafFillLine(lineBuffers_[1].data(), y + 1);
++		}
+ 		linePointers[0] = lineBuffers_[0].data();
+ 		linePointers[1] = lineBuffers_[0].data();
+ 		linePointers[2] = lineBuffers_[1].data();
+@@ -1526,7 +1607,7 @@ void DebayerCpu::stillWrite(const uint8_t *frame, const DebayerParams &params)
+ 			 "ccm_enabled=%d\n"
+ 			 "ccm=%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n"
+ 			 "gamma=%.6f\ncontrast_exp=%.6f\norientation=%d\n"
+-			 "af_state=%u\nwaited_frames=%u\n",
++			 "af_state=%u\nwaited_frames=%u\npdaf_clean=%d\n",
+ 			 stillInput_.pixelFormat.toString().c_str(),
+ 			 stillInput_.size.width, stillInput_.size.height,
+ 			 stillInput_.stride, order, bayer.bitDepth, packing,
+@@ -1539,7 +1620,7 @@ void DebayerCpu::stillWrite(const uint8_t *frame, const DebayerParams &params)
+ 			 params.combinedMatrix[2][0], params.combinedMatrix[2][1],
+ 			 params.combinedMatrix[2][2],
+ 			 params.gamma, params.contrastExp, orientation_,
+-			 params.afState, stillWaited_);
++			 params.afState, stillWaited_, pdafOn_ ? 1 : 0);
+ 
+ 	std::string name = stillDir_ + "/still-" + std::to_string(getpid()) +
+ 			   "-" + std::to_string(stillSeq_++) + ".a13raw";
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index b3790ff..33069d6 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -176,6 +176,16 @@ private:
+ 	 * 2 bottom) and column (0 or 1), in the order after any red/blue swap.
+ 	 */
+ 	bool binning_;
++	/*
++	 * A13 port: the S5KJN1's focus (PDAF) pixels, 2 red and 2 blue in
++	 * every 8x8 tile, which see about a green pixel's light: filled in
++	 * from their neighbours in the binned output and in the lines the
++	 * statistics take (so the white balance and the screen are clean).
++	 */
++	bool pdafOn_ = false;
++	unsigned int pdafBpp_ = 3;
++	void pdafFillLine(uint8_t *line, unsigned int y) const;
++	void pdafFillOutput(uint8_t *dst, unsigned int qy) const;
+ 	debayerFn binLine_;
+ 	unsigned int binB_[2];
+ 	unsigned int binG0_[2];

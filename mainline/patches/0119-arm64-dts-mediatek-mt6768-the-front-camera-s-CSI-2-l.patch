@@ -1,0 +1,98 @@
+From b362993c489638420cae3756b9247812f271d11f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 03:00:00 +0000
+Subject: [PATCH 119/131] arm64: dts: mediatek: mt6768: the front camera's
+ CSI-2 link
+
+The camera node gets the MIPI receivers' block and clocks; on the
+Galaxy A13 its port takes the front camera's 4-lane link, and the
+front camera's pins set the CSI1 switch (GPIO 91) high, which routes
+CSI1 to it rather than to the ultrawide camera.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 27 +++++++++++++++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 14 ++++++----
+ 2 files changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 66792fb07..171a89174 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -822,6 +822,27 @@ camera@2d {
+ 		dovdd-supply = <&cam_dovdd>;
+ 		orientation = <0>;
+ 		rotation = <270>;
++
++		port {
++			cam_front_out: endpoint {
++				remote-endpoint = <&seninf_csi1_in>;
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <335400000>;
++			};
++		};
++	};
++};
++
++/*
++ * The front camera's link: CSI1, all four lanes, through the analog switch
++ * it shares with the ultrawide camera (GPIO 91, set by its pins).
++ */
++&seninf_camsv {
++	port {
++		seninf_csi1_in: endpoint {
++			remote-endpoint = <&cam_front_out>;
++			data-lanes = <1 2 3 4>;
++		};
+ 	};
+ };
+ 
+@@ -1174,6 +1195,12 @@ pins-mclk {
+ 			pinmux = <PINMUX_GPIO111__FUNC_CMMCLK3>;
+ 		};
+ 
++		/* CSI1's switch: high for the front camera, low the ultrawide */
++		pins-mipi-switch {
++			pinmux = <PINMUX_GPIO91__FUNC_GPIO91>;
++			output-high;
++		};
++
+ 		pins-reset {
+ 			pinmux = <PINMUX_GPIO107__FUNC_GPIO107>;
+ 			output-low;
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index b90dfa761..0d400fdc0 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -1146,19 +1146,23 @@ camsys: clock-controller@1a000000 {
+ 		 * six muxes), the first CAMSV engine, and SMI larb 3, which
+ 		 * carries their DMA and is set to physical addresses
+ 		 */
+-		camera@1a040000 {
++		seninf_camsv: camera@1a040000 {
+ 			compatible = "mediatek,mt6768-camsv";
+ 			reg = <0 0x1a040000 0 0x8000>,
+ 			      <0 0x1a050000 0 0x1000>,
+-			      <0 0x1a002000 0 0x1000>;
+-			reg-names = "seninf", "camsv", "larb";
++			      <0 0x1a002000 0 0x1000>,
++			      <0 0x11c10000 0 0x6000>;
++			reg-names = "seninf", "camsv", "larb", "mipi-rx";
+ 			interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_LOW>;
+ 			clocks = <&camsys CLK_CAM>, <&camsys CLK_CAMTG>,
+ 				 <&camsys CLK_CAM_SENINF>, <&camsys CLK_CAMSV0>,
+ 				 <&camsys CLK_CAM_LARB3>,
+-				 <&topckgen CLK_TOP_SENINF_SEL>;
++				 <&topckgen CLK_TOP_SENINF_SEL>,
++				 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
++				 <&apmixedsys CLK_APMIXED_MIPIC1_26M>,
++				 <&topckgen CLK_TOP_CAMTM_SEL>;
+ 			clock-names = "cam", "camtg", "seninf", "camsv", "larb",
+-				      "seninf-top";
++				      "seninf-top", "mipi-c0", "mipi-c1", "camtm";
+ 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+ 		};
+ 
+-- 
+2.53.0
+

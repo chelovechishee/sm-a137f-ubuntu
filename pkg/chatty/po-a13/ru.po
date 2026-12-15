@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for the strings of the A13 port's patches to Chatty (pkg/chatty/*.patch),
+# and our wording where it differs from upstream's ru.po. The build
+# (pkg/a13-deb.sh) merges this file into the source's po/ru.po before
+# building, ours first (msgcat --use-first), so these entries win.
+msgid ""
+msgstr ""
+"Project-Id-Version: chatty a13\n"
+"PO-Revision-Date: 2026-12-11 09:00+0000\n"
+"Last-Translator: A13 port\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#, c-format
+msgid "%<PRIi64> minute ago"
+msgid_plural "%<PRIi64> minutes ago"
+msgstr[0] "%<PRIi64> минуту назад"
+msgstr[1] "%<PRIi64> минуты назад"
+msgstr[2] "%<PRIi64> минут назад"
+
+#, c-format
+msgid "Delete chat with “%s”"
+msgstr "Удалить чат с «%s»?"
+
+msgid "This deletes the conversation history"
+msgstr "Вся переписка будет удалена."
+
+#. a13: the empty content pane next to the chat list
+msgid "Select a conversation"
+msgstr "Выберите разговор"
+
+#. a13: the message's long-press menu
+msgid "Delete Message"
+msgstr "Удалить"
+
+#. a13: confirmation before deleting one message
+msgid "Delete Message?"
+msgstr "Удалить сообщение?"
+
+msgid "The message is deleted from the conversation history on this device."
+msgstr "Сообщение будет удалено из переписки на этом телефоне."
+
+#. a13: the phone's block list (chatty-a13-block.c)
+msgid "Messages from this number will come without a notification, into the archive, and its calls will be declined without ringing. Block it?"
+msgstr "SMS с этого номера будут приходить без уведомления, в архив, а звонки с него — сразу сбрасываться, телефон не зазвонит. Заблокировать?"

@@ -1,0 +1,837 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-boot-image: the phone's boot image from the a13-kernel package, and its
+safe write to the BOOT partition (and, when safe, the previous good image to
+RECOVERY).
+
+The package carries only our parts: kernel.gz (mainline/wrapper with the
+kernel and our DTB inside), ramdisk.cpio.gz (boot/initramfs) and boot.conf.
+LK's DTB and the recovery DTBO are Samsung's: they are never in a package.
+install.sh keeps them on the phone, from the person's own stock firmware,
+in /var/lib/a13-kernel/stock (dtb, recovery_dtbo; root's only); a phone
+without them gets them once from its own BOOT and RECOVERY images. The
+stock recovery image that RECOVERY held is kept there too (recovery.img)
+before RECOVERY first gets an image of ours. None of it leaves the phone.
+
+  a13-boot-image install VERSION   build and write VERSION (the postinst);
+                                   exit 3: deferred, see below
+  a13-boot-image build VERSION OUT [--recovery]   only build the image file
+  a13-boot-image rollback          write the previous image back to BOOT
+  a13-boot-image mark-ok           this boot came up: confirm the running image
+  a13-boot-image status            the state, the partitions' images
+  a13-boot-image info IMAGE        an image file's header and sections
+
+Environment (tests and the image build; never needed on the phone):
+  A13_BOOT_DEVDIR   directory holding boot and recovery (default
+                    /dev/disk/by-partlabel); files or block devices
+  A13_BOOT_STATE    state directory (default /var/lib/a13-kernel)
+  A13_BOOT_LIB      package directory (default /usr/lib/a13-kernel)
+  A13_BOOT_TARGET   1: this is the phone (skips the device-tree check)
+  A13_BOOT_PROC_VERSION  a file read instead of /proc/version (mark-ok)
+  A13_BOOT_FAULT    readback: corrupt the first read-back (tests the retry);
+                    readback-always: every read-back of BOOT (tests the
+                    restore of the previous image); restore: the restore too
+  A13_BOOT_DEFAULT  the settings file (default /etc/default/a13-kernel)
+  A13_BOOT_LOCK_WAIT  seconds to wait for another a13-boot-image (default 600)
+  A13_BOOT_REBOOT_FLAG  the file that says a restart is wanted (default
+                    /run/reboot-required; a deferred install writes it)
+
+BOOT is written only while RECOVERY holds an image of ours that has come
+up on this phone (confirmed by mark-ok): the way back with Volume Up +
+Power. Without one (the running kernel not yet confirmed, two minutes into
+a boot, and RECOVERY still Samsung's) install writes nothing, records the
+version as deferred and exits 3; the next mark-ok that confirms the
+running kernel installs it (RECOVERY first, then BOOT).
+A13_KERNEL_RECOVERY=no writes BOOT without a way back.
+
+install, build, rollback and mark-ok hold an exclusive lock on STATE/lock
+for their whole run: apt's postinst (install) and a13-boot-up.service
+(mark-ok, two minutes into a boot) never interleave their changes of
+state.json. status only reads.
+
+Settings (/etc/default/a13-kernel, or the same name in the environment):
+  A13_KERNEL_RECOVERY  yes (default): RECOVERY gets the last confirmed image
+                    of ours before BOOT is written (the stock recovery it
+                    held is kept in /var/lib/a13-kernel/stock/recovery.img);
+                    no: RECOVERY is never written. LK starts RECOVERY only by the keys, misc or
+                    Samsung's RAM reboot reason (mainline/README), not after
+                    a reset: on 11-25 a reset of a 7.3 started from RECOVERY
+                    came up from BOOT (4.19), and since then an older 7.3
+                    in RECOVERY has never been started by a reset.
+"""
+import hashlib, json, os, struct, sys, time
+
+DEVDIR = os.environ.get('A13_BOOT_DEVDIR', '/dev/disk/by-partlabel')
+STATE = os.environ.get('A13_BOOT_STATE', '/var/lib/a13-kernel')
+LIB = os.environ.get('A13_BOOT_LIB', '/usr/lib/a13-kernel')
+FAULT = os.environ.get('A13_BOOT_FAULT', '')
+HDR = struct.Struct('<8s10I16s512s32s1024sIQIIQ')   # boot_img_hdr_v2, 1660 bytes
+MAGIC = b'ANDROID!'
+BLKFLSBUF = 0x1261
+KEEP_IMAGES = 3
+
+
+def setting(name, default):
+    """NAME from the environment, else from the shell-style settings file."""
+    if name in os.environ:
+        return os.environ[name]
+    try:
+        with open(os.environ.get('A13_BOOT_DEFAULT', '/etc/default/a13-kernel')) as f:
+            for line in f:
+                k, _, v = line.strip().partition('=')
+                if k == name:
+                    return v.strip().strip('"\'')
+    except OSError:
+        pass
+    return default
+
+
+class Fail(Exception):
+    pass
+
+
+class Deferred(Fail):
+    """BOOT left alone for now: no way back in RECOVERY yet (exit 3)."""
+
+
+def log(msg):
+    print('a13-boot-image: ' + msg, flush=True)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def pad(n, page):
+    return (page - n % page) % page
+
+
+def pages(n, page):
+    return (n + page - 1) // page
+
+
+# ---- the image format (Android boot image header v2, as mkbootimg) -------
+
+def os_version(ver, level):
+    a, b, c = (int(x) for x in ver.split('.'))
+    y, m = (int(x) for x in level.split('-')[:2])
+    return ((a << 14 | b << 7 | c) << 11) | ((y - 2000) << 4 | m)
+
+
+def pack(conf, kernel, ramdisk, dtb, dtbo=b''):
+    page = int(conf['pagesize'])
+    base = int(conf['base'], 0)
+    cmd = conf['cmdline'].encode()
+    if len(cmd) > 512 + 1024:
+        raise Fail('cmdline too long')
+    ident = hashlib.sha1()
+    for part in (kernel, ramdisk, b''):            # kernel, ramdisk, second
+        ident.update(part)
+        ident.update(struct.pack('<I', len(part)))
+    ident.update(dtbo)
+    ident.update(struct.pack('<I', len(dtbo)))
+    ident.update(dtb)
+    ident.update(struct.pack('<I', len(dtb)))
+    dtbo_off = page * (1 + pages(len(kernel), page) + pages(len(ramdisk), page)) if dtbo else 0
+    hdr = HDR.pack(MAGIC, len(kernel), base + int(conf['kernel_offset'], 0),
+                   len(ramdisk), base + int(conf['ramdisk_offset'], 0),
+                   0, base + int(conf['second_offset'], 0) if 'second_offset' in conf else 0,
+                   base + int(conf['tags_offset'], 0), page, 2,
+                   os_version(conf['os_version'], conf['os_patch_level']),
+                   conf['board'].encode(), cmd[:512], ident.digest(), cmd[512:],
+                   len(dtbo), dtbo_off, HDR.size,
+                   len(dtb), base + int(conf['dtb_offset'], 0))
+    out = bytearray()
+    for part in (hdr, kernel, ramdisk, dtbo, dtb):
+        out += part + b'\0' * pad(len(part), page)
+    return bytes(out)
+
+
+def with_dtbo(img, dtbo):
+    """img with its recovery DTBO replaced (b'': none, as BOOT has it);
+    every other header field and section as they are"""
+    u = unpack(img)
+    s = u['sections']
+    f = list(HDR.unpack_from(img))
+    page = f[8]
+    ident = hashlib.sha1()
+    for part in (s['kernel'], s['ramdisk'], s['second'], dtbo, s['dtb']):
+        ident.update(part)
+        ident.update(struct.pack('<I', len(part)))
+    f[13] = ident.digest()
+    f[15] = len(dtbo)
+    f[16] = page * (1 + pages(len(s['kernel']), page) + pages(len(s['ramdisk']), page)
+                    + pages(len(s['second']), page)) if dtbo else 0
+    out = bytearray()
+    for part in (HDR.pack(*f), s['kernel'], s['ramdisk'], s['second'], dtbo, s['dtb']):
+        out += part + b'\0' * pad(len(part), page)
+    return bytes(out)
+
+
+def unpack(data):
+    """The header and the sections of an image (bytes from its start)."""
+    if len(data) < HDR.size or data[:8] != MAGIC:
+        raise Fail('no Android boot image')
+    f = HDR.unpack_from(data)
+    page, hv = f[8], f[9]
+    if hv != 2 or page not in (2048, 4096):
+        raise Fail('boot image header %d, page %d: not ours' % (hv, page))
+    ksz, rsz, ssz, dtbosz, dtbsz = f[1], f[3], f[5], f[15], f[18]
+    off = page
+    sec = {}
+    for name, n in (('kernel', ksz), ('ramdisk', rsz), ('second', ssz),
+                    ('recovery_dtbo', dtbosz), ('dtb', dtbsz)):
+        sec[name] = (off, n)
+        off += pages(n, page) * page
+    if off > len(data):
+        raise Fail('image truncated: %d of %d bytes' % (len(data), off))
+    return {
+        'page': page, 'length': off, 'board': f[11].rstrip(b'\0').decode('latin1'),
+        'cmdline': (f[12].rstrip(b'\0') + f[14].rstrip(b'\0')).decode('latin1'),
+        'sections': {k: data[o:o + n] for k, (o, n) in sec.items()},
+    }
+
+
+# ---- partitions ----------------------------------------------------------
+
+def part(name):
+    p = os.path.join(DEVDIR, name)
+    if not os.path.exists(p):
+        raise Fail('no partition %s' % p)
+    return p
+
+
+def part_size(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.lseek(fd, 0, os.SEEK_END)
+    finally:
+        os.close(fd)
+
+
+def drop_cache(fd):
+    try:
+        import fcntl
+        fcntl.ioctl(fd, BLKFLSBUF, 0)
+    except OSError:
+        pass
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def read_part(path, n):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        drop_cache(fd)
+        out = bytearray()
+        while len(out) < n:
+            b = os.pread(fd, min(1 << 20, n - len(out)), len(out))
+            if not b:
+                break
+            out += b
+        return bytes(out)
+    finally:
+        os.close(fd)
+
+
+def read_image(path):
+    """The image a partition holds, exactly its length (None when none)."""
+    head = read_part(path, 4096)
+    if head[:8] != MAGIC:
+        return None
+    f = HDR.unpack_from(head)
+    page = f[8]
+    n = page * (1 + sum(pages(x, page) for x in (f[1], f[3], f[5], f[15], f[18])))
+    if n > part_size(path):
+        return None
+    return read_part(path, n)
+
+
+_faults = {'n': 0}
+
+
+def write_checked(path, img, what, fault_ok=True):
+    """Write img at the start of path, read it back past the page cache and
+    compare the SHA-256; one retry. True when the partition holds img."""
+    if len(img) > part_size(path):
+        raise Fail('%s: image %d bytes > partition' % (what, len(img)))
+    want = sha(img)
+    for attempt in (1, 2):
+        fd = os.open(path, os.O_WRONLY | os.O_SYNC)
+        try:
+            os.pwrite(fd, img, 0)
+            os.fsync(fd)
+            drop_cache(fd)
+        finally:
+            os.close(fd)
+        got_b = read_part(path, len(img))
+        if fault_ok and FAULT:
+            if (FAULT == 'readback' and _faults['n'] == 0) or FAULT in ('readback-always', 'restore'):
+                _faults['n'] += 1
+                got_b = b'X' + got_b[1:]
+        got = sha(got_b)
+        if got == want:
+            log('%s: written and read back, sha256 %s' % (what, want[:16]))
+            return True
+        log('%s: read-back %s != %s (attempt %d)' % (what, got[:16], want[:16], attempt))
+    return False
+
+
+def banner(img):
+    """The kernel's "Linux version ..." line inside an image of ours (the
+    wrapper holds the uncompressed Image); None when not found."""
+    import gzip, zlib
+    k = unpack(img)['sections']['kernel']
+    try:
+        k = gzip.decompress(k)
+    except (OSError, EOFError, zlib.error):
+        pass
+    i = k.find(b'Linux version ')
+    if i < 0:
+        return None
+    j = k.find(b'\n', i, i + 512)
+    return k[i:j if j > 0 else i + 256].split(b'\0')[0].decode('latin1').strip()
+
+
+def image_id(img):
+    """The a13.build= identity in an image's command line (make-boot.sh
+    puts it into our DTB, inside the wrapper); None for older images."""
+    import gzip, re, zlib
+    k = unpack(img)['sections']['kernel']
+    try:
+        k = gzip.decompress(k)
+    except (OSError, EOFError, zlib.error):
+        pass
+    m = re.search(rb'a13\.build=([0-9a-f]{16})', k)
+    return m.group(1).decode() if m else None
+
+
+def running_id():
+    import re
+    src = os.environ.get('A13_BOOT_PROC_CMDLINE', '/proc/cmdline')
+    try:
+        with open(src) as f:
+            m = re.search(r'a13\.build=([0-9a-f]{16})', f.read())
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def runs(img):
+    """This boot runs img: by the a13.build identity when the running image
+    has one, else by the kernel's banner (images from before it)."""
+    if img is None:
+        return False
+    rid = running_id()
+    if rid:
+        return image_id(img) == rid
+    run = running_banner()
+    return bool(run) and banner(img) == run and image_id(img) is None
+
+
+def running_banner():
+    src = os.environ.get('A13_BOOT_PROC_VERSION', '/proc/version')
+    try:
+        with open(src) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def boot_is_up():
+    """This boot came up (boot/initramfs's count cleared by a13-boot-ok)."""
+    return not os.path.exists(os.environ.get('A13_BOOT_ATTEMPT', '/.boot-attempt'))
+
+
+# ---- state ---------------------------------------------------------------
+
+def lock():
+    """The exclusive lock on STATE/lock, held until the process ends (the
+    kernel drops it with the descriptor). Waits A13_BOOT_LOCK_WAIT seconds
+    for another a13-boot-image, then fails: nothing read or written."""
+    import fcntl
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    p = os.path.join(STATE, 'lock')
+    fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    wait = float(os.environ.get('A13_BOOT_LOCK_WAIT', '600'))
+    end = time.monotonic() + wait
+    said = False
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                raise Fail('another a13-boot-image holds %s (%d s waited): nothing done' % (p, wait))
+            if not said:
+                log('waiting for another a13-boot-image (%s)' % p)
+                said = True
+            time.sleep(0.2)
+
+
+def state_load():
+    try:
+        with open(os.path.join(STATE, 'state.json')) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {'images': {}, 'current': None, 'previous': None, 'confirmed': []}
+
+
+def state_save(st):
+    p = os.path.join(STATE, 'state.json')
+    with open(p + '.new', 'w') as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(p + '.new', p)
+
+
+def keep_file(name, data):
+    os.makedirs(os.path.join(STATE, 'images'), mode=0o700, exist_ok=True)
+    p = os.path.join(STATE, 'images', name)
+    with open(p + '.new', 'wb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(p + '.new', p)
+    return p
+
+
+def load_conf(version):
+    d = os.path.join(LIB, version)
+    conf = {}
+    with open(os.path.join(d, 'boot.conf')) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                k, v = line.split('=', 1)
+                conf[k.strip()] = v.strip().strip('"')
+    with open(os.path.join(d, 'kernel.gz'), 'rb') as f:
+        kernel = f.read()
+    with open(os.path.join(d, 'ramdisk.cpio.gz'), 'rb') as f:
+        ramdisk = f.read()
+    for name, b in (('kernel.gz', kernel), ('ramdisk.cpio.gz', ramdisk)):
+        if conf.get('sha256_' + name.split('.')[0]) not in (None, sha(b)):
+            raise Fail('%s/%s: wrong sha256 (damaged package?)' % (d, name))
+    return conf, kernel, ramdisk
+
+
+def check_samsung(kind, b):
+    """Samsung's DTB is an Android dt_table (or one tree) of the MT6768."""
+    if b[:4] not in (b'\xd7\xb7\xab\x1e', b'\xd0\x0d\xfe\xed'):
+        raise Fail('the %s is no device tree (table)' % kind)
+    if kind == 'dtb' and b'MT6768' not in b and b'mt6768' not in b:
+        raise Fail('the dtb is not the MT6768\'s')
+
+
+def keep_stock(name, b):
+    d = os.path.join(STATE, 'stock')
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    p = os.path.join(d, name)
+    with open(p + '.new', 'wb') as f:
+        f.write(b)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(p + '.new', p)
+    return p
+
+
+def samsung_part(kind, conf, from_image):
+    """LK's DTB (kind dtb) or the recovery DTBO: kept in STATE/stock (by
+    install.sh, or taken from the phone's own image the first time);
+    never from a package."""
+    p = os.path.join(STATE, 'stock', kind)
+    if os.path.exists(p):
+        with open(p, 'rb') as f:
+            b = f.read()
+        check_samsung(kind, b)
+        return b
+    if from_image is None:
+        return None
+    b = unpack(from_image)['sections']['recovery_dtbo' if kind == 'recovery_dtbo' else 'dtb']
+    if not b:
+        return None
+    check_samsung(kind, b)
+    keep_stock(kind, b)
+    log('%s taken from the phone (sha256 %s)' % (kind, sha(b)[:16]))
+    return b
+
+
+def on_phone():
+    if os.environ.get('A13_BOOT_TARGET') == '1':
+        return True
+    try:
+        with open('/proc/device-tree/compatible', 'rb') as f:
+            compat = f.read().split(b'\0')
+    except OSError:
+        return False
+    if b'samsung,a13ve' not in compat:
+        return False
+    # not from a chroot (the image build, a repair from the rescue)
+    try:
+        return os.stat('/proc/1/root/.').st_ino == os.stat('/').st_ino and \
+            os.stat('/proc/1/root/.').st_dev == os.stat('/').st_dev
+    except OSError:
+        return False
+
+
+# ---- commands ------------------------------------------------------------
+
+def build(version, recovery=False, cur_boot=None, cur_rec=None):
+    conf, kernel, ramdisk = load_conf(version)
+    dtb = samsung_part('dtb', conf, cur_boot)
+    if dtb is None:
+        raise Fail('no LK DTB: BOOT holds no image to take it from')
+    dtbo = b''
+    if recovery:
+        dtbo = samsung_part('recovery_dtbo', conf, cur_rec)
+        if not dtbo:
+            raise Fail('no recovery DTBO')
+    return pack(conf, kernel, ramdisk, dtb, dtbo), conf
+
+
+def package_versions():
+    try:
+        return sorted(d for d in os.listdir(LIB) if os.path.isfile(os.path.join(LIB, d, 'boot.conf')))
+    except OSError:
+        return []
+
+
+def built_sha(version, cur_boot):
+    """The sha256 of VERSION's image with the DTB of CUR_BOOT (None: not buildable)."""
+    try:
+        return sha(build(version, cur_boot=cur_boot)[0])
+    except (Fail, OSError, ValueError, KeyError):
+        return None
+
+
+def repack_for_recovery(img, conf, cur_rec):
+    """An image of BOOT, packed again with the recovery DTBO for RECOVERY."""
+    dtbo = samsung_part('recovery_dtbo', conf, cur_rec)
+    if not dtbo:
+        return None
+    return with_dtbo(img, dtbo)
+
+
+def recovery_way_back(st, rec):
+    """The version of the confirmed image of ours RECOVERY holds (with
+    the recovery DTBO LK needs to start it): Volume Up + Power starts
+    it. None when RECOVERY holds none."""
+    try:
+        img = read_image(rec)
+        if img is None or not unpack(img)['sections']['recovery_dtbo']:
+            return None
+        good = sha(with_dtbo(img, b''))
+    except Fail:
+        return None
+    return next((v for v, i in st['images'].items()
+                 if i['sha256'] == good and v in st.get('confirmed', [])), None)
+
+
+def cmd_install(version):
+    if not on_phone():
+        log('not on the phone (or in a chroot): %s staged, nothing written' % version)
+        return 0
+    boot, rec = part('boot'), part('recovery')
+    st = state_load()
+    cur = read_image(boot)
+    if cur is None:
+        raise Fail('BOOT holds no boot image: not writing over an unknown partition')
+    u = unpack(cur)
+    conf0, _, _ = load_conf(version)
+    if u['board'] != conf0['board']:
+        raise Fail('BOOT image board %r, ours %r' % (u['board'], conf0['board']))
+    cur_rec = read_image(rec)
+    img, conf = build(version, cur_boot=cur)
+    if sha(img) == sha(cur):
+        log('BOOT already holds %s' % version)
+        st.pop('deferred', None)
+        st['current'] = version
+        st['images'].setdefault(version, {'sha256': sha(img), 'file': keep_file('boot-%s.img' % version, img)})
+        state_save(st)
+        return 0
+    # 1. the image BOOT holds now, kept as a file (the way back)
+    cur_ver = next((v for v, i in st['images'].items() if i['sha256'] == sha(cur)), None)
+    if cur_ver is None:
+        # install.sh's image of a package version, as mark-ok names it
+        cur_ver = next((v for v in package_versions() if v != version and built_sha(v, cur) == sha(cur)), None)
+    if cur_ver is None:
+        cur_ver = 'hand-' + sha(cur)[:12]
+    if cur_ver not in st['images'] or not os.path.exists(st['images'][cur_ver]['file']):
+        st['images'][cur_ver] = {'sha256': sha(cur), 'file': keep_file('boot-%s.img' % cur_ver, cur)}
+    st['previous'] = cur_ver
+    st['current'] = cur_ver
+    if runs(cur) and boot_is_up() and cur_ver not in st.setdefault('confirmed', []):
+        st['confirmed'].append(cur_ver)
+        log('the running kernel is the one in BOOT (%s), up: confirmed' % cur_ver)
+    state_save(st)
+    # 2. RECOVERY gets the image that is running now, when it has booted
+    # (confirmed): the way back when the new kernel does not start (Volume
+    # Up + Power). LK starts RECOVERY only by the keys, misc or Samsung's
+    # reboot reason, never after a plain reset (unlike the SM-T510's S-Boot)
+    rec_mode = conf.get('recovery', 'good')
+    if setting('A13_KERNEL_RECOVERY', 'yes') != 'yes':
+        log('A13_KERNEL_RECOVERY=no: RECOVERY left alone')
+    elif rec_mode == 'good' and cur_ver in st.get('confirmed', []) and cur_rec is not None:
+        ru = unpack(cur_rec)
+        ours = image_id(cur_rec) is not None or '-a13' in (banner(cur_rec) or '')
+        if ru['board'] != conf['board'] or not ru['sections']['recovery_dtbo']:
+            log('RECOVERY holds no recovery image of this phone: left alone')
+            rec_mode = 'none'
+        elif not ours:
+            # the stock recovery: kept on the phone before ours replaces
+            # it (README.md, "Back to Android" flashes it anyway)
+            if not os.path.exists(os.path.join(STATE, 'stock', 'recovery.img')):
+                keep_stock('recovery.img', cur_rec)
+                log('the stock recovery kept in %s' % os.path.join(STATE, 'stock', 'recovery.img'))
+            if not os.path.exists(os.path.join(STATE, 'stock', 'recovery_dtbo')):
+                samsung_part('recovery_dtbo', conf, cur_rec)
+        if rec_mode == 'none':
+            pass
+        else:
+            rimg = repack_for_recovery(cur, conf, cur_rec)
+            if rimg is None:
+                log('no recovery DTBO: RECOVERY left alone')
+            elif sha(rimg) == sha(cur_rec):
+                log('RECOVERY already holds %s' % cur_ver)
+            elif write_checked(rec, rimg, 'RECOVERY (%s)' % cur_ver, fault_ok=False):
+                st['recovery'] = cur_ver
+                state_save(st)
+            else:
+                # RECOVERY is the fallback only: put back what it held
+                write_checked(rec, cur_rec, 'RECOVERY restore', fault_ok=False)
+                raise Fail('RECOVERY did not read back: BOOT not touched')
+    elif cur_ver not in st.get('confirmed', []):
+        log('the image in BOOT (%s) has not come up here yet: RECOVERY left alone' % cur_ver)
+    # BOOT only with a way back: RECOVERY holds an image that came up here
+    if setting('A13_KERNEL_RECOVERY', 'yes') == 'yes':
+        back = recovery_way_back(st, rec)
+        if back is None:
+            st['deferred'] = version
+            state_save(st)
+            raise Deferred(
+                'BOOT NOT written: RECOVERY holds no kernel that has come up on '
+                'this phone, so Volume Up + Power would have nothing to go back '
+                'to. %s waits: the next boot that comes up confirms the running '
+                'kernel two minutes in (a13-boot-up.service), puts it into '
+                'RECOVERY and writes %s to BOOT then; "sudo a13-boot-image '
+                'status" shows it. A13_KERNEL_RECOVERY=no in '
+                '/etc/default/a13-kernel writes BOOT without a way back.'
+                % (version, version))
+        log('the way back: RECOVERY holds %s, which came up here' % back)
+    # 3. the new image to BOOT, read back; else the old one back
+    st['images'][version] = {'sha256': sha(img), 'file': keep_file('boot-%s.img' % version, img)}
+    st['pending'] = version
+    state_save(st)
+    if write_checked(boot, img, 'BOOT (%s)' % version):
+        st['current'] = version
+        st['previous'] = cur_ver
+        st['written'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        st.pop('deferred', None)
+        prune(st)
+        state_save(st)
+        log('BOOT holds %s from the next start; %s kept for a13-boot-image rollback'
+            % (version, cur_ver))
+        return 0
+    log('BOOT did not read back: writing %s back' % cur_ver)
+    st.pop('pending', None)
+    st['current'] = cur_ver
+    state_save(st)
+    if write_checked(boot, cur, 'BOOT (back to %s)' % cur_ver, fault_ok=(FAULT == 'restore')):
+        raise Fail('%s NOT installed; BOOT holds %s again, as before' % (version, cur_ver))
+    raise Fail('BOOT holds neither image. DO NOT restart. Write %s by hand: '
+               'dd if=%s of=%s bs=1M conv=fsync' % (cur_ver, st['images'][cur_ver]['file'], boot))
+
+
+def prune(st):
+    keep = {st.get('current'), st.get('previous'), st.get('recovery')}
+    vers = [v for v in st['images'] if v not in keep and not v.startswith('hand-')]
+    for v in vers[:max(0, len(st['images']) - KEEP_IMAGES)]:
+        try:
+            os.unlink(st['images'][v]['file'])
+        except OSError:
+            pass
+        del st['images'][v]
+
+
+def cmd_rollback(to=None):
+    st = state_load()
+    to = to or st.get('previous')
+    if not to or to not in st['images']:
+        raise Fail('no previous image recorded')
+    with open(st['images'][to]['file'], 'rb') as f:
+        img = f.read()
+    if sha(img) != st['images'][to]['sha256']:
+        raise Fail('the kept file of %s is damaged' % to)
+    boot = part('boot')
+    if not write_checked(boot, img, 'BOOT (rollback to %s)' % to, fault_ok=False):
+        raise Fail('rollback did not read back')
+    st['previous'], st['current'] = st.get('current'), to
+    st.pop('pending', None)
+    state_save(st)
+    log('BOOT holds %s from the next start' % to)
+    return 0
+
+
+def cmd_mark_ok():
+    st = state_load()
+    boot_img = read_image(part('boot'))
+    if runs(boot_img):
+        v = next((v for v, i in st['images'].items() if i['sha256'] == sha(boot_img)), None)
+        if v is None:
+            # install.sh writes the parts of the package of the image it
+            # comes with, assembled as a13-boot-image does: that version
+            v = next((v for v in package_versions() if built_sha(v, boot_img) == sha(boot_img)), None)
+            v = v or 'hand-' + sha(boot_img)[:12]
+            st['images'][v] = {'sha256': sha(boot_img), 'file': keep_file('boot-%s.img' % v, boot_img)}
+            st['current'] = v
+        if v not in st.setdefault('confirmed', []):
+            st['confirmed'].append(v)
+        if st.get('pending') == v:
+            del st['pending']
+        state_save(st)
+        log('this boot runs the image in BOOT (%s): confirmed' % v)
+        return install_deferred(st)
+    try:
+        rec_img = read_image(part('recovery'))
+    except Fail:
+        rec_img = None
+    if runs(rec_img):
+        # Volume Up + Power started the last good kernel from RECOVERY: the
+        # one in BOOT did not come up. BOOT gets the running image back
+        # (without the recovery DTBO), so that a plain restart starts it too
+        cur = st.get('current')
+        boot_ok = boot_img is not None and any(
+            i['sha256'] == sha(boot_img) and v in st.get('confirmed', [])
+            for v, i in st['images'].items())
+        if boot_ok:
+            log('this boot runs the image in RECOVERY; BOOT holds a confirmed image (%s): left alone' % cur)
+            return 0
+        if setting('A13_KERNEL_RECOVERY', 'yes') != 'yes':
+            log('this boot runs the image in RECOVERY: BOOT (%s) not confirmed; '
+                'a13-boot-image rollback writes the previous one to BOOT' % cur)
+            return 0
+        good = with_dtbo(rec_img, b'')
+        v = st.get('recovery') or next((v for v, i in st['images'].items() if i['sha256'] == sha(good)), None) \
+            or 'hand-' + sha(good)[:12]
+        if cur and cur != v and cur not in st.setdefault('failed', []):
+            st['failed'].append(cur)
+        if v not in st['images'] or st['images'][v]['sha256'] != sha(good):
+            st['images'][v] = {'sha256': sha(good), 'file': keep_file('boot-%s.img' % v, good)}
+        if not write_checked(part('boot'), good, 'BOOT (back to %s, the kernel in RECOVERY)' % v, fault_ok=False):
+            state_save(st)
+            raise Fail('BOOT did not read back; RECOVERY still holds %s (Volume Up + Power)' % v)
+        st['previous'], st['current'] = cur, v
+        st.pop('pending', None)
+        if v not in st.setdefault('confirmed', []):
+            st['confirmed'].append(v)
+        state_save(st)
+        log('this boot runs the last good kernel from RECOVERY: BOOT holds it again (%s); '
+            '%s did not start and stays out of BOOT' % (v, cur))
+        return 0
+    log('the running kernel is in neither BOOT nor RECOVERY: nothing confirmed')
+    return 0
+
+
+def install_deferred(st):
+    """The version an install deferred (no way back in RECOVERY then), now
+    that the running kernel is confirmed."""
+    v = st.get('deferred')
+    if not v:
+        return 0
+    if v not in package_versions():
+        log('the deferred %s is no longer installed: dropped' % v)
+        st.pop('deferred', None)
+        state_save(st)
+        return 0
+    if setting('A13_KERNEL_FLASH', 'yes') != 'yes':
+        log('the deferred %s waits: A13_KERNEL_FLASH=no' % v)
+        return 0
+    log('installing the deferred %s' % v)
+    cmd_install(v)
+    if 'deferred' not in state_load():
+        flag = os.environ.get('A13_BOOT_REBOOT_FLAG', '/run/reboot-required')
+        try:
+            with open(flag, 'a'):
+                pass
+            with open(flag + '.pkgs', 'a+') as f:
+                f.seek(0)
+                if 'a13-kernel' not in f.read().split():
+                    f.write('a13-kernel\n')
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_status():
+    st = state_load()
+    print(json.dumps(st, indent=1, sort_keys=True))
+    for name in ('boot', 'recovery'):
+        try:
+            img = read_image(part(name))
+        except Fail as e:
+            print('%s: %s' % (name, e))
+            continue
+        if img is None:
+            print('%s: no boot image' % name)
+            continue
+        v = next((v for v, i in st['images'].items() if i['sha256'] == sha(img)), '?')
+        print('%s: %d bytes, sha256 %s, image %s' % (name, len(img), sha(img)[:16], v))
+    return 0
+
+
+def main(a):
+    os.umask(0o077)
+    if not a:
+        print(__doc__)
+        return 2
+    try:
+        if a[0] in ('install', 'build', 'rollback', 'mark-ok'):
+            lock()
+        if a[0] == 'install' and len(a) == 2:
+            return cmd_install(a[1])
+        if a[0] == 'build' and len(a) >= 3:
+            cur = None
+            if not os.path.exists(os.path.join(STATE, 'stock', 'dtb')):
+                cur = read_image(part('boot'))
+            cur_rec = None
+            if '--recovery' in a and not os.path.exists(os.path.join(STATE, 'stock', 'recovery_dtbo')):
+                cur_rec = read_image(part('recovery'))
+            img, _ = build(a[1], '--recovery' in a, cur, cur_rec)
+            with open(a[2], 'wb') as f:
+                f.write(img)
+            log('%s: %d bytes, sha256 %s' % (a[2], len(img), sha(img)))
+            return 0
+        if a[0] == 'rollback':
+            return cmd_rollback(a[1] if len(a) > 1 else None)
+        if a[0] == 'mark-ok':
+            return cmd_mark_ok()
+        if a[0] == 'status':
+            return cmd_status()
+        if a[0] == 'info' and len(a) == 2:
+            with open(a[1], 'rb') as f:
+                u = unpack(f.read())
+            print('board %s, page %d, length %d, cmdline %r' % (u['board'], u['page'], u['length'], u['cmdline']))
+            for k, b in u['sections'].items():
+                print('  %-14s %9d  %s' % (k, len(b), sha(b)[:16] if b else '-'))
+            return 0
+    except Deferred as e:
+        log(str(e))
+        return 3
+    except Fail as e:
+        log('ERROR: %s' % e)
+        return 1
+    except PermissionError as e:
+        # run as the person (a13-report reads status): a plain line, no
+        # traceback, so Ubuntu's crash catcher records nothing
+        log('needs root: %s' % (e.filename or e))
+        return 4
+    print(__doc__)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

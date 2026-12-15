@@ -1,0 +1,713 @@
+From d2da5bd64a08b5321e800a1772f8da62e1406496 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:04:10 +0000
+Subject: [PATCH 13/14] Input: add the Himax HX83112F touchscreen
+
+The HX83112F drives the panel and its touchscreen; the touch part sits on
+SPI and has no flash. At every power-on the driver stops its MCU, writes
+the firmware's code to the instruction RAM and its configuration to the
+data RAM, checks both with the chip's CRC engine and starts it. The
+firmware file comes from the device's vendor; its partition table says
+what goes where.
+
+Reports are 80 bytes: ten points (x, y big-endian), their sizes, the
+point count and the raw data mode at byte 52, and a byte sum of zero.
+
+Written for the Samsung Galaxy A13 (SM-A137F).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/input/touchscreen/himax/hx83xxx_spi/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/Kconfig          |  13 +
+ drivers/input/touchscreen/Makefile         |   1 +
+ drivers/input/touchscreen/himax_hx83112f.c | 647 +++++++++++++++++++++
+ 3 files changed, 661 insertions(+)
+ create mode 100644 drivers/input/touchscreen/himax_hx83112f.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8ac3..e85d4c7af 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1414,4 +1414,17 @@ config TOUCHSCREEN_HIMAX_HX83112B
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112b.
+ 
++config TOUCHSCREEN_HIMAX_HX83112F
++	tristate "Himax HX83112F touchscreen (SPI)"
++	depends on SPI
++	select CRC32
++	select FW_LOADER
++	help
++	  Say Y here to enable support for the touchscreen of the Himax
++	  HX83112F display driver on SPI, which runs its firmware from
++	  SRAM: it is loaded from a file at every power-on.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called himax_hx83112f.
++
+ endif
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index bfd9de833..228effdc1 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -119,3 +119,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS5XX)	+= iqs5xx.o
+ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
++obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112F)	+= himax_hx83112f.o
+diff --git a/drivers/input/touchscreen/himax_hx83112f.c b/drivers/input/touchscreen/himax_hx83112f.c
+new file mode 100644
+index 000000000..a601ec5da
+--- /dev/null
++++ b/drivers/input/touchscreen/himax_hx83112f.c
+@@ -0,0 +1,647 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Himax HX83112F touchscreen on SPI.
++ *
++ * The HX83112F drives the panel and senses touch ("in-cell"); its touch
++ * part has no flash of its own: the firmware and its configuration go
++ * into its SRAM at every power-on, from one file. The file starts with a
++ * description table whose TP_CONFIG_TABLE entry points to a partition
++ * table: partition 0 is the code (instruction SRAM), the others are pieces
++ * of configuration (data SRAM). Each write is checked with the chip's
++ * CRC engine (CRC-32C).
++ *
++ * The chip is reached through a few bus registers: a 32-bit address, a
++ * data window and an access direction make an AHB master of them, which
++ * reads and writes the chip's memory and registers. Reports come from a
++ * separate event register.
++ */
++
++#include <linux/bits.h>
++#include <linux/crc32.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/sizes.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define HX_SPI_WRITE		0xf2
++#define HX_SPI_READ		0xf3
++
++/* bus registers */
++#define HX_BUS_ADDR		0x00	/* 4 bytes of address, then data */
++#define HX_BUS_RDATA		0x08
++#define HX_BUS_DIR		0x0c
++#define HX_BUS_DIR_READ		0x00
++#define HX_BUS_INCR		0x0d
++#define HX_BUS_INCR4		0x10	/* | 1: address +4 after each word */
++#define HX_BUS_EVENT_BURST	0x11	/* 0 while reading events */
++#define HX_BUS_CONTI		0x13
++#define HX_BUS_CONTI_ON		0x31
++#define HX_BUS_EVENT		0x30
++#define HX_BUS_PSW_LO		0x31	/* 0x27, 0x95: safe mode */
++#define HX_BUS_PSW_HI		0x32
++
++/* the chip's memory and registers */
++#define HX_FW_ISR_CTRL		0x9000005c
++#define HX_FW_STOP		0xa5
++#define HX_FW_STOPPED		0x87
++#define HX_CENTRAL_STATE	0x900000a8
++#define HX_STATE_RUNNING	0x05
++#define HX_STATE_SAFE		0x0c
++#define HX_ACTIVATE		0x90000048
++#define HX_ACTIVATE_GO		0xec
++#define HX_IC_ID		0x900000d0
++#define HX_TCON_RESET		0x80020020
++#define HX_ADC_RESET		0x80020094
++#define HX_CRC_STATUS		0x80050000
++#define HX_CRC_RESULT		0x80050018
++#define HX_CRC_FROM		0x80050020
++#define HX_CRC_CMD		0x80050028
++#define HX_FLASH_RELOAD		0x10007f00
++#define HX_FLASH_RELOAD_OFF	0x00009aa9
++#define HX_SORTING_MODE		0x10007f04
++#define HX_RAW_OUT_SEL		0x100072ec
++#define HX_N_FRAME		0x10007294
++
++#define HX_IC_ID_HX83112F	0x83112f
++
++/* the firmware file */
++#define HX_FW_DESC_LEN		0x400	/* the description table */
++#define HX_FW_TP_CONFIG_TABLE	0x00000a00
++#define HX_FW_MAX_PARTS		16
++#define HX_FW_CFG_MAX		0x8000	/* data SRAM */
++
++/* a report: 10 points (x, y), their sizes, a status, Samsung's extras */
++#define HX_MAX_POINTS		10
++#define HX_REPORT_POINTS	(HX_MAX_POINTS * 4 + 12)	/* 52 */
++#define HX_REPORT_LEN		(HX_REPORT_POINTS + 4 + 24)	/* 80 */
++#define HX_NO_POINTS		0xff
++
++#define HX_MAX_XFER		(SZ_64K + 8)
++
++struct hx_ts {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct gpio_desc *reset;
++	struct touchscreen_properties prop;
++	const char *fw_name;
++	struct delayed_work fw_work;
++	int fw_tries;
++	u8 *tx;		/* DMA-safe buffers */
++	u8 *rx;
++};
++
++static int hx_write(struct hx_ts *ts, u8 reg, const void *data, size_t len)
++{
++	ts->tx[0] = HX_SPI_WRITE;
++	ts->tx[1] = reg;
++	if (len)
++		memcpy(&ts->tx[2], data, len);
++
++	return spi_write(ts->spi, ts->tx, len + 2);
++}
++
++static int hx_write8(struct hx_ts *ts, u8 reg, u8 val)
++{
++	return hx_write(ts, reg, &val, 1);
++}
++
++static int hx_read(struct hx_ts *ts, u8 reg, void *data, size_t len)
++{
++	struct spi_transfer xfer[2] = {
++		{ .tx_buf = ts->tx, .len = 3 },
++		{ .rx_buf = ts->rx, .len = len },
++	};
++	int ret;
++
++	ts->tx[0] = HX_SPI_READ;
++	ts->tx[1] = reg;
++	ts->tx[2] = 0;
++	ret = spi_sync_transfer(ts->spi, xfer, ARRAY_SIZE(xfer));
++	if (!ret)
++		memcpy(data, ts->rx, len);
++
++	return ret;
++}
++
++static int hx_burst(struct hx_ts *ts, bool incr4)
++{
++	int ret;
++
++	ret = hx_write8(ts, HX_BUS_CONTI, HX_BUS_CONTI_ON);
++	if (ret)
++		return ret;
++
++	return hx_write8(ts, HX_BUS_INCR, HX_BUS_INCR4 | incr4);
++}
++
++/* the chip's memory: up to 64K at once */
++static int hx_mem_write(struct hx_ts *ts, u32 addr, const void *data, size_t len)
++{
++	u8 *buf = ts->tx + 2;
++	int ret;
++
++	ret = hx_burst(ts, len > 4);
++	if (ret)
++		return ret;
++
++	put_unaligned_le32(addr, buf);
++	memcpy(buf + 4, data, len);
++	ts->tx[0] = HX_SPI_WRITE;
++	ts->tx[1] = HX_BUS_ADDR;
++
++	return spi_write(ts->spi, ts->tx, len + 6);
++}
++
++static int hx_mem_read(struct hx_ts *ts, u32 addr, void *data, size_t len)
++{
++	u8 a[4];
++	int ret;
++
++	ret = hx_burst(ts, len > 4);
++	if (ret)
++		return ret;
++
++	put_unaligned_le32(addr, a);
++	ret = hx_write(ts, HX_BUS_ADDR, a, 4);
++	if (ret)
++		return ret;
++	ret = hx_write8(ts, HX_BUS_DIR, HX_BUS_DIR_READ);
++	if (ret)
++		return ret;
++
++	return hx_read(ts, HX_BUS_RDATA, data, len);
++}
++
++static int hx_write32(struct hx_ts *ts, u32 addr, u32 val)
++{
++	u8 v[4];
++
++	put_unaligned_le32(val, v);
++	return hx_mem_write(ts, addr, v, 4);
++}
++
++static int hx_read32(struct hx_ts *ts, u32 addr, u32 *val)
++{
++	u8 v[4];
++	int ret;
++
++	ret = hx_mem_read(ts, addr, v, 4);
++	if (!ret)
++		*val = get_unaligned_le32(v);
++
++	return ret;
++}
++
++static void hx_hw_reset(struct hx_ts *ts)
++{
++	gpiod_set_value_cansleep(ts->reset, 1);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(ts->reset, 0);
++	usleep_range(20000, 25000);
++}
++
++/* wake the bus up and set its burst mode, until the chip keeps it */
++static int hx_bus_on(struct hx_ts *ts)
++{
++	u8 dummy[4], conti, incr;
++	int i, ret;
++
++	ret = hx_read(ts, HX_BUS_RDATA, dummy, sizeof(dummy));
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 10; i++) {
++		ret = hx_burst(ts, false);
++		if (ret)
++			return ret;
++		hx_read(ts, HX_BUS_CONTI, &conti, 1);
++		hx_read(ts, HX_BUS_INCR, &incr, 1);
++		if (conti == HX_BUS_CONTI_ON && incr == HX_BUS_INCR4)
++			return 0;
++		usleep_range(1000, 1100);
++	}
++
++	return -EIO;
++}
++
++/* stop the firmware and put the chip in safe mode */
++static int hx_stop(struct hx_ts *ts)
++{
++	u32 val;
++	int i, ret;
++
++	for (i = 0; i < 10; i++) {
++		hx_write32(ts, HX_FW_ISR_CTRL, HX_FW_STOP);
++		usleep_range(10000, 11000);
++		ret = hx_read32(ts, HX_CENTRAL_STATE, &val);
++		if (ret)
++			return ret;
++		if ((val & 0xff) != HX_STATE_RUNNING)
++			break;
++		hx_read32(ts, HX_FW_ISR_CTRL, &val);
++		if ((val & 0xff) == HX_FW_STOPPED)
++			break;
++	}
++
++	for (i = 0; i < 5; i++) {
++		hx_write8(ts, HX_BUS_PSW_LO, 0x27);
++		hx_write8(ts, HX_BUS_PSW_HI, 0x95);
++		ret = hx_read32(ts, HX_CENTRAL_STATE, &val);
++		if (ret)
++			return ret;
++		if ((val & 0xff) == HX_STATE_SAFE) {
++			hx_write32(ts, HX_TCON_RESET, 0);
++			usleep_range(1000, 1100);
++			hx_write32(ts, HX_ADC_RESET, 0);
++			usleep_range(1000, 1100);
++			return hx_write32(ts, HX_ADC_RESET, 1);
++		}
++		hx_hw_reset(ts);
++		hx_bus_on(ts);
++	}
++
++	dev_err(&ts->spi->dev, "no safe mode (state 0x%02x)\n", val & 0xff);
++	return -EIO;
++}
++
++/* the chip's CRC-32C of its memory at addr (len a multiple of 4) */
++static int hx_hw_crc(struct hx_ts *ts, u32 addr, size_t len, u32 *crc)
++{
++	u32 status;
++	int i, ret;
++
++	ret = hx_write32(ts, HX_CRC_FROM, addr);
++	if (ret)
++		return ret;
++	ret = hx_write32(ts, HX_CRC_CMD, 0x00990000 | (len / 4));
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 100; i++) {
++		ret = hx_read32(ts, HX_CRC_STATUS, &status);
++		if (ret)
++			return ret;
++		if (!(status & BIT(0)))
++			return hx_read32(ts, HX_CRC_RESULT, crc);
++		usleep_range(1000, 1100);
++	}
++
++	return -ETIMEDOUT;
++}
++
++/* write and check: the CRC of what the chip holds must be the expected one */
++static int hx_load(struct hx_ts *ts, u32 addr, const u8 *data, size_t len,
++		   u32 expect)
++{
++	u32 crc = ~expect;
++	int i, ret;
++
++	for (i = 0; i < 3; i++) {
++		ret = hx_mem_write(ts, addr, data, len);
++		if (ret)
++			return ret;
++		ret = hx_hw_crc(ts, addr, len, &crc);
++		if (!ret && crc == expect)
++			return 0;
++	}
++
++	dev_err(&ts->spi->dev, "load at 0x%08x: CRC 0x%08x, not 0x%08x\n",
++		addr, crc, expect);
++	return -EIO;
++}
++
++/* the partition table, from the TP_CONFIG_TABLE entry of the description */
++static int hx_fw_table(const struct firmware *fw, u32 *table)
++{
++	const u8 *d = fw->data;
++	size_t i;
++
++	if (fw->size < HX_FW_DESC_LEN || d[0x0e] != 0x87)
++		return -EINVAL;
++
++	for (i = 0; i < HX_FW_DESC_LEN; i += 16) {
++		const u8 *e = d + i;
++		u8 sum = 0;
++		int j;
++
++		if (!memchr_inv(e, 0, 16))
++			break;
++		for (j = 0; j < 16; j++)
++			sum += e[j];
++		if (sum)
++			continue;
++		if (get_unaligned_le32(e) == HX_FW_TP_CONFIG_TABLE) {
++			*table = get_unaligned_le32(e + 4);
++			return *table + 16 * HX_FW_MAX_PARTS <= fw->size ? 0 : -EINVAL;
++		}
++	}
++
++	return -EINVAL;
++}
++
++static int hx_fw_load(struct hx_ts *ts, const struct firmware *fw)
++{
++	struct device *dev = &ts->spi->dev;
++	const u8 *d = fw->data, *e;
++	u32 table, sram, len, from, base = U32_MAX, end = 0;
++	int parts, i, ret;
++	u8 *cfg;
++
++	ret = hx_fw_table(fw, &table);
++	if (ret) {
++		dev_err(dev, "%s: no partition table\n", ts->fw_name);
++		return ret;
++	}
++	parts = d[table + 12];
++	if (parts < 2 || parts > HX_FW_MAX_PARTS)
++		return -EINVAL;
++
++	/* the configuration: one block of data SRAM */
++	for (i = 1; i < parts; i++) {
++		e = d + table + 16 * i;
++		sram = get_unaligned_le32(e) & ~3;
++		len = get_unaligned_le32(e + 4);
++		from = get_unaligned_le32(e + 8);
++		if (from + len > fw->size)
++			return -EINVAL;
++		base = min(base, sram);
++		end = max(end, sram + len);
++	}
++	if (end - base > HX_FW_CFG_MAX)
++		return -EINVAL;
++	len = ALIGN(end - base, 16);
++	cfg = kzalloc(len, GFP_KERNEL);
++	if (!cfg)
++		return -ENOMEM;
++	for (i = 1; i < parts; i++) {
++		e = d + table + 16 * i;
++		sram = get_unaligned_le32(e) & ~3;
++		memcpy(cfg + sram - base, d + get_unaligned_le32(e + 8),
++		       get_unaligned_le32(e + 4));
++	}
++
++	/* the code: it carries its own CRC, which makes the whole one 0 */
++	e = d + table;
++	sram = get_unaligned_le32(e);
++	from = get_unaligned_le32(e + 8);
++	if (from + get_unaligned_le32(e + 4) > fw->size ||
++	    get_unaligned_le32(e + 4) > SZ_64K) {
++		ret = -EINVAL;
++		goto out;
++	}
++	ret = hx_load(ts, sram, d + from, get_unaligned_le32(e + 4), 0);
++	if (ret)
++		goto out;
++
++	ret = hx_load(ts, base, cfg, len, crc32c(~0, cfg, len));
++	if (ret)
++		goto out;
++
++	/* one frame per report, no flash to reload from, plain reports */
++	hx_write32(ts, HX_N_FRAME, 1);
++	hx_write32(ts, HX_FLASH_RELOAD, HX_FLASH_RELOAD_OFF);
++	hx_write32(ts, HX_RAW_OUT_SEL, 0);
++	ret = hx_write32(ts, HX_SORTING_MODE, 0);
++out:
++	kfree(cfg);
++	return ret;
++}
++
++/* start the loaded firmware: restart the chip and let it run */
++static int hx_start(struct hx_ts *ts)
++{
++	u32 val = 0;
++	int i, ret;
++
++	ret = hx_bus_on(ts);
++	if (ret)
++		return ret;
++	hx_write32(ts, HX_FW_ISR_CTRL, 0);
++	usleep_range(10000, 11000);
++	hx_hw_reset(ts);
++
++	for (i = 0; i < 5; i++) {
++		hx_write32(ts, HX_ACTIVATE, HX_ACTIVATE_GO);
++		usleep_range(1000, 1100);
++		ret = hx_read32(ts, HX_ACTIVATE, &val);
++		if (!ret && (val & 0xffff) == (0x0100 | HX_ACTIVATE_GO))
++			return 0;
++	}
++
++	dev_err(&ts->spi->dev, "firmware not active (0x%08x)\n", val);
++	return -EIO;
++}
++
++static int hx_power_on(struct hx_ts *ts, const struct firmware *fw)
++{
++	struct device *dev = &ts->spi->dev;
++	u32 id;
++	int ret;
++
++	hx_hw_reset(ts);
++	ret = hx_bus_on(ts);
++	if (ret)
++		return ret;
++	ret = hx_stop(ts);
++	if (ret)
++		return ret;
++
++	ret = hx_read32(ts, HX_IC_ID, &id);
++	if (ret)
++		return ret;
++	if ((id >> 8) != HX_IC_ID_HX83112F) {
++		dev_err(dev, "not an HX83112F (id 0x%08x)\n", id);
++		return -ENODEV;
++	}
++
++	ret = hx_fw_load(ts, fw);
++	if (ret)
++		return ret;
++
++	return hx_start(ts);
++}
++
++static void hx_report(struct hx_ts *ts, const u8 *buf)
++{
++	unsigned int x, y;
++	int i;
++
++	for (i = 0; i < HX_MAX_POINTS; i++) {
++		bool down;
++
++		x = get_unaligned_be16(buf + 4 * i);
++		y = get_unaligned_be16(buf + 4 * i + 2);
++		down = buf[HX_REPORT_POINTS] != HX_NO_POINTS &&
++		       x <= ts->prop.max_x && y <= ts->prop.max_y;
++
++		input_mt_slot(ts->input, i);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, down);
++		if (!down)
++			continue;
++		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR,
++				 buf[HX_MAX_POINTS * 4 + i]);
++	}
++
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++static irqreturn_t hx_irq(int irq, void *dev_id)
++{
++	struct hx_ts *ts = dev_id;
++	u8 buf[HX_REPORT_LEN];
++	u8 sum = 0, sel;
++	int i, ret;
++
++	hx_write8(ts, HX_BUS_EVENT_BURST, 0);
++	ret = hx_read(ts, HX_BUS_EVENT, buf, sizeof(buf));
++	hx_write8(ts, HX_BUS_EVENT_BURST, 1);
++	if (ret)
++		return IRQ_HANDLED;
++
++	for (i = 0; i < sizeof(buf); i++)
++		sum += buf[i];
++	/* a bad sum, or all zeroes: not a report */
++	if (sum || !memchr_inv(buf, 0, sizeof(buf)))
++		return IRQ_HANDLED;
++	/*
++	 * the high nibble of the point count is the raw data that follows
++	 * the points: 0, none (raw_out_sel 0, as hx_fw_load sets it), or
++	 * 0xf, none either; anything else is a frame of another mode
++	 */
++	sel = buf[HX_REPORT_POINTS] >> 4;
++	if (sel != 0 && sel != 0xf)
++		return IRQ_HANDLED;
++
++	hx_report(ts, buf);
++	return IRQ_HANDLED;
++}
++
++/* the firmware lives in the root filesystem: try until it is there */
++static void hx_fw_work(struct work_struct *work)
++{
++	struct hx_ts *ts = container_of(work, struct hx_ts, fw_work.work);
++	struct device *dev = &ts->spi->dev;
++	const struct firmware *fw;
++	int ret;
++
++	ret = firmware_request_nowarn(&fw, ts->fw_name, dev);
++	if (ret) {
++		if (++ts->fw_tries < 60)
++			schedule_delayed_work(&ts->fw_work, 2 * HZ);
++		else
++			dev_err(dev, "no firmware %s\n", ts->fw_name);
++		return;
++	}
++
++	ret = hx_power_on(ts, fw);
++	release_firmware(fw);
++	if (ret) {
++		dev_err(dev, "failed to start: %d\n", ret);
++		return;
++	}
++
++	dev_info(dev, "running %s\n", ts->fw_name);
++	enable_irq(ts->spi->irq);
++}
++
++static int hx_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct hx_ts *ts;
++	int ret;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++	ts->spi = spi;
++	spi_set_drvdata(spi, ts);
++
++	ts->tx = devm_kmalloc(dev, HX_MAX_XFER, GFP_KERNEL);
++	ts->rx = devm_kmalloc(dev, 256, GFP_KERNEL);
++	if (!ts->tx || !ts->rx)
++		return -ENOMEM;
++
++	spi->mode = SPI_MODE_3;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	ts->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(ts->reset))
++		return dev_err_probe(dev, PTR_ERR(ts->reset), "no reset GPIO\n");
++
++	ts->fw_name = "himax_hx83112f.bin";
++	device_property_read_string(dev, "firmware-name", &ts->fw_name);
++
++	ts->input = devm_input_allocate_device(dev);
++	if (!ts->input)
++		return -ENOMEM;
++	ts->input->name = "Himax HX83112F";
++	ts->input->id.bustype = BUS_SPI;
++	input_set_capability(ts->input, EV_ABS, ABS_MT_POSITION_X);
++	input_set_capability(ts->input, EV_ABS, ABS_MT_POSITION_Y);
++	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	touchscreen_parse_properties(ts->input, true, &ts->prop);
++	if (!ts->prop.max_x || !ts->prop.max_y)
++		return dev_err_probe(dev, -EINVAL, "no touchscreen size\n");
++
++	ret = input_mt_init_slots(ts->input, HX_MAX_POINTS,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++	ret = input_register_device(ts->input);
++	if (ret)
++		return ret;
++
++	/* on once the firmware runs */
++	ret = devm_request_threaded_irq(dev, spi->irq, NULL, hx_irq,
++					IRQF_ONESHOT | IRQF_NO_AUTOEN,
++					"hx83112f", ts);
++	if (ret)
++		return ret;
++
++	ret = devm_delayed_work_autocancel(dev, &ts->fw_work, hx_fw_work);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&ts->fw_work, 0);
++
++	return 0;
++}
++
++static const struct of_device_id hx_of_match[] = {
++	{ .compatible = "himax,hx83112f" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, hx_of_match);
++
++static const struct spi_device_id hx_spi_ids[] = {
++	{ "hx83112f" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, hx_spi_ids);
++
++static struct spi_driver hx_driver = {
++	.driver = {
++		.name = "himax-hx83112f",
++		.of_match_table = hx_of_match,
++	},
++	.id_table = hx_spi_ids,
++	.probe = hx_probe,
++};
++module_spi_driver(hx_driver);
++
++MODULE_DESCRIPTION("Himax HX83112F touchscreen (SPI, firmware in SRAM)");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

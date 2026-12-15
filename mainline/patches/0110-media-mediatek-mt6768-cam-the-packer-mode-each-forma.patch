@@ -1,0 +1,181 @@
+From c4a475c8c63412829e9787eb74ee6aace6e56937 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 17:00:00 +0000
+Subject: [PATCH 110/131] media: mediatek: mt6768-cam: the packer mode each
+ format needs
+
+The first frames through CAMSV came back 14-bit packed while RAW8 was
+asked for: 1280 pixels became 2240 bytes a line, of which the DMA, set
+for 1280-byte lines, wrote the first 1280 and overran on every line. No
+frame ever ended (PASS1_DON never came), and every buffer went back with
+the error flag at the next frame start.
+
+The packer's mode (PAK, bits 2:0) is the bit depth: the vendor's CAMSV
+setup maps the TG formats RAW8, RAW10, RAW12 and RAW14 (0, 1, 2, 4) to
+the modes 0, 1, 2 and 3. The driver used 3 for RAW8 and 2 for RAW10.
+
+The packer writes a line as one little-endian bit stream (pixel n in
+bits n * depth on), which for 10 bits is not the MIPI order of
+V4L2_PIX_FMT_SGRBG10P. Add a format for it, V4L2_PIX_FMT_MTISP_SGRBG10,
+and use it for RAW10.
+
+The DMA's line size now is what the packer makes of a line, the stride
+the buffer's line pitch; widths are a multiple of 8, so that a packed
+10-bit line ends on a whole 16-bit bus word.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/cam-mt6768/mtk_cam_mt6768.c      | 48 ++++++++++++++-----
+ drivers/media/v4l2-core/v4l2-ioctl.c          |  1 +
+ include/uapi/linux/videodev2.h                |  3 ++
+ 3 files changed, 39 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+index 692081a73..af193b724 100644
+--- a/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
++++ b/drivers/media/platform/mediatek/cam-mt6768/mtk_cam_mt6768.c
+@@ -8,6 +8,11 @@
+  * the mux, CAMSV's timing generator (TG), its packer, its DMA, its interrupt
+  * and the buffer handling before any sensor is involved.
+  *
++ * CAMSV's packer writes RAW8 as bytes and RAW10 as a little-endian bit
++ * stream (V4L2_PIX_FMT_MTISP_SGRBG10), not in the MIPI order. The TG
++ * format and the packer's mode must agree: a wider mode makes each line
++ * longer than the DMA's line size, and the DMA then overruns on every line.
++ *
+  * All the blocks sit in the CAM power domain behind the camsys gates. A
+  * register access with the domain or a gate off stalls the bus, so every
+  * access happens under runtime PM: in the streaming paths (which hold a
+@@ -110,7 +115,11 @@
+ #define CAMSV_IMGO_EN			BIT(4)
+ #define CAMSV_DB_EN			BIT(30)
+ #define CAMSV_FMT_SEL			0x0014
+-#define CAMSV_FMT_TG			GENMASK(2, 0)
++#define CAMSV_FMT_TG			GENMASK(2, 0)	/* the input's format */
++#define CAMSV_FMT_TG_RAW8		0
++#define CAMSV_FMT_TG_RAW10		1
++#define CAMSV_FMT_TG_RAW12		2
++#define CAMSV_FMT_TG_RAW14		4
+ #define CAMSV_INT_EN			0x0018
+ #define CAMSV_INT_STATUS		0x001c	/* cleared by the read */
+ #define CAMSV_INT_TG_ERR		BIT(4)
+@@ -134,10 +143,18 @@
+ #define CAMSV_CLK_DMA_DP		BIT(15)
+ #define CAMSV_DATE_CODE			0x003c
+ #define CAMSV_PROJ_CODE			0x0040
++
++/*
++ * The packer writes pixels of the mode's width as one little-endian bit
++ * stream: pixel n takes bits n * width to (n + 1) * width - 1 of the line.
++ * The vendor sets the mode from the TG format: 8, 10, 12 and 14 bits.
++ */
+ #define CAMSV_PAK			0x004c
+ #define CAMSV_PAK_MODE			GENMASK(2, 0)
+-#define CAMSV_PAK_RAW10			2
+-#define CAMSV_PAK_RAW8			3
++#define CAMSV_PAK_8BIT			0
++#define CAMSV_PAK_10BIT			1
++#define CAMSV_PAK_12BIT			2
++#define CAMSV_PAK_14BIT			3
+ 
+ /*
+  * IMGO's frame buffer control: the mode bit is set at configuration, the
+@@ -217,6 +234,8 @@ MODULE_PARM_DESC(fbc, "queue the DMA's buffers through its frame buffer control
+ #define MTK_CAM_DEF_W			1280
+ #define MTK_CAM_DEF_H			720
+ #define MTK_CAM_STRIDE_ALIGN		16
++/* a packed 10-bit line ends on a whole 16-bit bus word */
++#define MTK_CAM_W_ALIGN			8
+ 
+ /* as the vendor's own test harness: pattern 12, 40 blank pixels, 4 lines */
+ #define MTK_CAM_TPG_DEF_PATTERN		12
+@@ -249,15 +268,15 @@ static const struct mtk_cam_format mtk_cam_formats[] = {
+ 		.fourcc = V4L2_PIX_FMT_SGRBG8,
+ 		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
+ 		.bpp = 8,
+-		.pak_mode = CAMSV_PAK_RAW8,
+-		.tg_fmt = 0,
++		.pak_mode = CAMSV_PAK_8BIT,
++		.tg_fmt = CAMSV_FMT_TG_RAW8,
+ 	}, {
+-		/* the packer's own RAW10 byte order is still to be checked */
+-		.fourcc = V4L2_PIX_FMT_SGRBG10P,
++		/* not the MIPI packing: the packer's bit stream */
++		.fourcc = V4L2_PIX_FMT_MTISP_SGRBG10,
+ 		.code = MEDIA_BUS_FMT_SGRBG10_1X10,
+ 		.bpp = 10,
+-		.pak_mode = CAMSV_PAK_RAW10,
+-		.tg_fmt = 1,
++		.pak_mode = CAMSV_PAK_10BIT,
++		.tg_fmt = CAMSV_FMT_TG_RAW10,
+ 	},
+ };
+ 
+@@ -536,7 +555,8 @@ static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
+ 
+ 	if (!mtk_cam_find_code(fmt->format.code))
+ 		fmt->format.code = mtk_cam_formats[0].code;
+-	fmt->format.width = clamp_t(u32, ALIGN(fmt->format.width, 4),
++	fmt->format.width = ALIGN(fmt->format.width, MTK_CAM_W_ALIGN);
++	fmt->format.width = clamp_t(u32, fmt->format.width,
+ 				    MTK_CAM_MIN_W, MTK_CAM_MAX_W);
+ 	fmt->format.height = clamp_t(u32, ALIGN(fmt->format.height, 2),
+ 				     MTK_CAM_MIN_H, MTK_CAM_MAX_H);
+@@ -637,6 +657,8 @@ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ 	void __iomem *c = cam->camsv;
+ 	u32 bpl = cam->fmt.bytesperline;
+ 	u32 h = cam->fmt.height;
++	/* what the packer makes of a line; the stride may be longer */
++	u32 line = cam->fmt.width * cf->bpp / 8;
+ 
+ 	mtk_cam_wr(cam, c, CAMSV_MODULE_EN, 0);
+ 	mtk_cam_wr(cam, c, CAMSV_INT_EN, 0);
+@@ -657,7 +679,7 @@ static void mtk_camsv_start(struct mtk_cam *cam, dma_addr_t first)
+ 
+ 	/* the image DMA (IMGO): the vendor writes the address at 0x220 */
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_OFST_ADDR, 0);
+-	mtk_cam_wr(cam, c, CAMSV_IMGO_XSIZE, bpl - 1);
++	mtk_cam_wr(cam, c, CAMSV_IMGO_XSIZE, line - 1);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_YSIZE, h - 1);
+ 	mtk_cam_wr(cam, c, CAMSV_IMGO_STRIDE, bpl | CAMSV_STRIDE_BUS_SIZE_EN |
+ 		   FIELD_PREP(CAMSV_STRIDE_BUS_SIZE, 1));
+@@ -903,8 +925,8 @@ static void mtk_cam_try_fmt(struct v4l2_pix_format *pix)
+ 	if (!cf)
+ 		cf = &mtk_cam_formats[0];
+ 	pix->pixelformat = cf->fourcc;
+-	pix->width = clamp_t(u32, ALIGN(pix->width, 4), MTK_CAM_MIN_W,
+-			     MTK_CAM_MAX_W);
++	pix->width = clamp_t(u32, ALIGN(pix->width, MTK_CAM_W_ALIGN),
++			     MTK_CAM_MIN_W, MTK_CAM_MAX_W);
+ 	pix->height = clamp_t(u32, ALIGN(pix->height, 2), MTK_CAM_MIN_H,
+ 			      MTK_CAM_MAX_H);
+ 	pix->bytesperline = ALIGN(DIV_ROUND_UP(pix->width * cf->bpp, 8),
+diff --git a/drivers/media/v4l2-core/v4l2-ioctl.c b/drivers/media/v4l2-core/v4l2-ioctl.c
+index 17ba1ae70..32d6e7b59 100644
+--- a/drivers/media/v4l2-core/v4l2-ioctl.c
++++ b/drivers/media/v4l2-core/v4l2-ioctl.c
+@@ -1403,6 +1403,7 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
+ 	case V4L2_PIX_FMT_IPU3_SGBRG10: descr = "10-bit bayer GBRG IPU3 Packed"; break;
+ 	case V4L2_PIX_FMT_IPU3_SGRBG10: descr = "10-bit bayer GRBG IPU3 Packed"; break;
+ 	case V4L2_PIX_FMT_IPU3_SRGGB10: descr = "10-bit bayer RGGB IPU3 Packed"; break;
++	case V4L2_PIX_FMT_MTISP_SGRBG10: descr = "10-bit Bayer GRBG MTISP Packed"; break;
+ 	case V4L2_PIX_FMT_SBGGR10ALAW8:	descr = "8-bit Bayer BGBG/GRGR (A-law)"; break;
+ 	case V4L2_PIX_FMT_SGBRG10ALAW8:	descr = "8-bit Bayer GBGB/RGRG (A-law)"; break;
+ 	case V4L2_PIX_FMT_SGRBG10ALAW8:	descr = "8-bit Bayer GRGR/BGBG (A-law)"; break;
+diff --git a/include/uapi/linux/videodev2.h b/include/uapi/linux/videodev2.h
+index 5373dba64..f5d9203c7 100644
+--- a/include/uapi/linux/videodev2.h
++++ b/include/uapi/linux/videodev2.h
+@@ -829,6 +829,9 @@ struct v4l2_pix_format {
+ #define V4L2_PIX_FMT_IPU3_SGRBG10	v4l2_fourcc('i', 'p', '3', 'G') /* IPU3 packed 10-bit GRBG bayer */
+ #define V4L2_PIX_FMT_IPU3_SRGGB10	v4l2_fourcc('i', 'p', '3', 'r') /* IPU3 packed 10-bit RGGB bayer */
+ 
++/* 10bit raw packed as a little-endian bit stream, 5 bytes for every 4 pixels (MediaTek ISP) */
++#define V4L2_PIX_FMT_MTISP_SGRBG10	v4l2_fourcc('M', 'B', 'g', 'A') /* MTISP packed GRBG */
++
+ /* Raspberry Pi PiSP compressed formats. */
+ #define V4L2_PIX_FMT_PISP_COMP1_RGGB	v4l2_fourcc('P', 'C', '1', 'R') /* PiSP 8-bit mode 1 compressed RGGB bayer */
+ #define V4L2_PIX_FMT_PISP_COMP1_GRBG	v4l2_fourcc('P', 'C', '1', 'G') /* PiSP 8-bit mode 1 compressed GRBG bayer */
+-- 
+2.53.0
+

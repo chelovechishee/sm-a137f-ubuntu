@@ -1,0 +1,75 @@
+Description: Clocks for the SM-A137F: no system sleep while a timer runs
+ A running timer counts with GLib.Timer (monotonic time), which stops in a
+ system sleep (suspend to idle), and nothing would wake the phone when the
+ time is up: the timer would ring late by the time slept. While at least
+ one timer runs, Clocks holds one session inhibitor on suspend
+ (GtkApplication, flag SUSPEND, reason «Таймер»), which the phone's sleep
+ daemon (a13-sleepd) honours; it is released when the last timer stops,
+ is paused, rings or is removed.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-06
+
+diff -ruN gnome-clocks.orig/src/timer-item.vala gnome-clocks/src/timer-item.vala
+--- gnome-clocks.orig/src/timer-item.vala	2026-03-11 19:57:07.000000000 +0000
++++ gnome-clocks/src/timer-item.vala	2026-12-06 19:12:42.495915321 +0000
+@@ -52,6 +52,35 @@
+     private int stored_hour;
+     private int stored_minute;
+     private int stored_second;
++    private bool holds_sleep;
++
++    /*
++     * The system must not sleep while a timer runs: GLib.Timer counts
++     * monotonic time, which stops in a system sleep, and nothing would
++     * wake the phone when the time is up. One session inhibitor for all
++     * running timers (the phone's sleep daemon honours it).
++     */
++    private static int running_timers;
++    private static uint sleep_cookie;
++
++    private void hold_sleep (bool hold) {
++        if (hold == holds_sleep) {
++            return;
++        }
++        holds_sleep = hold;
++        var app = GLib.Application.get_default () as Gtk.Application;
++        if (hold) {
++            if (running_timers++ == 0 && app != null) {
++                sleep_cookie = ((!) app).inhibit (null, Gtk.ApplicationInhibitFlags.SUSPEND,
++                                                  _("Timer"));
++            }
++        } else if (--running_timers == 0 && sleep_cookie != 0) {
++            if (app != null) {
++                ((!) app).uninhibit (sleep_cookie);
++            }
++            sleep_cookie = 0;
++        }
++    }
+ 
+ 
+     public signal void ring ();
+@@ -112,6 +141,7 @@
+             Source.remove (timeout_id);
+             timeout_id = 0;
+         }
++        hold_sleep (false);
+     }
+ 
+     private void update_state () {
+@@ -128,12 +158,15 @@
+             span = get_total_seconds ();
+             timer.reset ();
+             countdown_updated (stored_hour, stored_minute, stored_second);
++            hold_sleep (false);
+             break;
+         case State.PAUSED:
+             span -= timer.elapsed ();
+             timer.stop ();
++            hold_sleep (false);
+             break;
+         case State.RUNNING:
++            hold_sleep (true);
+             timeout_id = GLib.Timeout.add (100, tick_cb);
+             timer.start ();
+             countdown_updated (stored_hour, stored_minute, stored_second);

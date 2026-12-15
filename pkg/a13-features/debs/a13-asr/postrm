@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a speech model put in the system's place goes with the purge (the
+# person's own, in their home, stays theirs)
+if [ "$1" = purge ]; then
+	rm -f /usr/share/a13-assistant/ggml-*.bin
+	rmdir /usr/share/a13-assistant 2>/dev/null || true
+fi

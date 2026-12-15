@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-dev-access: developer access to the phone over the network (ssh).
+# The release image ships ssh installed but off; Settings turns it on and
+# off through pkexec (polkit action org.a13.dev-access: the PIN is asked).
+#
+#   a13-dev-access on       ssh on now and at every boot (host keys made
+#                           first: the image has none)
+#   a13-dev-access off      ssh off now and at every boot
+#   a13-dev-access status   one line: "off", or "on" and where it listens
+#                           ("on 172.16.42.1" and the Wi-Fi address); for anyone
+#                           (Settings reads the line's first word)
+#
+# What it allows: /etc/ssh/sshd_config.d/20-a13-dev-access.conf (no root;
+# the PIN over the USB cable only, keys over Wi-Fi).
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+state() {
+	if systemctl -q is-enabled ssh.service 2>/dev/null ||
+	   systemctl -q is-active ssh.service 2>/dev/null ||
+	   systemctl -q is-enabled ssh.socket 2>/dev/null ||
+	   systemctl -q is-active ssh.socket 2>/dev/null; then
+		echo on
+	else
+		echo off
+	fi
+}
+
+root() {
+	[ "$(id -u)" = 0 ] && return 0
+	echo "a13-dev-access: run it as root (pkexec a13-dev-access $1)" >&2
+	exit 1
+}
+
+case "${1:-}" in
+on)
+	root on
+	ssh-keygen -A >/dev/null || exit 1
+	sshd -t || { echo "a13-dev-access: the ssh settings are broken, ssh stays off" >&2; exit 1; }
+	# the daemon itself, as on the owner phone: not the socket
+	systemctl disable --now ssh.socket >/dev/null 2>&1
+	systemctl enable --now ssh.service >/dev/null 2>&1 ||
+		{ echo "a13-dev-access: ssh did not start" >&2; exit 1; }
+	logger -t a13-dev-access "developer access on (ssh)"
+	echo on ;;
+off)
+	root off
+	systemctl disable --now ssh.service ssh.socket >/dev/null 2>&1
+	logger -t a13-dev-access "developer access off (ssh)"
+	state ;;
+status)
+	s=$(state)
+	if [ "$s" = on ]; then
+		a=$(ip -o -4 addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); printf " %s", $4 }')
+		echo "on$a"
+	else
+		echo "$s"
+	fi ;;
+*)
+	echo "usage: a13-dev-access on | off | status" >&2
+	exit 2 ;;
+esac

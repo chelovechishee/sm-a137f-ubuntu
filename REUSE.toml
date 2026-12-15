@@ -1,0 +1,71 @@
+# Licences of the files in this repository (https://reuse.software, spec 3.2).
+# A file's own SPDX-License-Identifier line wins over these annotations,
+# except where precedence is "override" (patches: the SPDX lines inside them
+# belong to the files they create, not to the patch). Later annotations win
+# over earlier ones that match the same file.
+version = 1
+
+# Everything of ours: GPL-2.0-or-later (LICENSE)
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+# The kernel patches: the kernel's licence. The files they add keep the
+# licence each one states (GPL-2.0-only; the mt76 files BSD-3-Clause-Clear;
+# the device trees GPL-2.0 OR MIT; the bindings GPL-2.0-only OR BSD-2-Clause).
+[[annotations]]
+path = ["mainline/patches/**", "kernel/patches/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# Patches to other projects: that project's licence
+[[annotations]]
+path = ["pkg/mutter/*.patch", "pkg/gnome-clocks/*.patch", "pkg/gnome-control-center/*.patch", "pkg/gnome-maps/*.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>", "the upstream project's authors"]
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = ["pkg/gnome-calls/*.patch", "pkg/chatty/*.patch", "pkg/nautilus/*.patch", "pkg/gnome-snapshot/*.patch", "image/locale/**/*.po"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>", "the upstream project's authors"]
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = ["pkg/libcamera/*.patch", "pkg/shotwell/*.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>", "the upstream project's authors"]
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# libcamera's tuning files for our sensors, measured on the phone: CC0-1.0,
+# as they say inside
+[[annotations]]
+path = "pkg/libcamera/libcamera-a13-mt6768.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>", "the upstream project's authors"]
+SPDX-License-Identifier = "LGPL-2.1-or-later AND CC0-1.0"
+
+[[annotations]]
+path = "pkg/vte2.91/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>", "the upstream project's authors"]
+SPDX-License-Identifier = "LGPL-3.0-or-later"
+
+# Waydroid's audio policy for Android (AOSP's file, an earpiece added):
+# Apache-2.0, as it says inside
+[[annotations]]
+path = "image/overlay/var/lib/waydroid/overlay/vendor/etc/audio_policy_configuration.xml"
+precedence = "override"
+SPDX-FileCopyrightText = ["2015 The Android Open Source Project", "2026 chelovechishee <261262090+chelovechishee@users.noreply.github.com>"]
+SPDX-License-Identifier = "Apache-2.0"
+
+# The World Magnetic Model 2025 coefficients, unchanged from NOAA NCEI
+# (WMM2025COF.zip): a work of the United States Government, public domain
+[[annotations]]
+path = "image/overlay/usr/share/a13-compass/WMM.COF"
+precedence = "override"
+SPDX-FileCopyrightText = "NOAA National Centers for Environmental Information and the British Geological Survey"
+SPDX-License-Identifier = "LicenseRef-Public-Domain"

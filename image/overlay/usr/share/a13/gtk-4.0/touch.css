@@ -1,0 +1,483 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Touch sizes for GTK 4 and libadwaita apps on the phone.
+ *
+ * The panel is 1080x2408 at 400 dpi and GNOME runs it at scale 2 (the
+ * largest mutter 50 offers for it: 1, 1.33 and 2), so a point is 0.127 mm:
+ * GNOME's sizes come out at two thirds of what they are on a Librem 5 or
+ * PinePhone, and of Android's. This file enlarges what a finger and an eye
+ * use: text, symbolic icons, buttons, bars, rows, switches and the bottom
+ * view switcher. The Shell is not touched (it has its own theme), nor the
+ * adaptive breakpoints of the apps (they count in sp, from the text
+ * scaling, which stays 1.25).
+ *
+ * Every new user imports it from ~/.config/gtk-4.0/gtk.css (build-rootfs.sh
+ * puts that line in /etc/skel). User styles come before the apps' own and
+ * libadwaita's whatever their selectors. Sizes are in points; the comments
+ * give millimetres on the panel. */
+
+/* Text: 11 pt x 1.25 has a 1.7 mm capital; 120 % gives 2.0 mm. Popovers,
+ * dialogs and menus inherit it from their window; tooltips are windows of
+ * their own. */
+window, tooltip {
+  font-size: 120%;
+}
+
+/* Symbolic icons 16 -> 22 (2.0 -> 2.8 mm); check boxes and radios 14 -> 20 */
+window, popover {
+  -gtk-icon-size: 22px;
+}
+.normal-icons {
+  -gtk-icon-size: 22px;
+}
+check, radio,
+popover.menu check, popover.menu radio {
+  min-width: 20px;
+  min-height: 20px;
+  -gtk-icon-size: 20px;
+}
+
+/* Buttons 34 -> 44 high (4.3 -> 5.6 mm), icon buttons 44 x 44 */
+button {
+  min-height: 32px;
+  padding: 6px 12px;
+}
+button.image-button,
+menubutton.image-button > button,
+splitbutton.image-button > button {
+  min-width: 32px;
+  padding: 6px;
+}
+button.pill {
+  padding: 12px 32px;
+}
+windowcontrols > button {
+  min-width: 32px;
+  min-height: 32px;
+}
+
+/* Header bars 47 -> 57 (6.0 -> 7.2 mm); bottom tool bars follow their
+ * buttons (Calendar: 46 -> 57) */
+headerbar {
+  min-height: 57px;
+}
+
+/* Entries and spin buttons 34 -> 44 */
+entry, spinbutton {
+  min-height: 44px;
+}
+
+/* Rows of boxed lists 50 -> 60 (Settings, preferences: 7.0 -> 8.3 mm with
+ * the larger text); menus, sidebars and rich lists 32-36 -> 48 (6.1 mm) */
+row > box.header {
+  min-height: 60px;
+}
+row.button > box {
+  min-height: 52px;
+}
+popover.menu modelbutton,
+popover.menu list > row,
+popover.menu listview > row,
+.navigation-sidebar > row,
+sidebar .navigation-sidebar > row > box,
+.rich-list > row {
+  min-height: 48px;
+}
+
+/* Switches: the knob 20 -> 26 (switch 3.3 x 6.1 -> 4.1 x 7.4 mm); slider
+ * knobs 20 -> 28 */
+switch > slider {
+  min-width: 26px;
+  min-height: 26px;
+}
+scale > trough > slider {
+  min-width: 28px;
+  min-height: 28px;
+  margin: -12px;
+}
+
+/* The bottom view switcher (Calls, Clocks, Contacts): the labels were
+ * 0.75 rem (1.3 mm capitals), the bar 6.4 mm; now 1.6 mm and 9 mm. 0.8 em
+ * keeps the longest Russian label of Calls whole in a third of the width. */
+viewswitcher button.toggle > stack > box.narrow {
+  font-size: 0.72em;
+  padding-top: 6px;
+}
+/* (review2: 0.8 em cut Clocks' "Мирово…", "Будильн…", "Секундо…"; the
+ * buttons' 12 px side padding from the rule above took 24 of a tab's 125) */
+viewswitcher button.toggle {
+  padding-left: 2px;
+  padding-right: 2px;
+}
+viewswitcher button.toggle > stack > box.narrow > label {
+  min-height: 24px;
+  padding: 0 2px 4px 2px;
+  letter-spacing: -0.2px;
+}
+
+/* Tabs (Text Editor, Files) 26 -> 34 */
+tabbar tab {
+  min-height: 34px;
+}
+
+/* Text sizes here are relative (em, %): they follow the text size the
+ * phone's quick settings set (text-scaling-factor). A size in px stays
+ * put whatever that is, so the apps' own px sizes are given here in em
+ * (each the same size as before at the default 1.25). */
+
+/* Chatty (Messages). Its style.css sets the bubbles and their footers in
+ * px, which the window's 120 % (and the text size) does not reach: the
+ * message text had a 1.4 mm capital and the time under it 0.8 mm. Reading messages is the main
+ * use, so the text goes a step above body text (1.1 em: 2.2 mm), the times
+ * and authors to caption size (1.65 mm), and the bubble padding and corners
+ * grow with it. */
+.message_bubble {
+  font-size: 1.1em;
+  padding: 8px 14px;
+  border-radius: 12px;
+}
+.message_bubble.bubble_purple {
+  font-size: 1em;
+}
+.message_footer, .message_author {
+  font-size: 0.82em;
+}
+/* The conversation list: previews and times 1.65 -> 1.8 mm */
+.conversation_list > label.caption {
+  font-size: 0.9em;
+}
+/* The message entry (ChattyEntry is a node named entry around a scrolled
+ * source view, not a GtkText): text the size of the bubbles, centred in
+ * the 44-point entry. Ordinary entries hold a text node and are not hit. */
+entry > scrolledwindow {
+  margin: 7px 0;
+}
+entry > scrolledwindow > textview {
+  font-size: 1.1em;
+}
+/* Chatty's empty conversation ("no messages yet"): 16 px */
+.label_disclaim {
+  font-size: 0.73em;
+}
+
+/* Calls: the number being dialled and the number on the call screen
+ * (24 px in Calls and its call UI), the SIP address entry (18 px) */
+.phone-number-entry {
+  font-size: 1.1em;
+}
+.address-entry {
+  font-size: 0.82em;
+}
+
+/* == batch 2 (council 2, C) == */
+
+/* One button scale (D5#10): ordinary buttons 48 points (96 px, 6 mm) high;
+ * the header bars keep 44 (88 px) so that the 57-point bar does not grow.
+ * Icon buttons stay 44 wide: 48 made Calendar's minimum width grow past
+ * the screen (565 points; 549 then, 540 now: datechooser below);
+ * dialogs get 56 (112 px): the alert dialogs' answers and the header
+ * buttons of floating dialogs (Clocks' «Отменить»/«Добавить»). */
+button {
+  min-height: 36px;
+}
+headerbar button {
+  min-height: 32px;
+}
+.response-area > button {
+  min-height: 32px;
+  padding: 12px 20px;
+}
+dialog headerbar {
+  min-height: 64px;
+}
+dialog headerbar button.text-button {
+  min-height: 44px;
+  padding-left: 8px;
+  padding-right: 8px;
+  font-size: 0.92em;
+}
+/* Floating dialogs as wide as a phone allows and their titles a step
+ * smaller, so a title fits between «Отменить» and «Добавить» (Clocks:
+ * «Создать бу…», D4#8) */
+floating-sheet > sheet {
+  min-width: 500px;
+}
+dialog headerbar .title {
+  font-size: 0.8em;
+}
+
+/* Menus: no keyboard shortcuts on a phone («Ctrl+?», «F5», «Alt+Return»).
+ * The label stays (GTK has no display: none) but takes no room and shows
+ * nothing. */
+popover.menu accelerator {
+  font-size: 1px;
+  color: transparent;
+  margin: 0;
+  min-width: 0;
+}
+
+/* Files and the file chooser (D4#3, D5#11): the grid labels a step smaller
+ * and as wide as three columns allow (150 of the 180 points a column has
+ * at 540; 0.82 em at the text size 1.4, the largest the quick settings
+ * give: 0.9 em broke «Докумен|ты» and «Изображе|ния»), so that «Документы», «Изображения», «Рабочий стол» stay whole
+ * (only «Общедоступные» still breaks; 158 points drop the grid to two
+ * columns). The list view keeps 160 points for the name (E5#10: it was
+ * squeezed to «…о» by the size and date columns; 90-a13 also drops the
+ * size column, and more than 160 pushes the date off the screen). */
+.nautilus-grid-view .icon-ui-labels-box > label {
+  font-size: 0.82em;
+  min-width: 150px;
+}
+.nautilus-list-view .column-name-labels-box {
+  min-width: 160px;
+}
+
+/* Split views in landscape (D5#8): the list (Chatty's conversations,
+ * Contacts, Settings' sidebar) gets at least 400 points of the 1204, not a
+ * quarter. Portrait is always collapsed: one pane at a time. */
+navigation-split-view > .sidebar-pane {
+  min-width: 400px;
+}
+/* Chatty draws its own ‹ in the conversation's header even when the list
+ * is beside it (D5#8); the split view's own back button (libadwaita's)
+ * hides itself there. The selector is only met while split. */
+navigation-split-view > .content-pane headerbar .start > button.image-button:first-child {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  opacity: 0;
+  -gtk-icon-size: 0;
+}
+
+/* Text Editor (review3 #20, D5#18): the text 22 points from the edges
+ * instead of 12, so the cursor handle stays inside the window */
+window.org-gnome-TextEditor textview.editor {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+/* Settings › Питание (D4#15): the battery level bar red at 10 % and below
+ * (Settings' "low" offset is 0.1; its "warning" 0.03 is red already) */
+levelbar block.low-battery-offset {
+  background-color: var(--error-color);
+  border-color: var(--error-color);
+}
+
+/* Calls' call screen (D4#4, D5#1): decline red, answer green, both wider
+ * (256x144 px) and 48 px apart; the "not encrypted" line (always so on GSM) left out: it
+ * takes ~38 points off the window's minimum height (the journal: «height
+ * 757, needs at least 779» at 140 %). The widget names of the .ui
+ * (#cui_call_buttons) do not reach CSS here; the two call buttons are the
+ * only image buttons in a box of the call display. */
+cui-call-display box > button.image-button {
+  min-width: 128px;
+  margin: 0 12px;
+}
+cui-call-display box > button.image-button:first-child {
+  background-color: #e01b24;
+  color: white;
+}
+cui-call-display box > button.image-button:last-child:not(:first-child) {
+  background-color: #26a269;
+  color: white;
+}
+cui-call-display .dim-label {
+  opacity: 0;
+  font-size: 1px;
+  -gtk-icon-size: 1px;
+  margin-top: -8px;
+}
+
+/* Clocks' ringing page (E4#3, D4#8): «Остановить» and «Отложить» 72 points
+ * (144 px) high and 240 wide, «Остановить» in the accent colour, 48 px
+ * apart (the page's own spacing). The stopwatch's pills of the same class
+ * are not hit (another parent). The "alarm set" toast over «Отложить»
+ * (D5#15) cannot be reached from CSS: GTK gives the windows no app-id
+ * class to scope it to Clocks. */
+windowhandle > grid > grid > button.large-button {
+  min-height: 48px;
+  min-width: 240px;
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+windowhandle > grid > grid > button.large-button.destructive-action {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+/* No hover on a touchscreen: GTK keeps a button "hovered" after a tap
+ * (there is no pointer to leave it), so a flat header button stayed grey
+ * as if pressed (Settings' search toggle, D5#19), and a list row grey
+ * after going back to it. Pressed, checked and selected
+ * states keep their look. */
+headerbar button:hover:not(:active):not(:checked):not(.suggested-action):not(.destructive-action):not(.raised),
+button.flat:hover:not(:active):not(:checked),
+row.activatable:hover:not(:active):not(:selected) {
+  background-color: transparent;
+}
+
+/* Calendar's month (the date chooser: 7 days and the week number, 8
+ * buttons a row, 6 rows) keeps 44-point buttons, so the window's minimum
+ * height stays what it was. Its minimum width (549 points at the text
+ * size 1.4, the cause the window's 120 %) is brought to 540 below, in the
+ * portrait check. */
+datechooser button {
+  min-height: 32px;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* «Камера» (GNOME Snapshot 50). The rules above are the user's sheet, which
+ * wins over the app's own: "button" (36 points, 6/12 padding) and the
+ * image buttons' 32 had shrunk Snapshot's shutter from its 64 points to a
+ * 32-point ring (4 mm on the panel) and the gallery thumbnail from 44 to
+ * 32. Here the controls a thumb uses get their size back and a step more,
+ * near a stock phone camera's: the shutter 88 points (11 mm), the gallery
+ * thumbnail and the camera switch 52 (6.6 mm), the timer 44 and the
+ * photo/video/QR toggles 40 (our build: words above the shutter and a QR
+ * button, below). The portrait bottom row (timer | gallery, shutter,
+ * switch | the toggles or QR) still fits the 540 points with the shutter
+ * in the middle (below). Snapshot's own classes,
+ * so no other app is touched (its widget nodes: camera, gallery). */
+button.shutterbutton {
+  min-width: 88px;
+  min-height: 88px;
+  padding: 0;
+}
+button.gallerybutton,
+button.camerabutton,
+menubutton.camerabutton > button {
+  min-width: 52px;
+  min-height: 52px;
+  padding: 0;
+}
+camera menubutton.circular > button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+/* the bottom row's sides 12 like its top and bottom (Snapshot gives 18 and
+ * 24 outside its "mobile" layout, which is never on at this width), so
+ * that the 258 points of a half hold the middle's 120 (52 + 24 + 88 / 2)
+ * and the toggles' 132: the shutter stays in the middle of the screen (with
+ * 56 and Snapshot's paddings it sat 10 to 34 points left of it) */
+camera .bottom.controlsframe {
+  padding-left: 12px;
+  padding-right: 12px;
+}
+/* The picture between the top row (☰) and the bottom row, each on solid
+ * black, as on a stock camera's 9:16 screen: no row lies over the picture.
+ * Snapshot centres the picture in its whole window and lays both rows over
+ * it on a translucent band (rgba 0 0 0 .45). The phone's streams are 9:16
+ * (540 x 960 points) in a window of 540 x 1112, so the picture left 76
+ * points free above and below, and the bottom row (112 with the sizes
+ * above, 88 with Snapshot's own) reached 36 points into it: the shutter
+ * sat half on the darkened picture, half on black (the person, 12-07:
+ * crooked). Now the picture's box (the overlay's main child: flash, QR,
+ * guidelines, viewfinder) keeps off the rows by margins as tall as the
+ * rows: top 52 (4 + the 44 of ☰ + 4), bottom 98 (6 + the 88 of the
+ * shutter + 4); 1112 - 150 = 962 hold the 960, so the picture keeps the
+ * full width. A shorter window (another text size) only narrows the
+ * picture a little; a row never lies on it. The rows and the space around
+ * the picture are black, as is the bar's strip below them (it takes the
+ * row's colour). */
+camera windowhandle > overlay {
+  background-color: black;
+}
+camera windowhandle > overlay > :first-child {
+  margin-top: 52px;
+  margin-bottom: 98px;
+}
+camera windowhandle > overlay .controlsframe {
+  background: black;
+}
+camera windowhandle > overlay .controlsframe:not(.bottom) {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+camera windowhandle > overlay .bottom.controlsframe {
+  padding-top: 6px;
+  padding-bottom: 4px;
+  /* the shutter's height also in QR mode (no shutter there), so the mode
+   * words above do not jump down onto the picture */
+  min-height: 88px;
+}
+/* a video's running time: on the picture, 12 above its bottom edge (it
+ * stood on the bottom row's top edge) */
+camera windowhandle > overlay .recording-label {
+  margin-bottom: 110px;
+}
+camera toggle-group:not(.a13-modes) > toggle {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 2px;
+}
+/* our build of Snapshot (pkg/gnome-snapshot, +a13.N): «Фото» «Видео» as
+ * words above the shutter, 40 points tall and 88 wide each (a thumb's
+ * width; the capsule 3 around them), and QR as a button of its own at the
+ * row's end, 44 like the timer at the other end */
+camera toggle-group.a13-modes > toggle {
+  min-width: 88px;
+  min-height: 40px;
+  padding: 0 12px;
+}
+camera button.a13-qr {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+/* the gallery: previous, next and "open in the viewer" 48 (they were 44,
+ * the app's own 42), the ⋮ menu and ‹ back in its header 48 */
+button.gallerycontrols.circular {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+}
+gallery headerbar button {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+}
+
+/* == portrait check (12-11) == */
+
+/* Calendar's month (the sidebar's date chooser) at the text size 1.4: the
+ * window's 120 % made it 549 points wide, wider than the 540 of the
+ * screen, and the right edge (Sunday, the box's border) was cut. A step
+ * smaller it fits. Its day buttons are Calendar's 10 pt; the rule above
+ * took their side padding, which made the selected day an oval: the
+ * padding back and 32 wide, a circle again. */
+datechooser {
+  font-size: 0.95em;
+}
+datechooser button.day {
+  min-width: 32px;
+  padding-left: 3px;
+  padding-right: 3px;
+}
+
+/* Calls' dial pad: the green call button is Calls' pill again (our
+ * image-button rule had made it a 44-point circle, smaller than a digit):
+ * 64 points high (8 mm) and twice as wide, under the 0; the erase key 48 */
+cui-dialpad .dial-button {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 16px 48px;
+}
+cui-dialpad .delete-button {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 8px;
+}
+
+/* The text buttons in the header of a floating dialog a step smaller and
+ * closer together: Backups' first set-up sheet (Отменить | title |
+ * «Создать резервную копию») was 569 points wide, its main button cut
+ * off by the screen's edge; now 540 hold it. Clocks' «Отменить» and
+ * «Добавить» get a little more room for the title between them. */
+floating-sheet headerbar button.text-button {
+  font-size: 0.85em;
+  padding-left: 4px;
+  padding-right: 4px;
+}

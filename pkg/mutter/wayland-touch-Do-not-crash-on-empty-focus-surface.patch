@@ -1,0 +1,39 @@
+From: Alessandro Astone <alessandro.astone@canonical.com>
+Date: Wed, 7 Oct 2026 14:46:48 +0200
+Subject: wayland/touch: Do not crash on empty focus surface
+
+meta_wayland_touch_cancel() (a CLUTTER_TOUCH_CANCEL, sent when GNOME
+Shell takes a touch sequence over for one of its gestures) drops the focus
+surface of every touch but leaves the touch info, slot serial included, in
+touch->touches. A client that then asks for a grab with that serial
+(xdg_toplevel.move from a touch-dragged headerbar or tab strip,
+xdg_toplevel_drag, xdg_activation) reaches touch_can_grab_surface()
+through meta_wayland_seat_get_grab_info() and
+meta_wayland_touch_find_grab_sequence(), which dereferenced the NULL
+focus surface and killed the session.
+
+Fixes: fb7baffd41 ("wayland/touch: Expose the current touch surface")
+Origin: upstream, https://gitlab.gnome.org/GNOME/mutter/-/commit/13ed6caed4580d6d1ee8812a4d180ea8b5035ddc
+Applied-Upstream: 51 (main), merge request 5375
+Bug: https://gitlab.gnome.org/GNOME/mutter/-/work_items/4871
+Bug-Ubuntu: https://launchpad.net/bugs/2169630
+Forwarded: not-needed
+Last-Update: 2026-11-27
+---
+ src/wayland/meta-wayland-touch.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/wayland/meta-wayland-touch.c b/src/wayland/meta-wayland-touch.c
+index 6ca88594a09..5420cc641cf 100644
+--- a/src/wayland/meta-wayland-touch.c
++++ b/src/wayland/meta-wayland-touch.c
+@@ -659,6 +659,9 @@ touch_can_grab_surface (MetaWaylandTouchInfo *touch_info,
+ {
+   MetaWaylandSurface *subsurface;
+ 
++  if (!touch_info->focus_surface)
++    return FALSE;
++
+   if (touch_info->focus_surface->surface == surface)
+     return TRUE;
+ 

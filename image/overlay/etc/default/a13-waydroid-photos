@@ -1,0 +1,12 @@
+# a13-waydroid-photos: the phone's photos for Android's apps (WhatsApp's
+# gallery), read-only. Each "HOST:ANDROID", separated by spaces: HOST under
+# the person's XDG folder (PICTURES/..., VIDEOS/...), ANDROID under Android's
+# /storage/emulated/0. A folder of the person's never becomes writable for
+# Android. Changes apply at the next start of Waydroid's container.
+A13_WA_PHOTOS="PICTURES/Camera:DCIM/Camera VIDEOS/Camera:Movies/Camera PICTURES/Screenshots:Pictures/Screenshots"
+# The other way: the photos WhatsApp received, read-only, as a folder of the
+# person's, "ANDROID|HOST" (one pair; '|' since the names have spaces), empty
+# = none. The folder is hidden in its parent (.hidden: not in Shotwell's
+# library) and gets a bookmark in Files. Changes apply at the next start of
+# a13-waydroid-received.service.
+A13_WA_RECEIVED="Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images|PICTURES/WhatsApp"

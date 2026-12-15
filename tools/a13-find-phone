@@ -1,0 +1,450 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-find-phone: "find my phone" by SMS. A message that is only the
+secret word, from one of the trusted numbers, makes the phone ring at the
+loudspeaker's full level for two minutes, whatever the volume, "Do Not
+Disturb" or the silent mode say, and answers that number with an SMS
+(that it rings, the battery's level). "Found it" on its notification, or
+swiping the notification away, stops it. Run it as the phone's user.
+
+Its words (the notification, the answer) are English here, the other
+languages in the a13-phone domain (image/locale/LANG/a13-phone.po); the
+language is the owner's session's, which this service runs in (LANGUAGE,
+LC_ALL, LC_MESSAGES, LANG): the answer goes in the language the person
+reads the phone in. A13_LOCALEDIR: the .mo files elsewhere (tests).
+
+  a13-find-phone show            the settings (the word hidden)
+  a13-find-phone show --json     the same as one JSON object for Settings:
+                                 {"word_set", "numbers", "active"}
+  a13-find-phone add NUMBER      trust a number (+7..., 8..., as you like)
+  a13-find-phone remove NUMBER
+  a13-find-phone word WORD       the secret word (a message of only this
+                                 word, any case, spaces and dots around it
+                                 ignored); "word -" turns the search off;
+                                 "word --stdin" reads it from the first
+                                 line of stdin (Settings: not in ps)
+  a13-find-phone test [SECONDS]  ring here now (10 s), no SMS
+  a13-find-phone run             the service (a13-find-phone.service)
+
+The settings: ~/.config/a13/find-phone.conf (only for the user's eyes).
+Nothing happens until there is a word and at least one number. A message
+from anyone else, or with other words, is an ordinary message and nothing
+else: no answer, nothing told.
+
+How a message is seen: a13-mm (ModemManager's D-Bus interface) announces a
+received SMS (Messaging.Added) and Chatty takes it and deletes it within
+30-100 ms; this service reads it at once (Sms properties) and, should Chatty
+have been faster, finds it in Chatty's history a few seconds later.
+"""
+
+import gettext
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/a13/find-phone.conf")
+CHATTY_DB = os.path.join(HOME, ".purple/chatty/db/chatty-history.db")
+RINGTONE = os.path.join(HOME, ".local/share/sounds/a13-ringtone.oga")
+FALLBACK_SOUND = "/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga"
+RING_SINK = "a13-ring"		# the ringtone's own output: full level (a13-sound.conf)
+RING_S = 120
+ANSWER_GAP_S = 300		# one answer per number in 5 min
+SEEN_S = 120			# a message seen both ways counts once
+DB_CHECK_S = 4
+
+MM = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MODEM = MM + ".Modem"
+MSG = MM + ".Modem.Messaging"
+SMS = MM + ".Sms"
+SMS_PDU_DELIVER = 1		# MMSmsPduType: a received message
+NOTIFY = "org.freedesktop.Notifications"
+NOTIFY_PATH = "/org/freedesktop/Notifications"
+PROPS = "org.freedesktop.DBus.Properties"
+
+_tr = gettext.translation("a13-phone", os.environ.get("A13_LOCALEDIR") or "/usr/share/locale",
+                          fallback=True)
+_ = _tr.gettext
+
+
+def log(msg):
+    print("a13-find-phone: " + msg, flush=True)
+
+
+def die(msg):
+    print("a13-find-phone: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def digits(number):
+    """a number as its last 10 digits: +7 999…, 8 999… and 999… agree"""
+    d = re.sub(r"\D", "", number or "")
+    return d[-10:] if len(d) >= 10 else d
+
+
+def norm_word(text):
+    return re.sub(r"^[\s.,!?«»\"']+|[\s.,!?«»\"']+$", "", text or "").casefold()
+
+
+# --- settings -------------------------------------------------------------
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            conf = json.load(f)
+    except FileNotFoundError:
+        conf = {}
+    except (OSError, ValueError) as e:
+        log("settings unreadable (%s): the search is off" % e)
+        conf = {}
+    conf.setdefault("word", "")
+    conf.setdefault("numbers", [])
+    return conf
+
+
+def save_conf(conf):
+    os.makedirs(os.path.dirname(CONF), mode=0o700, exist_ok=True)
+    tmp = CONF + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(conf, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONF)
+
+
+def show(conf, as_json=False):
+    if as_json:
+        print(json.dumps({"word_set": bool(conf["word"]), "numbers": conf["numbers"],
+                          "active": bool(conf["word"] and conf["numbers"])}, ensure_ascii=False))
+        return
+    print("word: %s" % ("set (%d letters)" % len(conf["word"]) if conf["word"]
+                        else "none: the search is off"))
+    print("trusted numbers: %s" % (", ".join(conf["numbers"]) or "none: the search is off"))
+
+
+# --- the ring -------------------------------------------------------------
+
+class Ring:
+    def __init__(self, system, session):
+        self.system = system
+        self.session = session
+        self.on = False
+        self.player = None
+        self.timer = 0
+        self.inhibit = None
+        self.note = 0
+        session.signal_subscribe(NOTIFY, NOTIFY, None, NOTIFY_PATH, None,
+                                 Gio.DBusSignalFlags.NONE, self._notify_signal)
+
+    def start(self, seconds, why):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add_seconds(seconds, self._timeout)
+        if self.on:
+            return
+        self.on = True
+        log("ringing for %d s (%s)" % (seconds, why))
+        self._hold_awake()
+        self._show_note()
+        self._play()
+
+    def stop(self, why):
+        if not self.on:
+            return
+        self.on = False
+        log("stopped (%s)" % why)
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        if self.player:
+            self.player.force_exit()
+            self.player = None
+        if self.note:
+            note, self.note = self.note, 0
+            self.session.call(NOTIFY, NOTIFY_PATH, NOTIFY, "CloseNotification",
+                              GLib.Variant("(u)", (note,)), None,
+                              Gio.DBusCallFlags.NONE, 5000, None, None)
+        self.inhibit = None	# the descriptor closes: sleep is allowed again
+
+    def _timeout(self):
+        self.timer = 0
+        self.stop("its time is over")
+        return GLib.SOURCE_REMOVE
+
+    def _play(self):
+        if not self.on:
+            return GLib.SOURCE_REMOVE
+        sound = RINGTONE if os.path.exists(RINGTONE) else FALLBACK_SOUND
+        try:
+            self.player = Gio.Subprocess.new(
+                ["pw-play", "--target", RING_SINK, "--media-role", "Alarm",
+                 "--volume", "1.0", sound], Gio.SubprocessFlags.NONE)
+        except GLib.Error as e:
+            log("pw-play: %s" % e.message)
+            return GLib.SOURCE_REMOVE
+        self.player.wait_async(None, self._played)
+        return GLib.SOURCE_REMOVE
+
+    def _played(self, player, result):
+        try:
+            player.wait_finish(result)
+        except GLib.Error:
+            pass
+        if player is not self.player:
+            return
+        self.player = None
+        if self.on:
+            # (a sound that will not play is not tried 100 times a second)
+            GLib.timeout_add(300, self._play)
+
+    def _hold_awake(self):
+        """logind's sleep lock while it rings (the phone sleeps after 5 min idle)"""
+        try:
+            ret, fds = self.system.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1", "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager", "Inhibit",
+                GLib.Variant("(ssss)", ("sleep:idle", "a13-find-phone",
+                                        "the phone is being found", "block")),
+                GLib.VariantType("(h)"), Gio.DBusCallFlags.NONE, 5000, None, None)
+            self.inhibit = fds	# holds the descriptor
+        except GLib.Error as e:
+            log("no sleep lock: %s" % e.message)
+
+    def _show_note(self):
+        hints = {"urgency": GLib.Variant("y", 2),
+                 "desktop-entry": GLib.Variant("s", "a13-find-phone"),
+                 "resident": GLib.Variant("b", True)}
+        try:
+            ret = self.session.call_sync(
+                NOTIFY, NOTIFY_PATH, NOTIFY, "Notify",
+                GLib.Variant("(susssasa{sv}i)", (
+                    _("Find my phone"), 0, "find-location-symbolic",
+                    _("Someone is looking for the phone"),
+                    _("A message with the secret word came. “Found it” stops the ringing."),
+                    ["default", _("Found it"), "found", _("Found it")], hints, 0)),
+                GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
+            self.note = ret.unpack()[0]
+        except GLib.Error as e:
+            log("no notification: %s" % e.message)
+
+    def _notify_signal(self, conn, sender, path, iface, signal, params):
+        if not self.note or params.unpack()[0] != self.note:
+            return
+        if signal == "ActionInvoked":
+            self.note = 0
+            self.stop("\"found it\"")
+        elif signal == "NotificationClosed":
+            self.note = 0
+            self.stop("its notification closed")
+
+
+# --- the messages ---------------------------------------------------------
+
+class Finder:
+    def __init__(self):
+        self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.ring = Ring(self.system, self.session)
+        self.seen = {}		# (number, word) -> when
+        self.answered = {}	# number -> when
+        self.db_last = self._db_max()
+        self.db_timer = 0
+        self.system.signal_subscribe(MM, MSG, "Added", None, None,
+                                     Gio.DBusSignalFlags.NONE, self._added)
+        state = "on" if self._ready(load_conf()) else "off (no word or no number yet)"
+        log("waiting for messages; the search is %s" % state)
+
+    @staticmethod
+    def _ready(conf):
+        return bool(conf["word"]) and bool(conf["numbers"])
+
+    def _added(self, conn, sender, path, iface, signal, params):
+        sms_path, received = params.unpack()
+        if not received:
+            return
+        # at once: Chatty deletes it within 30-100 ms
+        self.system.call(MM, sms_path, PROPS, "GetAll", GLib.Variant("(s)", (SMS,)),
+                         GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE, 2000, None,
+                         self._got_sms)
+        # and Chatty's history a little later, should Chatty have been faster
+        if self.db_timer:
+            GLib.source_remove(self.db_timer)
+        self.db_timer = GLib.timeout_add_seconds(DB_CHECK_S, self._db_check)
+
+    def _got_sms(self, conn, result):
+        try:
+            props = conn.call_finish(result).unpack()[0]
+        except GLib.Error:
+            return		# gone already: the history check finds it
+        if props.get("PduType", SMS_PDU_DELIVER) != SMS_PDU_DELIVER:
+            return
+        self.consider(props.get("Number", ""), props.get("Text", ""), "the modem")
+
+    @staticmethod
+    def _db():
+        return sqlite3.connect("file:%s?mode=ro" % CHATTY_DB, uri=True, timeout=2)
+
+    def _db_max(self):
+        try:
+            db = self._db()
+            try:
+                return db.execute("SELECT IFNULL(MAX(id), 0) FROM messages").fetchone()[0]
+            finally:
+                db.close()
+        except sqlite3.Error:
+            return 0
+
+    def _db_check(self):
+        self.db_timer = 0
+        try:
+            db = self._db()
+            try:
+                rows = db.execute(
+                    "SELECT m.id, u.username, m.body FROM messages m "
+                    "JOIN users u ON u.id = m.sender_id "
+                    "WHERE m.id > ? AND m.direction = 1 ORDER BY m.id",
+                    (self.db_last,)).fetchall()
+            finally:
+                db.close()
+        except sqlite3.Error as e:
+            log("Chatty's history: %s" % e)
+            return GLib.SOURCE_REMOVE
+        for msg_id, number, body in rows:
+            self.db_last = max(self.db_last, msg_id)
+            self.consider(number, body, "Chatty's history")
+        return GLib.SOURCE_REMOVE
+
+    def consider(self, number, text, source):
+        conf = load_conf()
+        if not self._ready(conf):
+            return
+        num = digits(number)
+        if not num or num not in {digits(n) for n in conf["numbers"]}:
+            return
+        if norm_word(text) != norm_word(conf["word"]):
+            return
+        now = time.monotonic()
+        if now - self.seen.get(num, -1e9) < SEEN_S and source != "the modem":
+            return		# seen already, the other way
+        self.seen[num] = now
+        log("the secret word from a trusted number (%s)" % source)
+        in_call = self._in_call()
+        if not in_call:
+            self.ring.start(RING_S, "found by SMS")
+        if now - self.answered.get(num, -1e9) >= ANSWER_GAP_S:
+            self.answered[num] = now
+            self.answer(number, in_call)
+
+    def _modems(self):
+        objs = self.system.call_sync(MM, MM_PATH, "org.freedesktop.DBus.ObjectManager",
+                                     "GetManagedObjects", None,
+                                     GLib.VariantType("(a{oa{sa{sv}}})"),
+                                     Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        return [p for p, ifaces in objs.items() if MSG in ifaces]
+
+    def _in_call(self):
+        try:
+            for path in self._modems():
+                calls = self.system.call_sync(MM, path, PROPS, "Get",
+                                              GLib.Variant("(ss)", (MODEM + ".Voice", "Calls")),
+                                              GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE,
+                                              2000, None).unpack()[0]
+                if calls:
+                    return True
+        except GLib.Error:
+            pass
+        return False
+
+    def _battery(self):
+        try:
+            v = self.system.call_sync("org.freedesktop.UPower",
+                                      "/org/freedesktop/UPower/devices/DisplayDevice", PROPS,
+                                      "GetAll", GLib.Variant("(s)", ("org.freedesktop.UPower.Device",)),
+                                      GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE,
+                                      2000, None).unpack()[0]
+        except GLib.Error:
+            return ""
+        charging = v.get("State") in (1, 4)	# charging, fully charged
+        pct = round(v.get("Percentage", 0))
+        return (_("Battery %d %%, charging.") if charging else _("Battery %d %%.")) % pct
+
+    def answer(self, number, in_call):
+        what = (_("The phone is on a call now, so it did not ring.")
+                if in_call else _("The phone rings loudly for 2 minutes."))
+        text = " ".join(t for t in (what, self._battery()) if t)
+        try:
+            modem = self._modems()[0]
+            sms = self.system.call_sync(
+                MM, modem, MSG, "Create",
+                GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", number),
+                                          "text": GLib.Variant("s", text)},)),
+                GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        except (GLib.Error, IndexError) as e:
+            log("no answer: %s" % getattr(e, "message", e))
+            return
+
+        def sent(conn, result):
+            try:
+                conn.call_finish(result)
+                log("answered")
+            except GLib.Error as e:
+                log("the answer was not sent: %s" % e.message)
+            # (the sent message does not stay on the modem's list)
+            self.system.call(MM, modem, MSG, "Delete", GLib.Variant("(o)", (sms,)),
+                             None, Gio.DBusCallFlags.NONE, 5000, None, None)
+        self.system.call(MM, sms, SMS, "Send", None, None, Gio.DBusCallFlags.NONE,
+                         60000, None, sent)
+
+
+def main():
+    a = sys.argv[1:]
+    if os.geteuid() == 0:
+        die("run it as the phone's user, not as root")
+    conf = load_conf()
+    as_json = "--json" in a
+    a = [x for x in a if x != "--json"]
+    if not a or a == ["show"]:
+        show(conf, as_json)
+    elif a[0] == "add" and len(a) == 2:
+        if len(digits(a[1])) < 10:
+            die("add: the whole number, with its code (+7 999 123-45-67)")
+        if digits(a[1]) not in {digits(n) for n in conf["numbers"]}:
+            conf["numbers"].append(a[1].strip())
+        save_conf(conf)
+        show(conf, as_json)
+    elif a[0] == "remove" and len(a) == 2:
+        conf["numbers"] = [n for n in conf["numbers"] if digits(n) != digits(a[1])]
+        save_conf(conf)
+        show(conf, as_json)
+    elif a[0] == "word" and len(a) >= 2:
+        word = sys.stdin.readline().strip() if a[1:] == ["--stdin"] else " ".join(a[1:]).strip()
+        conf["word"] = "" if word == "-" else word
+        if conf["word"] and len(norm_word(conf["word"])) < 4:
+            die("word: at least 4 letters")
+        save_conf(conf)
+        show(conf, as_json)
+    elif a[0] == "test" and len(a) <= 2:
+        seconds = int(a[1]) if len(a) == 2 else 10
+        loop = GLib.MainLoop()
+        ring = Ring(Gio.bus_get_sync(Gio.BusType.SYSTEM, None),
+                    Gio.bus_get_sync(Gio.BusType.SESSION, None))
+        ring.start(seconds, "a test")
+        GLib.timeout_add(500, lambda: ring.on or loop.quit())
+        loop.run()
+    elif a == ["run"]:
+        Finder()
+        GLib.MainLoop().run()
+    else:
+        die("usage: show [--json] | add NUMBER | remove NUMBER | word WORD | test [SECONDS] | run")
+
+
+if __name__ == "__main__":
+    main()

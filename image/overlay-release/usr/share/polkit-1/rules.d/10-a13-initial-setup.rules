@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The first run (GDM's gnome-initial-setup) installs no packages. Ubuntu's
+// gnome-initial-setup runs `pkexec apt-get update/install` for the
+// chosen language on its last page (20-gnome-initial-setup.rules lets it,
+// without a password) inside its own session: its "Cancel Download" and
+// "Start" end that session, and with it apt and dpkg half way (dpkg
+// interrupted: every later install fails until `dpkg --configure -a`).
+// Here the language package comes from a13-lang-pack, a system service
+// nothing of the session stops, once the account exists
+// (a13-lang-pack.path). Refused, gnome-initial-setup goes straight on
+// to its Start button. Read before 20-gnome-initial-setup.rules (polkit
+// reads the rules in the order of their file names).
+polkit.addRule(function(action, subject) {
+	if (action.id == "org.freedesktop.policykit.exec" &&
+	    action.lookup("program") == "/usr/bin/apt-get" &&
+	    subject.isInGroup("gnome-initial-setup"))
+		return polkit.Result.NO;
+});

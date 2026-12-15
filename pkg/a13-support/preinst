@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-support: before its files are unpacked. The files an Ubuntu package
+# also carries (pkg/a13-support/diverts) are diverted, Ubuntu's copy kept
+# as PATH.ubuntu, so that dpkg lets a13-support install its own. Ours
+# are plain files, not conffiles (pkg/build-system.sh): dpkg's conffile
+# bookkeeping does not survive a diversion (a reinstall would keep
+# Ubuntu's copy, a purge would delete Ubuntu's file).
+set -e
+# conffiles of 0.1.0 under /etc that moved under /usr (pkg/conffiles-moved.list)
+for f in @MOVED@; do
+	dpkg-maintscript-helper rm_conffile "$f" 1.0.0~rc1~ a13-support -- "$@"
+done
+DIVERTS='@DIVERTS@'
+case $1 in
+install|upgrade)
+	for f in $DIVERTS; do
+		[ "$(dpkg-divert --listpackage "$f")" = a13-support ] && continue
+		dpkg-divert --package a13-support --add --rename --divert "$f.ubuntu" "$f" >/dev/null
+	done
+	;;
+esac
+exit 0

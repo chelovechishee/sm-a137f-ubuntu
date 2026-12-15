@@ -1,0 +1,27 @@
+[Unit]
+Description=Word suggestions for the on-screen keyboard (org.a13.Words)
+Documentation=file:///usr/share/doc/a13-words/README.md
+# Started by D-Bus activation on the keyboard's first call (never enabled);
+# it exits by itself after 15 idle minutes and is started again on the next call.
+# The program comes with a package (a13-words-ru): without it the unit is
+# skipped (a condition, not a failure, so no restarts), and the keyboard
+# does not call at all. A crash is restarted, three times a minute at most.
+ConditionUser=!@system
+ConditionFileIsExecutable=/usr/libexec/a13-words
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=dbus
+BusName=org.a13.Words
+ExecStart=/usr/libexec/a13-words --idle-exit 900
+Restart=on-failure
+RestartSec=2
+# about 28 MB resident at most (the 25 MB word file is shared, read-only page cache)
+MemoryHigh=48M
+MemoryMax=64M
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077

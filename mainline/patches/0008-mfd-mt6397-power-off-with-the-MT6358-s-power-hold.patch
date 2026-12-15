@@ -1,0 +1,111 @@
+From 05d61d52d245eb4a457d56eec91f433bb0c658a2 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 15:47:46 +0000
+Subject: [PATCH 08/14] mfd: mt6397: power off with the MT6358's power hold
+
+With "system-power-controller" an MT6358 cuts the power when its power
+hold bit (PPCCTL0) is cleared, as MediaTek's own kernels do it. Tried
+before PSCI's SYSTEM_OFF, which on the MT6768 never comes back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mfd/mt6397-core.c            | 34 +++++++++++++++++++++++++++-
+ include/linux/mfd/mt6358/registers.h |  1 +
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mfd/mt6397-core.c b/drivers/mfd/mt6397-core.c
+index 9ec951996..ad3dbf97b 100644
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -4,12 +4,14 @@
+  * Author: Flora Fu, MediaTek
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/ioport.h>
+ #include <linux/irqdomain.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/mt6323/core.h>
+@@ -291,6 +293,9 @@ struct chip_data {
+ 	const struct mfd_cell *cells;
+ 	int cell_size;
+ 	int (*irq_init)(struct mt6397_chip *chip);
++	/* the power hold bit: cleared, the PMIC cuts the power */
++	u32 pwrhold_reg;
++	u32 pwrhold_mask;
+ };
+ 
+ static const struct chip_data mt6323_core = {
+@@ -331,6 +336,8 @@ static const struct chip_data mt6358_core = {
+ 	.cells = mt6358_devs,
+ 	.cell_size = ARRAY_SIZE(mt6358_devs),
+ 	.irq_init = mt6358_irq_init,
++	.pwrhold_reg = MT6358_PPCCTL0,
++	.pwrhold_mask = BIT(0),
+ };
+ 
+ static const struct chip_data mt6359_core = {
+@@ -349,6 +356,18 @@ static const struct chip_data mt6397_core = {
+ 	.irq_init = mt6397_irq_init,
+ };
+ 
++static int mt6397_power_off(struct sys_off_data *data)
++{
++	struct mt6397_chip *pmic = data->cb_data;
++	const struct chip_data *pmic_core = of_device_get_match_data(pmic->dev);
++
++	regmap_update_bits(pmic->regmap, pmic_core->pwrhold_reg,
++			   pmic_core->pwrhold_mask, 0);
++	mdelay(1000);
++
++	return NOTIFY_DONE;
++}
++
+ static int mt6397_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+@@ -398,9 +417,22 @@ static int mt6397_probe(struct platform_device *pdev)
+ 	if (ret) {
+ 		irq_domain_remove(pmic->irq_domain);
+ 		dev_err(&pdev->dev, "failed to add child devices: %d\n", ret);
++		return ret;
++	}
++
++	if (pmic_core->pwrhold_mask &&
++	    of_device_is_system_power_controller(pdev->dev.of_node)) {
++		/* before PSCI's SYSTEM_OFF, which may never return */
++		ret = devm_register_sys_off_handler(&pdev->dev,
++						    SYS_OFF_MODE_POWER_OFF,
++						    SYS_OFF_PRIO_HIGH,
++						    mt6397_power_off, pmic);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret,
++					     "failed to register power off\n");
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static const struct of_device_id mt6397_of_match[] = {
+diff --git a/include/linux/mfd/mt6358/registers.h b/include/linux/mfd/mt6358/registers.h
+index d83e87298..2b5ef9eb2 100644
+--- a/include/linux/mfd/mt6358/registers.h
++++ b/include/linux/mfd/mt6358/registers.h
+@@ -75,6 +75,7 @@
+ #define MT6358_RTC_SEC_WRTGR                  0x618
+ #define MT6358_PSC_TOP_INT_CON0               0x910
+ #define MT6358_PSC_TOP_INT_STATUS0            0x91c
++#define MT6358_PPCCTL0                        0xa08
+ #define MT6358_BM_TOP_INT_CON0                0xc32
+ #define MT6358_BM_TOP_INT_CON1                0xc38
+ #define MT6358_BM_TOP_INT_STATUS0             0xc4a
+-- 
+2.53.0
+

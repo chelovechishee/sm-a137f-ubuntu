@@ -1,0 +1,32 @@
+From bf17de9c2e5c8d34cd243ce7256a416c2e4d47db Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 61/84] ASoC: mediatek: mt8183: a call's voice to I2S1 too
+
+The hostless speech path routed the modem's PCM 2 only to the codec's
+ADDA. Routes from it to I2S1 let a call go to a loudspeaker amplifier on
+I2S1 (the Galaxy A13's speakerphone).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/mediatek/mt8183/mt8183-dai-hostless.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/sound/soc/mediatek/mt8183/mt8183-dai-hostless.c b/sound/soc/mediatek/mt8183/mt8183-dai-hostless.c
+index 1667ad352..43f70632e 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-dai-hostless.c
++++ b/sound/soc/mediatek/mt8183/mt8183-dai-hostless.c
+@@ -23,6 +23,10 @@ static const struct snd_soc_dapm_route mtk_dai_hostless_routes[] = {
+ 	{"ADDA_DL_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
+ 	{"ADDA_DL_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
+ 	{"ADDA_DL_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
++	/* the voice of a call to an amplifier on I2S1 (a loudspeaker) */
++	{"I2S1_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
++	{"I2S1_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
++	{"I2S1_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
+ 	{"PCM_1_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
+ 	{"PCM_1_PB_CH2", "ADDA_UL_CH2", "Hostless Speech DL"},
+ 	{"PCM_2_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
+-- 
+2.53.0
+

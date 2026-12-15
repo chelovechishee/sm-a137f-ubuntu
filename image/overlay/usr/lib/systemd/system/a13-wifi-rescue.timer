@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every 2 min for a stuck Wi-Fi scan
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

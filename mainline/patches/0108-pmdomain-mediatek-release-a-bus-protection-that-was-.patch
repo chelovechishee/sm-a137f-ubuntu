@@ -1,0 +1,158 @@
+From 1d2a4b0ca2a64256e75e4fc9a127b725747c2c84 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 16:30:00 +0000
+Subject: [PATCH 108/131] pmdomain: mediatek: release a bus protection that was
+ not acknowledged
+
+A domain's power-off sets its bus protection step by step and waits for
+each step's acknowledge. When one does not come, the power-off returns
+the error and genpd keeps the domain on, but the steps already set stay
+set: the domain is powered, its bus is closed, and since genpd counts
+it as on, no power-on comes to release it.
+
+On MT6768 this is what kept the camera from writing a single frame: the
+CAM domain's first step (INFRACFG PROTECTEN_1 bits 19 and 21) is set by
+the first power-off, after the camera's clock controller registers its
+clocks; bit 21 is never acknowledged, and from then on the domain is on
+with PROTECTEN_1 = 0x00280000 (status bit 19 set, bit 21 clear), bank 0
+bit 20 and SMI's clamp released. CAMSV's DMA then stalls at its first
+request, and even its reset does not finish.
+
+Release the step that failed and the ones set before it, in reverse,
+without waiting for the release's acknowledges (as most domains' data
+asks at power-on anyway), and say so once in a while. The domain stays
+on and usable.
+
+MT6768's data: the comment on CAM says what bit 21 waits for (the camera
+subsystem's own gates, opened by its clock driver in the next patch) and
+that bit 19 is shared with the display.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768-pg.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/pmdomain/mediatek/mt6768-pm-domains.h |  7 ++-
+ drivers/pmdomain/mediatek/mtk-pm-domains.c    | 59 +++++++++++++++----
+ 2 files changed, 53 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/pmdomain/mediatek/mt6768-pm-domains.h b/drivers/pmdomain/mediatek/mt6768-pm-domains.h
+index 48562c49a..dc3b46b91 100644
+--- a/drivers/pmdomain/mediatek/mt6768-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6768-pm-domains.h
+@@ -39,7 +39,12 @@
+  * the camera's larb before its SRAM is powered up. Its bus protection
+  * has three steps: bits 19 and 21 in the second bank, then bit 20 in the
+  * first, then SMI's clamp of larb 3 (bit 3 of SMI_CLAMP, in SMI common).
+- * It is off until the camera's drivers ask.
++ * It is off until the camera's drivers ask. The first step's bit 21 is
++ * only acknowledged with CAMSYS's own gates open (the vendor kernel keeps
++ * larb 3's, DFP/VAD's, the ISP's and the CCU's on while the domain is
++ * on): CAMSYS's clock driver opens them before the domain powers off.
++ * Bit 19 of that step is also in the display's first step; the display
++ * runs on with it set while the camera is off, as in the vendor kernel.
+  */
+ 
+ #define MT6768_SPM_PWR_STATUS			0x0180
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index 3ff6d1860..5d2c7eb63 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -215,6 +215,21 @@ static struct regmap *scpsys_bus_protect_get_sta_regmap(struct scpsys_domain *pd
+ 	return scpsys->bus_prot[block_idx];
+ }
+ 
++static void scpsys_bus_protect_write(struct regmap *regmap,
++				     const struct scpsys_bus_prot_data *bpd, bool set)
++{
++	u32 mask = bpd->bus_prot_set_clr_mask;
++
++	if (bpd->flags & BUS_PROT_REG_UPDATE) {
++		if (set)
++			regmap_set_bits(regmap, bpd->bus_prot_set, mask);
++		else
++			regmap_clear_bits(regmap, bpd->bus_prot_clr, mask);
++	} else {
++		regmap_write(regmap, set ? bpd->bus_prot_set : bpd->bus_prot_clr, mask);
++	}
++}
++
+ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
+ 				    const struct scpsys_bus_prot_data *bpd)
+ {
+@@ -226,10 +241,7 @@ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
+ 
+ 	expected_ack = (bpd->bus_prot_sta_block == BUS_PROT_BLOCK_INFRA_NAO ? sta_mask : 0);
+ 
+-	if (bpd->flags & BUS_PROT_REG_UPDATE)
+-		regmap_clear_bits(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+-	else
+-		regmap_write(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
++	scpsys_bus_protect_write(regmap, bpd, false);
+ 
+ 	if (bpd->flags & BUS_PROT_IGNORE_CLR_ACK)
+ 		return 0;
+@@ -247,10 +259,7 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
+ 	u32 sta_mask = bpd->bus_prot_sta_mask;
+ 	u32 val;
+ 
+-	if (bpd->flags & BUS_PROT_REG_UPDATE)
+-		regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+-	else
+-		regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
++	scpsys_bus_protect_write(regmap, bpd, true);
+ 
+ 	return regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
+ 					val, (val & sta_mask) == sta_mask,
+@@ -259,9 +268,11 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
+ 
+ static int scpsys_bus_protect_enable(struct scpsys_domain *pd, u8 flags)
+ {
+-	for (int i = 0; i < SPM_MAX_BUS_PROT_DATA; i++) {
+-		const struct scpsys_bus_prot_data *bpd = &pd->data->bp_cfg[i];
+-		int ret;
++	const struct scpsys_bus_prot_data *bpd;
++	int i, ret;
++
++	for (i = 0; i < SPM_MAX_BUS_PROT_DATA; i++) {
++		bpd = &pd->data->bp_cfg[i];
+ 
+ 		if (!bpd->bus_prot_set_clr_mask)
+ 			break;
+@@ -275,10 +286,34 @@ static int scpsys_bus_protect_enable(struct scpsys_domain *pd, u8 flags)
+ 		else
+ 			ret = scpsys_bus_protect_set(pd, bpd);
+ 		if (ret)
+-			return ret;
++			goto err_release;
+ 	}
+ 
+ 	return 0;
++
++err_release:
++	/*
++	 * A step was not acknowledged: the domain stays on, so it must stay
++	 * usable. Release this step and the ones set before it, in reverse,
++	 * as a power-on would; the acknowledges of a release are not waited
++	 * for here.
++	 */
++	dev_err_ratelimited(pd->scpsys->dev,
++			    "%s: bus protection step %d not acknowledged (%d): released\n",
++			    pd->genpd.name, i, ret);
++
++	for (; i >= 0; i--) {
++		bpd = &pd->data->bp_cfg[i];
++
++		if ((bpd->flags & BUS_PROT_IGNORE_SUBCLK) !=
++		    (flags & BUS_PROT_IGNORE_SUBCLK))
++			continue;
++
++		scpsys_bus_protect_write(scpsys_bus_protect_get_regmap(pd, bpd), bpd,
++					 bpd->flags & BUS_PROT_INVERTED);
++	}
++
++	return ret;
+ }
+ 
+ static int scpsys_bus_protect_disable(struct scpsys_domain *pd, u8 flags)
+-- 
+2.53.0
+

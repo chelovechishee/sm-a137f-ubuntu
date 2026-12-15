@@ -1,0 +1,627 @@
+From 55fdb638892d55d65b343e3eea3c95660bbe9bb8 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 14:43:54 +0000
+Subject: [PATCH 171/174] power: supply: sm5714_charger: VBUS out for USB OTG
+
+A regulator for the "usb-otg-vbus" child node, for the Type-C port's
+driver: the charger in its OTG mode, 5.1 V with its 900 mA limit, as
+Samsung's kernel runs it for an OTG device. Meanwhile the USB switch's
+data path is held on the AP's USB and its BC1.2 detection is off (it
+would run on the boost's own VBUS); after it both go back as they were.
+
+While VBUS is out, and for a second after (VBUS falling), what the
+charger sees on VBUS is its own output: no cable, no charging, no input
+limits. An overcurrent the charger flags (STATUS3 OTGFAIL, looked at by
+the poll) turns the boost off until the next switch-on. Shutdown turns
+it off too.
+
+The torch's supply and VBUS out are one choice now: the OTG mode while
+VBUS goes out (the torch runs from it), else the flash boost for the
+torch without VBUS, else the mode found at probe, read at probe for
+both. The torch's sequence and registers are as before.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/battery/charger/sm5714_charger/sm5714_charger.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig          |   5 +-
+ drivers/power/supply/sm5714_charger.c | 377 +++++++++++++++++++++++---
+ 2 files changed, 339 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 9738ace33..8a65d42e9 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1206,12 +1206,13 @@ config CHARGER_SM5714
+ 	tristate "Silicon Mitus SM5714 charger"
+ 	depends on I2C
+ 	depends on LEDS_CLASS
++	depends on REGULATOR
+ 	select REGMAP_I2C
+ 	help
+ 	  Say Y here to report the state of the charger of the Silicon
+ 	  Mitus SM5714 (found in the Samsung Galaxy A13 SM-A137F): whether
+-	  a cable is in and the battery charges, and the limits set; and
+-	  its flash LED as a torch.
++	  a cable is in and the battery charges, and the limits set; its
++	  flash LED as a torch; and its boost as VBUS out for USB OTG.
+ 
+ config BATTERY_SM5714
+ 	tristate "Silicon Mitus SM5714 fuel gauge"
+diff --git a/drivers/power/supply/sm5714_charger.c b/drivers/power/supply/sm5714_charger.c
+index 50a769ea8..792fdf72b 100644
+--- a/drivers/power/supply/sm5714_charger.c
++++ b/drivers/power/supply/sm5714_charger.c
+@@ -49,6 +49,14 @@
+  * its flash boost (5.1 V from the battery) while the torch is on, as
+  * Samsung's kernel does, and back when the torch goes off or VBUS comes.
+  * The flash itself (strobe currents, the flash's enable pin) is not used.
++ *
++ * VBUS out for USB OTG is a regulator (the "usb-otg-vbus" child node), for
++ * the Type-C port's driver: the charger in its OTG mode, 5.1 V up to
++ * 900 mA, as Samsung's kernel runs it, and the USB switch's data path held
++ * on the AP's USB with its BC1.2 detection off meanwhile. While it is on
++ * (and for a moment after, while VBUS falls) VBUS is the charger's own
++ * output, not an input: no cable, no charging. An overcurrent the charger
++ * flags turns it off until the next switch-on. The torch runs from it too.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -64,10 +72,12 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/driver.h>
+ #include <linux/seq_file.h>
+ #include <linux/workqueue.h>
+ 
+@@ -101,6 +111,8 @@
+ /* the charging current held back for the chip's temperature */
+ #define  SM5714_STATUS3_THEMREG		BIT(0)
+ #define  SM5714_STATUS3_THEMSHDN	BIT(1)
++/* the OTG boost's overcurrent */
++#define  SM5714_STATUS3_OTGFAIL		BIT(2)
+ #define  SM5714_STATUS3_DISLIMIT	BIT(3)
+ #define  SM5714_STATUS3_TRICKLE_TMR	BIT(4)
+ #define  SM5714_STATUS3_FAST_TMR	BIT(5)
+@@ -138,6 +150,9 @@
+ /* the boost's output: 4.4 V and up; 0x6 is 5.1 V */
+ #define  SM5714_BSTCNTL1_VOUT		GENMASK(3, 0)
+ #define   SM5714_BST_5100MV		0x6
++/* the OTG mode's current limit: 500, 900, 1200, 1500 mA */
++#define  SM5714_BSTCNTL1_OTG_CURRENT	GENMASK(7, 6)
++#define   SM5714_OTG_900MA		0x1
+ #define SM5714_FLEDCNTL1		0x41
+ /* the flash LED's mode: off, torch, flash, by the enable pins */
+ #define  SM5714_FLEDCNTL1_MODE		GENMASK(1, 0)
+@@ -187,6 +202,13 @@ static const u8 sm5714_option_samsung[] = { 0x93, 0x10, 0x9e, 0x80 };
+ #define SM5714_MUIC_INT2		0x02
+ #define SM5714_MUIC_INTMASK1		0x03
+ #define SM5714_MUIC_INTMASK2		0x04
++#define SM5714_MUIC_CNTL		0x05
++#define  SM5714_MUIC_CNTL_BC12OFF	BIT(1)
++#define SM5714_MUIC_MANUAL_SW		0x06
++#define  SM5714_MUIC_SW_MANUAL		BIT(7)
++/* D- in [5:3], D+ in [2:0]; 1: the AP's USB */
++#define  SM5714_MUIC_SW_PATH		GENMASK(5, 0)
++#define   SM5714_MUIC_SW_USB		0x09
+ #define SM5714_MUIC_DEVICETYPE1		0x07
+ /* the USB switch's registers debugfs shows (not its interrupts: read clears them) */
+ #define SM5714_MUIC_DUMP_FIRST		0x05
+@@ -216,6 +238,8 @@ static const u8 sm5714_option_samsung[] = { 0x93, 0x10, 0x9e, 0x80 };
+ 
+ /* while the state does not change on its own: how often to look */
+ #define SM5714_POLL			(5 * HZ)
++/* after the OTG boost: VBUS still its own output for this long */
++#define SM5714_OTG_SETTLE_MS		1000
+ /* while the input limit is above a USB port's: how often to look at the cable */
+ #define SM5714_CABLE_POLL		HZ
+ /* VBUS this long before the detection's result is believed */
+@@ -514,10 +538,51 @@ struct sm5714_charger {
+ 	unsigned int torch_mode;
+ 	/* switch-ons the chip missed and that were tried again, since probe */
+ 	unsigned int torch_retries;
+-	bool boosting;
++	/*
++	 * What the charger runs as (enum sm5714_supply); the operation mode
++	 * and boost register (output, OTG current) found at probe, to go
++	 * back to
++	 */
++	int supply;
+ 	unsigned int boot_mode, boot_bst;
++	/*
++	 * VBUS out (the OTG boost): its regulator, on, turned off by an
++	 * overcurrent; until when VBUS is still taken to be its own; the
++	 * USB switch's CNTL and MANUAL_SW before it (-1: not saved)
++	 */
++	struct regulator_dev *otg_rdev;
++	bool otg, otg_failed;
++	ktime_t otg_settled;
++	int muic_cntl, muic_sw;
++};
++
++enum sm5714_supply {
++	SM5714_SUPPLY_UNKNOWN = -1,
++	SM5714_SUPPLY_CHARGER,
++	SM5714_SUPPLY_FLASH_BOOST,
++	SM5714_SUPPLY_OTG,
+ };
+ 
++static const char * const sm5714_supplies[] = {
++	[SM5714_SUPPLY_CHARGER] = "the charger's mode",
++	[SM5714_SUPPLY_FLASH_BOOST] = "flash boost",
++	[SM5714_SUPPLY_OTG] = "OTG boost",
++};
++
++/*
++ * STATUS1 with VBUS as an input: while the OTG boost is on, and for a
++ * moment after it (VBUS falling), what the charger sees there is its own
++ * output
++ */
++static unsigned int sm5714_input_st1(struct sm5714_charger *chg,
++				     unsigned int st1)
++{
++	if (READ_ONCE(chg->otg) ||
++	    ktime_before(ktime_get_boottime(), READ_ONCE(chg->otg_settled)))
++		st1 &= ~SM5714_STATUS1_VBUS_OK;
++	return st1;
++}
++
+ static const struct regmap_config sm5714_charger_regmap = {
+ 	.reg_bits = 8,
+ 	.val_bits = 8,
+@@ -602,6 +667,7 @@ static int sm5714_charger_get_property(struct power_supply *psy,
+ 	ret = regmap_read(chg->regmap, SM5714_STATUS2, &st2);
+ 	if (ret)
+ 		return ret;
++	st1 = sm5714_input_st1(chg, st1);
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+@@ -999,6 +1065,7 @@ static int sm5714_read_status(struct sm5714_charger *chg, u8 *st)
+ 			return ret;
+ 		st[i] = val;
+ 	}
++	st[0] = sm5714_input_st1(chg, st[0]);
+ 
+ 	return 0;
+ }
+@@ -1253,49 +1320,260 @@ static enum sm5714_cable sm5714_cable_of(unsigned int dev1)
+  * changed.
+  */
+ /*
+- * The torch's supply (chg->lock held): with VBUS, the charger as it was;
+- * without, its flash boost while the torch is on. Samsung's kernel goes
+- * through the OTG mode to the boost (2 ms) and sets 5.1 V; so here.
++ * What the charger runs as (chg->lock held): with VBUS to go out, its OTG
++ * mode; else, for the torch without VBUS, its flash boost (5.1 V from the
++ * battery); else the mode it was found in. Samsung's kernel goes through
++ * the OTG mode to the flash boost (2 ms) and sets 5.1 V for both, the OTG
++ * current limit for the OTG mode; so here.
+  */
+-static int sm5714_torch_follow_vbus(struct sm5714_charger *chg, bool vbus)
++static int sm5714_follow_supply(struct sm5714_charger *chg, bool vbus)
+ {
+-	bool boost = chg->torch_step && !vbus;
++	int want = SM5714_SUPPLY_CHARGER;
+ 	int ret;
+ 
+-	if (boost == chg->boosting)
++	if (chg->otg)
++		want = SM5714_SUPPLY_OTG;
++	else if (chg->torch_step && !vbus)
++		want = SM5714_SUPPLY_FLASH_BOOST;
++	if (want == chg->supply)
+ 		return 0;
+-	if (boost) {
++
++	switch (want) {
++	case SM5714_SUPPLY_CHARGER:
++		ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
++					 SM5714_CNTL2_MODE, chg->boot_mode);
++		if (!ret)
++			ret = regmap_update_bits(chg->regmap, SM5714_BSTCNTL1,
++						 SM5714_BSTCNTL1_VOUT |
++						 SM5714_BSTCNTL1_OTG_CURRENT,
++						 chg->boot_bst);
++		break;
++	case SM5714_SUPPLY_OTG:
+ 		ret = regmap_update_bits(chg->regmap, SM5714_BSTCNTL1,
+-					 SM5714_BSTCNTL1_VOUT, SM5714_BST_5100MV);
++					 SM5714_BSTCNTL1_VOUT |
++					 SM5714_BSTCNTL1_OTG_CURRENT,
++					 FIELD_PREP(SM5714_BSTCNTL1_VOUT,
++						    SM5714_BST_5100MV) |
++					 FIELD_PREP(SM5714_BSTCNTL1_OTG_CURRENT,
++						    SM5714_OTG_900MA));
+ 		if (!ret)
+ 			ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
+ 						 SM5714_CNTL2_MODE,
+ 						 SM5714_MODE_OTG);
+-		if (!ret) {
+-			usleep_range(2000, 3000);
++		break;
++	default:
++		/* from the OTG boost the 5.1 V are there already */
++		if (chg->supply == SM5714_SUPPLY_OTG) {
++			ret = 0;
++		} else {
++			ret = regmap_update_bits(chg->regmap, SM5714_BSTCNTL1,
++						 SM5714_BSTCNTL1_VOUT,
++						 FIELD_PREP(SM5714_BSTCNTL1_VOUT,
++							    SM5714_BST_5100MV));
++			if (!ret)
++				ret = regmap_update_bits(chg->regmap,
++							 SM5714_CNTL2,
++							 SM5714_CNTL2_MODE,
++							 SM5714_MODE_OTG);
++			if (!ret)
++				usleep_range(2000, 3000);
++		}
++		if (!ret)
+ 			ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
+ 						 SM5714_CNTL2_MODE,
+ 						 SM5714_MODE_FLASH_BOOST);
+-		}
+-	} else {
+-		ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
+-					 SM5714_CNTL2_MODE, chg->boot_mode);
+-		if (!ret)
+-			ret = regmap_update_bits(chg->regmap, SM5714_BSTCNTL1,
+-						 SM5714_BSTCNTL1_VOUT,
+-						 chg->boot_bst);
++		break;
+ 	}
+-	/* a half-done switch to the boost counts as one, to be undone */
+-	chg->boosting = boost || ret;
++	/* a half-done switch is not known: the next call writes it all again */
++	chg->supply = ret ? SM5714_SUPPLY_UNKNOWN : want;
+ 	if (ret)
+-		dev_err(chg->dev, "cannot switch the torch's supply %s (%d)\n",
+-			boost ? "to the boost" : "back", ret);
++		dev_err(chg->dev, "cannot switch the charger to %s (%d)\n",
++			sm5714_supplies[want], ret);
+ 	else
+-		dev_dbg(chg->dev, "torch: %s\n",
+-			boost ? "flash boost" : "the charger's mode");
++		dev_dbg(chg->dev, "supply: %s\n", sm5714_supplies[want]);
+ 	return ret;
+ }
+ 
++/*
++ * The USB switch for the OTG boost (chg->lock held): its data path held
++ * on the AP's USB and its BC1.2 detection off (it would run on the
++ * boost's own VBUS), as Samsung's kernel has it for an OTG device; after
++ * it, both as they were.
++ */
++static int sm5714_muic_otg(struct sm5714_charger *chg, bool on)
++{
++	int cntl, sw, ret, ret2;
++
++	if (!chg->muic)
++		return 0;
++	if (on) {
++		cntl = i2c_smbus_read_byte_data(chg->muic, SM5714_MUIC_CNTL);
++		if (cntl < 0)
++			return cntl;
++		sw = i2c_smbus_read_byte_data(chg->muic, SM5714_MUIC_MANUAL_SW);
++		if (sw < 0)
++			return sw;
++		chg->muic_cntl = cntl;
++		chg->muic_sw = sw;
++		ret = i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_CNTL,
++						cntl | SM5714_MUIC_CNTL_BC12OFF);
++		if (ret)
++			return ret;
++		sw = (sw & ~SM5714_MUIC_SW_PATH) | SM5714_MUIC_SW_MANUAL |
++		     SM5714_MUIC_SW_USB;
++		return i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_MANUAL_SW,
++						 sw);
++	}
++	if (chg->muic_sw < 0)
++		return 0;
++	ret = i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_MANUAL_SW,
++					chg->muic_sw);
++	ret2 = i2c_smbus_write_byte_data(chg->muic, SM5714_MUIC_CNTL,
++					 chg->muic_cntl);
++	if (!ret && !ret2) {
++		chg->muic_sw = -1;
++		chg->muic_cntl = -1;
++	}
++	return ret ?: ret2;
++}
++
++/*
++ * The OTG boost off (chg->lock held): the charger back to its mode (the
++ * torch's flash boost if it is on: no VBUS comes in now), then the USB
++ * switch. VBUS is its own a moment longer; the poll looks again after.
++ */
++static int sm5714_otg_off(struct sm5714_charger *chg)
++{
++	int ret, ret2;
++
++	if (!chg->otg && chg->supply != SM5714_SUPPLY_OTG &&
++	    chg->muic_sw < 0)
++		return 0;
++	chg->otg = false;
++	WRITE_ONCE(chg->otg_settled, ktime_add_ms(ktime_get_boottime(),
++						  SM5714_OTG_SETTLE_MS));
++	ret = sm5714_follow_supply(chg, false);
++	ret2 = sm5714_muic_otg(chg, false);
++	if (ret || ret2)
++		dev_err(chg->dev, "OTG: cannot switch VBUS out off (%d, %d)\n",
++			ret, ret2);
++	else
++		dev_info(chg->dev, "OTG: VBUS out off\n");
++	mod_delayed_work(system_freezable_wq, &chg->poll,
++			 msecs_to_jiffies(SM5714_OTG_SETTLE_MS + 100));
++	return ret ?: ret2;
++}
++
++static int sm5714_otg_enable(struct regulator_dev *rdev)
++{
++	struct sm5714_charger *chg = rdev_get_drvdata(rdev);
++	int ret;
++
++	guard(mutex)(&chg->lock);
++	/* the watchdog's measurement puts CNTL2 back when it ends */
++	if (chg->wdt_testing)
++		return -EBUSY;
++	if (chg->otg)
++		return 0;
++	ret = sm5714_muic_otg(chg, true);
++	if (!ret) {
++		chg->otg = true;
++		chg->otg_failed = false;
++		ret = sm5714_follow_supply(chg, false);
++	}
++	if (ret) {
++		dev_err(chg->dev, "OTG: cannot put VBUS out (%d)\n", ret);
++		sm5714_otg_off(chg);
++		return ret;
++	}
++	dev_info(chg->dev, "OTG: VBUS out, 5.1 V, up to 900 mA\n");
++	/* the overcurrent is looked at by the poll */
++	mod_delayed_work(system_freezable_wq, &chg->poll, SM5714_POLL);
++	return 0;
++}
++
++static int sm5714_otg_disable(struct regulator_dev *rdev)
++{
++	struct sm5714_charger *chg = rdev_get_drvdata(rdev);
++
++	guard(mutex)(&chg->lock);
++	return sm5714_otg_off(chg);
++}
++
++static int sm5714_otg_is_enabled(struct regulator_dev *rdev)
++{
++	struct sm5714_charger *chg = rdev_get_drvdata(rdev);
++
++	return READ_ONCE(chg->otg);
++}
++
++static const struct regulator_ops sm5714_otg_ops = {
++	.enable = sm5714_otg_enable,
++	.disable = sm5714_otg_disable,
++	.is_enabled = sm5714_otg_is_enabled,
++};
++
++static const struct regulator_desc sm5714_otg_desc = {
++	.name = "usb-otg-vbus",
++	.of_match = "usb-otg-vbus",
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.ops = &sm5714_otg_ops,
++	.fixed_uV = 5100000,
++	.n_voltages = 1,
++	/* the boost's soft start */
++	.enable_time = 5000,
++};
++
++/* an overcurrent on VBUS out: the boost off until the next switch-on */
++static void sm5714_otg_check(struct sm5714_charger *chg)
++{
++	unsigned int st3;
++
++	if (!chg->otg || regmap_read(chg->regmap, SM5714_STATUS3, &st3) ||
++	    !(st3 & SM5714_STATUS3_OTGFAIL))
++		return;
++	dev_err(chg->dev, "OTG: overcurrent on VBUS out (STATUS3 %02x): off\n",
++		st3);
++	chg->otg_failed = true;
++	sm5714_otg_off(chg);
++}
++
++static void sm5714_otg_remove(void *data)
++{
++	struct sm5714_charger *chg = data;
++
++	guard(mutex)(&chg->lock);
++	sm5714_otg_off(chg);
++}
++
++/* VBUS out, if the "usb-otg-vbus" child node asks for it */
++static int sm5714_otg_register(struct sm5714_charger *chg)
++{
++	struct regulator_config cfg = {};
++	struct device_node *np;
++	int ret;
++
++	np = of_get_child_by_name(chg->dev->of_node, "usb-otg-vbus");
++	if (!np)
++		return 0;
++	of_node_put(np);
++	ret = devm_add_action_or_reset(chg->dev, sm5714_otg_remove, chg);
++	if (ret)
++		return ret;
++	cfg.dev = chg->dev;
++	cfg.driver_data = chg;
++	chg->otg_rdev = devm_regulator_register(chg->dev, &sm5714_otg_desc,
++						&cfg);
++	if (IS_ERR(chg->otg_rdev)) {
++		ret = PTR_ERR(chg->otg_rdev);
++		chg->otg_rdev = NULL;
++		return ret;
++	}
++	dev_info(chg->dev, "OTG: VBUS out as %s\n", rdev_get_name(chg->otg_rdev));
++	return 0;
++}
++
+ /*
+  * Whether the chip still has the LED in the mode it was given (chg->lock
+  * held). If not, and report is set, what it says about it: the LED's
+@@ -1343,11 +1621,12 @@ static int sm5714_torch_apply(struct sm5714_charger *chg, unsigned int step)
+ 		ret = regmap_update_bits(chg->regmap, SM5714_FLEDCNTL1,
+ 					 SM5714_FLEDCNTL1_MODE, SM5714_FLED_OFF);
+ 		chg->torch_step = 0;
+-		ret2 = sm5714_torch_follow_vbus(chg, true);
++		ret2 = sm5714_follow_supply(chg, true);
+ 		return ret ?: ret2;
+ 	}
+ 
+ 	ret = regmap_read(chg->regmap, SM5714_STATUS1, &st1);
++	st1 = sm5714_input_st1(chg, st1);
+ 	if (!ret)
+ 		ret = regmap_update_bits_check(chg->regmap, SM5714_FLEDCNTL2,
+ 					       SM5714_FLEDCNTL2_TORCH,
+@@ -1357,7 +1636,7 @@ static int sm5714_torch_apply(struct sm5714_charger *chg, unsigned int step)
+ 	if (ret)
+ 		return ret;
+ 	chg->torch_step = step;
+-	ret = sm5714_torch_follow_vbus(chg, st1 & SM5714_STATUS1_VBUS_OK);
++	ret = sm5714_follow_supply(chg, st1 & SM5714_STATUS1_VBUS_OK);
+ 	/* by its enable pin, as Samsung's kernel does; else over I2C */
+ 	chg->torch_mode = chg->torch_en && !READ_ONCE(torch_by_i2c) ?
+ 			  SM5714_FLED_BY_PINS : SM5714_FLED_TORCH;
+@@ -1425,20 +1704,12 @@ static int sm5714_torch_register(struct sm5714_charger *chg)
+ 	struct led_init_data init = {};
+ 	struct fwnode_handle *node;
+ 	u32 max_ua = SM5714_TORCH_MIN_UA;
+-	unsigned int mode;
+ 	int ret;
+ 
+ 	node = device_get_named_child_node(chg->dev, "led");
+ 	if (!node)
+ 		return 0;
+ 
+-	ret = regmap_read(chg->regmap, SM5714_CNTL2, &mode);
+-	if (!ret)
+-		ret = regmap_read(chg->regmap, SM5714_BSTCNTL1, &chg->boot_bst);
+-	if (ret)
+-		goto out;
+-	chg->boot_mode = FIELD_GET(SM5714_CNTL2_MODE, mode);
+-	chg->boot_bst = FIELD_GET(SM5714_BSTCNTL1_VOUT, chg->boot_bst);
+ 	/* the torch's enable pin, low; before the LED, so that it outlives it */
+ 	chg->torch_en = devm_fwnode_gpiod_get(chg->dev, node, "enable",
+ 					      GPIOD_OUT_LOW, "torch-en");
+@@ -1492,7 +1763,7 @@ static bool sm5714_charger_follow_cable(struct sm5714_charger *chg,
+ 		sm5714_charger_loop_started(chg);
+ 	}
+ 	if (vbus != chg->vbus && chg->torch_step)
+-		sm5714_torch_follow_vbus(chg, vbus);
++		sm5714_follow_supply(chg, vbus);
+ 	chg->vbus = vbus;
+ 
+ 	if (vbus) {
+@@ -1614,6 +1885,7 @@ static void sm5714_charger_check_cable(struct sm5714_charger *chg)
+ 
+ 	if (chg->wdt_testing || regmap_read(chg->regmap, SM5714_STATUS1, &st1))
+ 		return;
++	st1 = sm5714_input_st1(chg, st1);
+ 	if (sm5714_charger_follow_cable(chg, st1) || chg->fet_pending ||
+ 	    READ_ONCE(cable_limits) != chg->input_by_cable) {
+ 		ret = sm5714_charger_set_limits(chg);
+@@ -1917,7 +2189,9 @@ static void sm5714_charger_supervise(struct sm5714_charger *chg)
+ 	if (regmap_read(chg->regmap, SM5714_STATUS1, &st1) ||
+ 	    regmap_read(chg->regmap, SM5714_STATUS2, &st2))
+ 		return;
++	st1 = sm5714_input_st1(chg, st1);
+ 
++	sm5714_otg_check(chg);
+ 	cable_changed = sm5714_charger_follow_cable(chg, st1);
+ 	sm5714_read_battery(chg, &bat, true);
+ 	/*
+@@ -2113,7 +2387,7 @@ static int sm5714_wdt_test_start(struct sm5714_charger *chg, unsigned int s)
+ 	}
+ 
+ 	guard(mutex)(&chg->lock);
+-	if (chg->wdt_testing)
++	if (chg->wdt_testing || chg->otg)
+ 		return -EBUSY;
+ 	for (i = 0; i < ARRAY_SIZE(sm5714_wdt_regs); i++) {
+ 		ret = regmap_read(chg->regmap, sm5714_wdt_regs[i], &t->before[i]);
+@@ -2439,10 +2713,16 @@ static int sm5714_state_show(struct seq_file *s, void *unused)
+ 		seq_printf(s, "torch: step %u (%u mA, 0: off), flash boost: %d, mode %u (3: by the pin %d), retries %u\n",
+ 			   chg->torch_step, chg->torch_step ?
+ 			   (SM5714_TORCH_MIN_UA + (chg->torch_step - 1) *
+-			    SM5714_TORCH_STEP_UA) / 1000 : 0, chg->boosting,
++			    SM5714_TORCH_STEP_UA) / 1000 : 0,
++			   chg->supply == SM5714_SUPPLY_FLASH_BOOST,
+ 			   chg->torch_mode, chg->torch_en ?
+ 			   gpiod_get_value_cansleep(chg->torch_en) : -1,
+ 			   chg->torch_retries);
++	if (chg->otg_rdev)
++		seq_printf(s, "OTG: VBUS out %s%s, USB switch saved %02x %02x\n",
++			   chg->otg ? "on" : "off",
++			   chg->otg_failed ? " (overcurrent)" : "",
++			   chg->muic_cntl & 0xff, chg->muic_sw & 0xff);
+ 	sm5714_show_options(s, chg);
+ 	sm5714_read_battery(chg, &bat, true);
+ 	if (bat.has_current && bat.has_vbat)
+@@ -2535,8 +2815,17 @@ static int sm5714_charger_probe(struct i2c_client *client)
+ 		ret = regmap_read(chg->regmap, SM5714_CHGCNTL4, &chg->boot_batreg);
+ 	if (!ret)
+ 		ret = regmap_read(chg->regmap, SM5714_VBUSCNTL, &chg->boot_vbus);
++	/* the operation mode and the boost's, for the torch and VBUS out */
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_CNTL2, &chg->boot_mode);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_BSTCNTL1, &chg->boot_bst);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot read the settings\n");
++	chg->boot_mode = FIELD_GET(SM5714_CNTL2_MODE, chg->boot_mode);
++	chg->supply = SM5714_SUPPLY_CHARGER;
++	chg->muic_cntl = -1;
++	chg->muic_sw = -1;
+ 	chg->band = SM5714_BAND_NORMAL;
+ 	chg->health = POWER_SUPPLY_HEALTH_GOOD;
+ 	chg->limit_end = 100;
+@@ -2586,21 +2875,27 @@ static int sm5714_charger_probe(struct i2c_client *client)
+ 	ret = sm5714_torch_register(chg);
+ 	if (ret)
+ 		dev_warn(dev, "no torch (%d)\n", ret);
++	ret = sm5714_otg_register(chg);
++	if (ret)
++		dev_warn(dev, "no VBUS out (%d)\n", ret);
+ 	sm5714_charger_debugfs(chg);
+ 	queue_delayed_work(system_freezable_wq, &chg->poll, 0);
+ 
+ 	return 0;
+ }
+ 
+-/* the chip stays powered from the battery: no torch left on */
++/* the chip stays powered from the battery: no torch, no VBUS out left on */
+ static void sm5714_charger_shutdown(struct i2c_client *client)
+ {
+ 	struct sm5714_charger *chg = i2c_get_clientdata(client);
+ 
+-	if (!chg || !chg->has_torch)
++	if (!chg)
+ 		return;
+ 	guard(mutex)(&chg->lock);
+-	if (chg->torch_step || chg->boosting)
++	/* nor VBUS out, and the USB switch as the bootloader expects it */
++	sm5714_otg_off(chg);
++	if (chg->has_torch &&
++	    (chg->torch_step || chg->supply != SM5714_SUPPLY_CHARGER))
+ 		sm5714_torch_apply(chg, 0);
+ }
+ 
+-- 
+2.53.0
+

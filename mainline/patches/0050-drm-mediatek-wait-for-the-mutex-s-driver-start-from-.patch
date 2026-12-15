@@ -1,0 +1,57 @@
+From 0ab899b330b9fe6aa6c5712f886c7cac0588bcc1 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:36 +0000
+Subject: [PATCH 50/84] drm/mediatek: wait for the mutex's driver; start from
+ an empty mutex
+
+The mutex is no component: its device may exist before its driver binds
+(everything built in), and binding the DRM device then used its missing
+data. Defer until it is bound.
+
+The crtc empties the mutex it claims before adding its path to it: a
+bootloader's display may have left its modules there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_crtc.c    |  1 +
+ drivers/gpu/drm/mediatek/mtk_drm_drv.c | 12 ++++++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+index 4cf9cbc55..53413cc70 100644
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -389,6 +389,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 		goto err_mutex_unprepare;
+ 	}
+ 
++	mtk_mutex_clear(mtk_crtc->mutex);
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
+ 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
+ 					  mtk_crtc->ddp_comp[i + 1]->id))
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index dc8e3e917..5d5eb4909 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -634,6 +634,18 @@ static int mtk_drm_bind(struct device *dev)
+ 		return -EPROBE_DEFER;
+ 	}
+ 
++	/*
++	 * The mutex is no component: its device may exist without its driver
++	 * bound yet (all built in, the order is the probe's), and with it its
++	 * data. Come back once it is.
++	 */
++	if (!device_is_bound(&pdev->dev)) {
++		dev_dbg(dev, "Waiting for disp-mutex driver %pOF\n",
++			private->mutex_node);
++		put_device(&pdev->dev);
++		return -EPROBE_DEFER;
++	}
++
+ 	private->mutex_dev = &pdev->dev;
+ 	private->mtk_drm_bound = true;
+ 	private->dev = dev;
+-- 
+2.53.0
+

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# An account's language set or changed (gnome-initial-setup, Settings):
+# its language package, if the phone is online (a13-lang-pack)
+[Unit]
+Description=Language packages when an account's language changes
+
+[Path]
+PathChanged=/var/lib/AccountsService/users
+Unit=a13-lang-pack.service
+
+[Install]
+WantedBy=multi-user.target

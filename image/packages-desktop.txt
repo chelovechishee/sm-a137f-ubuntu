@@ -1,0 +1,25 @@
+# Ubuntu Desktop's own set, installed WITH its recommends after
+# packages.txt, KERNEL=mainline (26.04) and A13_PROFILE=owner only (the
+# release's is packages-release.txt).
+# image/overlay/etc/apt/preferences.d/a13-port.pref keeps out what cannot
+# or must not run here (kernels, boot loaders, dracut, cloud-init,
+# ModemManager, needrestart, fwupd, snapd and the snap-only
+# firefox/thunderbird debs); a "-" suffix drops a recommend.
+ubuntu-desktop
+# the boot splash: Ubuntu's logo and spinner (bgrt) from the real root;
+# it runs only with "splash" in BOOTARGS (no initramfs hook is needed)
+plymouth
+plymouth-theme-spinner
+# Russian, as check-language-support -l ru gives it (the snap locales left out)
+libreoffice-l10n-ru
+libreoffice-help-ru
+hunspell-ru
+hyphen-ru
+mythes-ru
+gnome-user-docs-ru
+# the weather (the app, and the weather in the Shell's date menu, which
+# takes its places from it)
+gnome-weather
+# NetworkManager's connectivity check against Ubuntu's server: not on the
+# phone (Ubuntu Desktop recommends it)
+network-manager-config-connectivity-ubuntu-

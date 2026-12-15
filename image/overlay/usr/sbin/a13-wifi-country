@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The Wi-Fi regulatory country, from /etc/default/a13-wifi (WIFI_COUNTRY,
+# set by image/build-rootfs.sh). Without it the kernel keeps the world
+# domain: passive scans only on channels 12-13 and most of 5 GHz.
+# cfg80211 is built in and asked for regulatory.db before the root was
+# mounted; that failure sticks until a reload, so: reload, then set.
+# Run by udev (61-a13-wifi-country.rules) when a Wi-Fi device appears.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+WIFI_COUNTRY=
+[ -r /etc/default/a13-wifi ] && . /etc/default/a13-wifi
+case $WIFI_COUNTRY in
+[A-Z][A-Z]) ;;
+*) echo "a13-wifi-country: no country in /etc/default/a13-wifi"; exit 0 ;;
+esac
+iw reg reload || echo "a13-wifi-country: regulatory.db not loaded"
+iw reg set "$WIFI_COUNTRY"

@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Bluetooth on the mainline kernel, in one step:
+#   a13-bt on | off
+#
+# on:  makes the Bluetooth device of CONNSYS (debugfs bt). Its controller
+#      starts unconfigured: its own address is MediaTek's default, the same
+#      in every phone. The phone's address is the one Samsung keeps in efs
+#      (bluetooth/bt_addr), which Android uses; it goes to the kernel with
+#      mgmt's Set Public Address (btmgmt), the kernel gives it to the
+#      controller at every power-on, and the controller appears to
+#      bluetoothd as configured. The radio settings come from nvdata by
+#      the kernel itself (tmpfiles.d/a13-bluetooth.conf).
+# off: removes the Bluetooth device; CONNSYS powers off unless Wi-Fi is on.
+#
+# Reads only: efs (mounted read-only here for the one read, then
+# unmounted). Nothing is written but debugfs. The address is never printed.
+set -eu
+D=/sys/kernel/debug/18000000.connsys
+DRV=/sys/bus/platform/drivers/btmtkconnsys
+
+hci() {
+	for h in "$DRV"/*/bluetooth/hci*; do
+		[ -e "$h" ] && { basename "$h"; return 0; }
+	done
+	return 1
+}
+
+case "${1:-}" in
+on)
+	[ -e $D/bt ] || { echo "a13-bt: no $D/bt"; exit 1; }
+	command -v btmgmt >/dev/null || { echo "a13-bt: no btmgmt (bluez)"; exit 1; }
+	[ "$(cat $D/bt)" = 1 ] || echo 1 > $D/bt
+	H=
+	for i in $(seq 50); do
+		H=$(hci) && break
+		sleep 0.2
+	done
+	[ -n "$H" ] || { echo "a13-bt: no hci device"; exit 1; }
+
+	A=
+	E=$(mktemp -d)
+	if mount -o ro,nodev,nosuid,noexec,noload /dev/disk/by-partlabel/efs "$E"; then
+		A=$(head -c 17 "$E/bluetooth/bt_addr" 2>/dev/null || true)
+		umount "$E"
+	fi
+	rmdir "$E"
+	if ! echo "$A" | grep -qxiE '([0-9a-f]{2}:){5}[0-9a-f]{2}' ||
+	   echo "$A" | grep -qxiE '(00:){5}00|(ff:){5}ff'; then
+		echo "a13-bt: no address in efs: $H stays unconfigured"
+		exit 1
+	fi
+
+	# refused while the core still sets the controller up: tried again
+	for i in $(seq 20); do
+		# btmgmt does nothing when its input is /dev/null (as under
+		# systemd): it gets an open pipe for 2 s, and its answer is checked
+		if sleep 2 | timeout -k 1 5 btmgmt --index "${H#hci}" public-addr "$A" 2>&1 |
+		   grep -q "Set Public Address complete"; then
+			echo "a13-bt: $H has the phone's address"
+			exit 0
+		fi
+		# already configured (a restart): the core no longer misses the address
+		if sleep 2 | timeout -k 1 5 btmgmt --index "${H#hci}" config 2>&1 | grep -q "missing options:" &&
+		   ! sleep 2 | timeout -k 1 5 btmgmt --index "${H#hci}" config 2>&1 | grep -q "missing options:.*public-address"; then
+			echo "a13-bt: $H has its address already"
+			exit 0
+		fi
+		sleep 0.5
+	done
+	echo "a13-bt: $H: the address was not taken"
+	exit 1
+	;;
+off)
+	[ -e $D/bt ] && echo 0 > $D/bt
+	;;
+*)
+	echo "usage: a13-bt on|off"
+	exit 2
+	;;
+esac

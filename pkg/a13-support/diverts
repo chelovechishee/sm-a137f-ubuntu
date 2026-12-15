@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Files of a13-support that an Ubuntu package of the image also carries:
+# dpkg refuses to overwrite another package's file, so a13-support's
+# preinst diverts Ubuntu's copy to PATH.ubuntu (dpkg-divert --rename) and
+# its postrm puts it back on removal. They are plain files of a13-support,
+# not conffiles. One absolute path per line;
+# pkg/build-system.sh writes them into both scripts (@DIVERTS@).
+# plymouth: the theme and the scale of the boot splash
+/etc/plymouth/plymouthd.conf

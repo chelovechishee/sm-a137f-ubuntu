@@ -1,0 +1,364 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-alarm-wake: GNOME Clocks' alarms ring though Clocks is closed.
+#
+# Clocks 50 rings an alarm only while it runs with its window (the window
+# loads the alarms, ticks them and rings them); closed, it rings nothing.
+# This user service reads Clocks' alarms from its settings (org.gnome.clocks
+# alarms) and LEAD seconds before each one starts Clocks in the background:
+# the action app.background of our Clocks (clocks-a13-background.patch)
+# makes the window without showing it, so the alarm rings as usual (its
+# notification with «Остановить»/«Отложить», the lock screen's card, the
+# sound) and nothing comes up on the screen before. That Clocks goes away
+# by itself once nothing rings, is snoozed or is due. A Clocks without the
+# action (Ubuntu's) is opened with its window instead.
+#
+# It follows:
+#   - changes to the alarms (Clocks writes them: a new one, a change, off,
+#     a snooze, the next day of a repeating one): planned again at once;
+#   - the clock set (the network's time, by hand): a CLOCK_REALTIME timer
+#     with TFD_TIMER_CANCEL_ON_SET, which a suspend does not make late
+#     either. The kernel cancels that timer at every resume too, as for a
+#     clock set (timekeeping_resume -> timerfd_resume): a resume moves the
+#     realtime clock against CLOCK_MONOTONIC but not against
+#     CLOCK_BOOTTIME, so only a move against CLOCK_BOOTTIME of CLOCK_STEP
+#     or more is taken for a clock set; a resume only arms the timer again
+#     (no planning, no log line, no new plan for a13-sleepd);
+#   - a new time zone (/etc/localtime): Clocks is started once so that it
+#     moves its alarms to their hour in the new zone (the patch) and writes
+#     them back, and they are planned again;
+#   - Clocks ending while an alarm is due, ringing or snoozed (killed, a
+#     crash, an old Clocks closed): started again, up to RESTARTS times for
+#     one alarm;
+#   - a reboot: started with the session (gnome-session.target), it plans
+#     at once; an alarm that is ringing now (within its ring_minutes) still
+#     rings, one that is over is not;
+# and everything again every RECHECK seconds.
+#
+# For the system's sleep (a13-sleepd, root) it writes its plan to
+# $XDG_RUNTIME_DIR/a13-alarm-wake.json (removed when it stops):
+#   {"lead": LEAD, "alarms": [{"at": UNIX s, "until": UNIX s, "name": ...}]}
+# "at" is when an alarm rings (a snoozed one: when it rings again), "until"
+# when it stops by itself. a13-sleepd arms the RTC far enough before
+# "at" - lead, stays awake from shortly before it until "until", and starts
+# nothing itself: Clocks is started here only. Clocks' timers and stopwatch
+# are not in the plan: they count only while Clocks runs (closed while they
+# run, our Clocks keeps running hidden), and a running timer holds off the
+# sleep itself (clocks-a13-timer-holds-sleep.patch).
+#
+# Settings (the unit's environment): A13_ALARM_LEAD (s, default 45).
+# `a13-alarm-wake plan` prints the plan.
+
+import errno
+import json
+import os
+import signal
+import sys
+import time
+
+import gi
+gi.require_version('Gio', '2.0')
+gi.require_version('GLib', '2.0')
+from gi.repository import Gio, GLib  # noqa: E402
+try:
+    gi.require_version('GLibUnix', '2.0')
+    from gi.repository import GLibUnix  # noqa: E402
+    fd_add, signal_add = GLibUnix.fd_add_full, GLibUnix.signal_add
+except (ValueError, ImportError):
+    fd_add, signal_add = GLib.unix_fd_add_full, GLib.unix_signal_add
+
+CLOCKS = 'org.gnome.clocks'
+CLOCKS_PATH = '/org/gnome/clocks'
+LOCALTIME = '/etc/localtime'
+
+
+def env_num(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+LEAD = env_num('A13_ALARM_LEAD', 45)
+RECHECK = 600           # s: planned again at least this often
+RESTARTS = 3            # Clocks started again for one alarm at most
+RETRY = 15              # s: Clocks would not start for a due alarm: tried again
+GONE_WAIT = 2           # s after Clocks ended before looking (its last write)
+CLOCK_STEP = 1.0        # s: a smaller move of the clock is no clock set
+PLAN = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}',
+                    'a13-alarm-wake.json')
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def clock_offset():
+    """CLOCK_REALTIME - CLOCK_BOOTTIME: a suspend adds its time to both, a
+    clock set moves only the first."""
+    return time.clock_gettime(time.CLOCK_REALTIME) - time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def clock_was_set(before, now):
+    """Whether the clock was set between two clock_offset() readings."""
+    return abs(now - before) >= CLOCK_STEP
+
+
+# ---- Clocks' alarms ----
+# org.gnome.clocks alarms (aa{sv}), as Clocks 50 writes them: hour, minute,
+# days (ai, Monday 1 .. Sunday 7), ring_time (ISO 8601 with the offset: the
+# next ring, also after a snooze; absent: the alarm is off), ring_minutes
+# (how long it rings, default 5), name, id. One written by another program
+# may have "active" (b) and no ring_time: Clocks then works the time out
+# from hour, minute and days when it reads it; the same is done here.
+
+def next_ring(hour, minute, days, now):
+    """The next hour:minute after now (a local GLib.DateTime) on one of days
+    (1 Monday .. 7 Sunday; none: any day), as Clocks works it out."""
+    t = GLib.DateTime.new(now.get_timezone(), now.get_year(), now.get_month(),
+                          now.get_day_of_month(), hour, minute, 0)
+    for _ in range(8):
+        if t.compare(now) > 0 and (not days or t.get_day_of_week() in days):
+            return t
+        t = t.add_days(1)
+    return None
+
+
+def parse_alarms(items, now=None):
+    """[(ring UNIX s, stop UNIX s, id, name)] of the alarms that are on, from
+    the unpacked aa{sv}; sorted by the ring time."""
+    now = now or GLib.DateTime.new_now_local()
+    out = []
+    for a in items or []:
+        if not isinstance(a, dict):
+            continue
+        t = None
+        rt = a.get('ring_time')
+        if isinstance(rt, str) and rt:
+            d = GLib.DateTime.new_from_iso8601(rt, None)
+            t = d.to_unix() if d else None
+        elif a.get('active') is True:
+            h, m = a.get('hour'), a.get('minute')
+            days = {int(x) for x in a.get('days') or [] if 1 <= int(x) <= 7}
+            if isinstance(h, int) and isinstance(m, int) and 0 <= h < 24 and 0 <= m < 60:
+                d = next_ring(h, m, days, now)
+                t = d.to_unix() if d else None
+        if t is None:
+            continue
+        n = a.get('ring_minutes')
+        length = (n if isinstance(n, int) and n > 0 else 5) * 60
+        out.append((float(t), float(t + length), str(a.get('id') or ''),
+                    str(a.get('name') or '')))
+    return sorted(out)
+
+
+def due(alarms, now, lead=LEAD):
+    """The alarms Clocks must run for at now: from lead s before the ring
+    until they stop by themselves."""
+    return [a for a in alarms if a[0] - lead <= now < a[1]]
+
+
+def next_start(alarms, now, lead=LEAD):
+    """When Clocks is next to be started (UNIX s), or None."""
+    later = [a[0] - lead for a in alarms if a[0] - lead > now]
+    return min(later) if later else None
+
+
+def plan_json(alarms, now, lead=LEAD):
+    return {'lead': lead, 'written': round(now, 3),
+            'alarms': [{'at': a[0], 'until': a[1], 'name': a[3]}
+                       for a in alarms if a[1] > now]}
+
+
+def zone_key():
+    try:
+        return os.path.realpath(LOCALTIME) + '|' + str(os.stat(LOCALTIME).st_mtime)
+    except OSError:
+        return ''
+
+
+class Waker:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.settings = None
+        src = Gio.SettingsSchemaSource.get_default()
+        if src and src.lookup(CLOCKS, True):
+            self.settings = Gio.Settings.new(CLOCKS)
+            self.settings.connect('changed::alarms', lambda *a: self.plan('the alarms changed'))
+        else:
+            say('GNOME Clocks is not installed: nothing to do')
+        self.alarms = []
+        self.started = {}           # (id, ring time) -> how often Clocks was started for it
+        self.clocks_runs = False
+        self.zone = zone_key()
+        self.armed = None
+        self.offset = clock_offset()    # at the last arm()
+        self.fd = os.timerfd_create(time.CLOCK_REALTIME,
+                                    flags=os.TFD_CLOEXEC | os.TFD_NONBLOCK)
+        fd_add(GLib.PRIORITY_DEFAULT, self.fd, GLib.IOCondition.IN, self.on_timer)
+        self.zmon = Gio.File.new_for_path(LOCALTIME).monitor_file(Gio.FileMonitorFlags.NONE,
+                                                                   None)
+        self.zmon.connect('changed', lambda *a: self.check_zone())
+        Gio.bus_watch_name_on_connection(self.bus, CLOCKS, Gio.BusNameWatcherFlags.NONE,
+                                         self.on_appeared, self.on_vanished)
+
+    # -- Clocks
+    def call(self, iface, method, args, reply=None, timeout=25000):
+        return self.bus.call_sync(CLOCKS, CLOCKS_PATH, iface, method, args,
+                                  GLib.VariantType(reply) if reply else None,
+                                  Gio.DBusCallFlags.NONE, timeout, None)
+
+    def start_clocks(self, why):
+        """Clocks in the background (D-Bus activation: its own unit, not a
+        child of this service); a Clocks without app.background with its
+        window."""
+        try:
+            self.call('org.gtk.Actions', 'Describe', GLib.Variant('(s)', ('background',)),
+                      '((bgav))')
+        except GLib.Error:
+            try:
+                self.call('org.freedesktop.Application', 'Activate',
+                          GLib.Variant('(a{sv})', ({},)))
+                say(f'Clocks opened with its window ({why}): it has no background start')
+                return True
+            except GLib.Error as e:
+                say(f'Clocks would not start ({why}): {e.message}')
+                return False
+        try:
+            self.call('org.gtk.Actions', 'Activate',
+                      GLib.Variant('(sava{sv})', ('background', [], {})))
+        except GLib.Error as e:
+            say(f'Clocks would not start ({why}): {e.message}')
+            return False
+        say(f'Clocks started in the background ({why})')
+        return True
+
+    def on_appeared(self, *_a):
+        self.clocks_runs = True
+
+    def on_vanished(self, *_a):
+        was = self.clocks_runs
+        self.clocks_runs = False
+        if was:
+            GLib.timeout_add_seconds(GONE_WAIT, self.after_gone)
+
+    def after_gone(self):
+        if not self.clocks_runs:
+            self.plan('Clocks ended', gone=True)
+        return False
+
+    # -- the plan
+    def read(self):
+        if not self.settings:
+            return []
+        try:
+            return parse_alarms(self.settings.get_value('alarms').unpack())
+        except (GLib.Error, TypeError, ValueError) as e:
+            say(f'the alarms could not be read: {e}')
+            return []
+
+    def plan(self, why='', gone=False):
+        time.tzset()            # (the local time of the log lines, after a new zone)
+        self.alarms = self.read()
+        now = time.time()
+        failed = False
+        for a in due(self.alarms, now):
+            key = (a[2], a[0])
+            n = self.started.get(key, 0)
+            if n == 0 or (gone and n <= RESTARTS):
+                when = time.strftime('%H:%M', time.localtime(a[0]))
+                if self.start_clocks(f'the alarm at {when}' + (', Clocks had ended' if n else '')):
+                    self.started[key] = n + 1
+                else:
+                    failed = True
+        live = {(a[2], a[0]) for a in self.alarms if a[1] > now}
+        self.started = {k: v for k, v in self.started.items() if k in live}
+        self.write(now)
+        nxt = next_start(self.alarms, now)
+        later = now + (RETRY if failed else RECHECK)
+        self.arm(min(nxt, later) if nxt else later)
+        if why != 'recheck':
+            nx = time.strftime('%d.%m %H:%M:%S', time.localtime(nxt)) if nxt else 'none'
+            say(f'planned ({why}): {len(self.alarms)} alarm(s) on, next start of Clocks {nx}')
+
+    def arm(self, at):
+        self.armed = at
+        self.offset = clock_offset()
+        os.timerfd_settime(self.fd, flags=os.TFD_TIMER_ABSTIME | os.TFD_TIMER_CANCEL_ON_SET,
+                           initial=max(at, 1.0))
+
+    def on_timer(self, *_a):
+        why = 'recheck'
+        try:
+            os.read(self.fd, 8)
+            if self.alarms and due(self.alarms, time.time()):
+                why = 'time to start Clocks'
+        except BlockingIOError:
+            return True
+        except OSError as e:
+            if e.errno != errno.ECANCELED:
+                raise
+            if not clock_was_set(self.offset, clock_offset()):
+                self.arm(self.armed)    # a resume: the clock went on as before
+                return True
+            why = 'the clock was set'
+        self.check_zone(plan=False)
+        self.plan(why)
+        return True
+
+    def check_zone(self, plan=True):
+        z = zone_key()
+        if z == self.zone:
+            return
+        self.zone = z
+        if self.alarms:
+            # Clocks moves its alarms to the new zone when it reads them
+            self.start_clocks('a new time zone')
+        if plan:
+            self.plan('a new time zone')
+
+    def write(self, now):
+        try:
+            tmp = PLAN + '.new'
+            with open(tmp, 'w') as f:
+                json.dump(plan_json(self.alarms, now), f)
+            os.replace(tmp, PLAN)
+        except OSError as e:
+            say(f'{PLAN}: {e}')
+
+    def run(self):
+        for s in (signal.SIGTERM, signal.SIGINT):
+            signal_add(GLib.PRIORITY_HIGH, s, self.quit)
+        self.plan('start')
+        self.loop.run()
+        try:
+            os.unlink(PLAN)
+        except OSError:
+            pass
+        say('stopped')
+
+    def quit(self):
+        self.loop.quit()
+        return False
+
+
+def main():
+    if sys.argv[1:] == ['plan']:
+        try:
+            with open(PLAN) as f:
+                p = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f'no plan ({PLAN}: {e}): a13-alarm-wake does not run?')
+            return 1
+        print(f'Clocks is started {p["lead"]:.0f} s before each alarm')
+        for a in p['alarms']:
+            print(time.strftime('%a %d.%m %H:%M', time.localtime(a['at'])),
+                  f'until {time.strftime("%H:%M", time.localtime(a["until"]))}', a['name'])
+        return 0
+    Waker().run()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- The lock screen's background (the a13-phone@a13 extension, wallpaper.js;
+     Settings › Appearance › Lock screen binds these keys). The pictures are
+     .a13f files (one byte a pixel, grey): ours in /usr/share/a13-wallpaper/
+     (tools/a13-wallpaper-loops), the person's in ~/.local/share/a13-wallpaper/
+     (a13-wallpaper-import). Every change shows on the next paint; nothing
+     needs a restart. -->
+<schemalist gettext-domain="a13-phone">
+  <schema id="org.a13.phone.lock-screen" path="/org/a13/phone/lock-screen/">
+    <key name="background" type="s">
+      <choices>
+        <choice value="auto"/>
+        <choice value="none"/>
+        <choice value="still"/>
+        <choice value="moving"/>
+      </choices>
+      <default>'auto'</default>
+      <summary>What the lock screen shows</summary>
+      <description>"none": black, the least power. "still": the picture the key "still" names. "moving": the loop the key "moving" names (if its file is missing, the still). "auto" (until the person chooses): the person's own video, ~/.local/share/a13-wallpaper/frames.a13f, if it is there, otherwise the still. If the still's file is missing too, GNOME's own lock background shows.</description>
+    </key>
+    <key name="moving" type="s">
+      <default>'mist'</default>
+      <summary>The moving background</summary>
+      <description>"own": the person's video, ~/.local/share/a13-wallpaper/frames.a13f (a13-wallpaper-import writes it). Any other name (lower-case letters, digits, dashes): /usr/share/a13-wallpaper/NAME.a13f, ours: "mist", "ripples".</description>
+    </key>
+    <key name="still" type="s">
+      <default>'still'</default>
+      <summary>The still picture</summary>
+      <description>"own": the person's picture, ~/.local/share/a13-wallpaper/still.a13f (a13-wallpaper-import --still writes it). Any other name: /usr/share/a13-wallpaper/NAME.a13f, ours: "still".</description>
+    </key>
+    <key name="tone" type="s">
+      <choices>
+        <choice value="grey"/>
+        <choice value="warm"/>
+        <choice value="cool"/>
+        <choice value="accent"/>
+      </choices>
+      <default>'grey'</default>
+      <summary>The background's tone</summary>
+      <description>The grey picture is tinted while it is drawn (no extra memory): "grey" as it is, "warm", "cool", or "accent", GNOME's accent colour (org.gnome.desktop.interface accent-color).</description>
+    </key>
+    <key name="dimming" type="d">
+      <range min="0.0" max="0.9"/>
+      <default>0.4</default>
+      <summary>How much darker the background is drawn</summary>
+      <description>0 as bright as the file, 0.4 (the default) at 60 % so the clock and the notifications read well. The top and the bottom edge are darkened a little more in any case.</description>
+    </key>
+    <key name="still-below" type="i">
+      <range min="0" max="100"/>
+      <default>15</default>
+      <summary>Battery level under which nothing moves</summary>
+      <description>Below this many percent, off the charger, the moving background stands still (its first frame) and its other frames are not read; in Power Saver too. 0: only Power Saver.</description>
+    </key>
+  </schema>
+</schemalist>

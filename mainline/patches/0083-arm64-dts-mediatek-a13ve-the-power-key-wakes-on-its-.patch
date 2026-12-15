@@ -1,0 +1,37 @@
+From 32cafabde6d5cc5b1273fa6d060e64d0b978fb17 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:39 +0000
+Subject: [PATCH 83/84] arm64: dts: mediatek: a13ve: the power key wakes on its
+ press
+
+The power key has a release interrupt of its own; the phone wakes on its
+press only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index c09c338cd..128fc9cf4 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -22,6 +22,7 @@
+ /dts-v1/;
+ #include "mt6768.dtsi"
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/input.h>
+ 
+ / {
+@@ -666,6 +667,7 @@ keys {
+ 			power {
+ 				linux,keycodes = <KEY_POWER>;
+ 				wakeup-source;
++				wakeup-event-action = <EV_ACT_ASSERTED>;
+ 			};
+ 
+ 			home {
+-- 
+2.53.0
+

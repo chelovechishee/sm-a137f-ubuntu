@@ -1,0 +1,73 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SM-A137F mainline, stage 1: the eMMC and the USB network, nothing written.
+# Reports on the screen and in ramoops (/dev/kmsg); the eMMC is looked at
+# read-only (userdata mounted ro,noload: its journal is not replayed); the
+# USB port is an RNDIS network with this phone at 172.16.42.1 (DHCP for the
+# PC) and a shell from telnetd on that address only. It stays up: restart
+# from that shell (reboot -f boots Samsung's kernel again).
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /tmp /var/run && mount -t devpts devpts /dev/pts
+exec >/dev/kmsg 2>&1
+
+say() { echo "A13: $*"; }
+say "=== mainline stage 1: $(uname -r) ==="
+say "cpus online: $(cat /sys/devices/system/cpu/online), $(grep MemTotal /proc/meminfo)"
+
+# the eMMC
+n=0
+while [ ! -e /sys/class/block/mmcblk0 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+say "mmcblk0: $(cat /sys/class/block/mmcblk0/size 2>/dev/null) sectors, $(ls -d /sys/class/block/mmcblk0p* 2>/dev/null | wc -l) partitions"
+mkdir -p /dev/block/by-name
+for d in /sys/class/block/mmcblk0p*; do
+	name=$(sed -n 's/^PARTNAME=//p' "$d/uevent")
+	[ -n "$name" ] && ln -sf "/dev/${d##*/}" "/dev/block/by-name/$name"
+done
+mkdir -p /mnt
+if mount -t ext4 -o ro,noload /dev/block/by-name/userdata /mnt 2>/tmp/mount.err; then
+	say "userdata ro: $(sed -n 's/^PRETTY_NAME=//p' /mnt/etc/os-release)"
+	umount /mnt
+else
+	say "userdata: mount failed: $(cat /tmp/mount.err)"
+fi
+
+# the USB network, as Samsung's kernel has it (scripts on the PC unchanged)
+CFS=/sys/kernel/config
+mount -t configfs configfs $CFS
+G=$CFS/usb_gadget/g1
+mkdir -p $G/strings/0x409 $G/functions/rndis.usb0 $G/functions/acm.gs0 $G/configs/c.1/strings/0x409
+echo 0x1d6b > $G/idVendor
+echo 0x0104 > $G/idProduct
+echo "Samsung" > $G/strings/0x409/manufacturer
+echo "Galaxy A13 (mainline)" > $G/strings/0x409/product
+echo "RNDIS + ACM" > $G/configs/c.1/strings/0x409/configuration
+echo 02:00:00:a1:37:01 > $G/functions/rndis.usb0/dev_addr
+echo 02:00:00:a1:37:10 > $G/functions/rndis.usb0/host_addr
+ln -s $G/functions/rndis.usb0 $G/configs/c.1/
+ln -s $G/functions/acm.gs0 $G/configs/c.1/
+UDC=$(ls /sys/class/udc | head -n1)
+say "udc: ${UDC:-none}"
+if [ -n "$UDC" ] && echo "$UDC" > $G/UDC; then
+	IF=$(cat $G/functions/rndis.usb0/ifname)
+	ip link set lo up
+	ip link set "$IF" up
+	ip addr add 172.16.42.1/24 dev "$IF"
+	printf 'start 172.16.42.100\nend 172.16.42.120\ninterface %s\nmax_leases 4\nlease_file /tmp/udhcpd.leases\n' "$IF" > /tmp/udhcpd.conf
+	touch /tmp/udhcpd.leases
+	udhcpd /tmp/udhcpd.conf
+	telnetd -b 172.16.42.1 -l /bin/sh
+	setsid sh -c 'exec getty -n -l /bin/sh 115200 ttyGS0' &
+	say "USB $UDC, $IF 172.16.42.1: telnet ready"
+else
+	say "USB: no gadget"
+fi
+say "=== stage 1 up ==="
+# what the PC made of the USB device, now and then
+for t in 5 30 120; do
+	sleep $t
+	say "udc ${UDC:-none} state: $(cat /sys/class/udc/$UDC/state 2>/dev/null)"
+done
+while :; do sleep 3600; done

@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# One person uses this phone: the account made at the first boot
+# (gnome-initial-setup) logs in by itself and unlocks the screen without
+# a password (nopasswdlogin, image/build-rootfs.sh: GDM's PAM service lets
+# its members through; sudo, polkit, ssh and the console keep the
+# password). Run before GDM (a13-autologin.service), from the boot after
+# the account was made. Once the automatic login is set, here or in
+# Settings (Users), this leaves it alone; with more than one account it
+# does nothing.
+set -eu
+CONF=/etc/gdm3/custom.conf
+grep -q '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=' "$CONF" && exit 0
+users=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }')
+[ "$(printf '%s\n' "$users" | grep -c .)" = 1 ] || exit 0
+u=$users
+gpasswd -a "$u" nopasswdlogin >/dev/null
+grep -q '^\[daemon\]' "$CONF" || printf '\n[daemon]\n' >> "$CONF"
+sed -i "/^\[daemon\]/a # SM-A137F: one person uses this phone, straight to the desktop\nAutomaticLoginEnable=true\nAutomaticLogin=$u" "$CONF"
+echo "automatic login: $u"

@@ -1,0 +1,69 @@
+From 5132535483fffaffe4cf0b22af6d4e09e687cea7 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 15:22:13 +0000
+Subject: [PATCH 142/151] dt-bindings: soc: mediatek: mt6768-connsys: the GNSS
+ receiver
+
+The GNSS receiver is a core of CONNSYS too, its radio on the A-die: like
+the Bluetooth controller it has no bus of its own, its stream passes over
+BTIF on an STP channel of its own. A child node for it, with the enable of
+the board's LNA on the GNSS antenna (a GPIO, high while the receiver is
+on).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../soc/mediatek/mediatek,mt6768-connsys.yaml | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-connsys.yaml b/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-connsys.yaml
+index 446272045..31295323d 100644
+--- a/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-connsys.yaml
++++ b/Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6768-connsys.yaml
+@@ -113,6 +113,25 @@ properties:
+       - compatible
+     additionalProperties: false
+ 
++  gnss:
++    type: object
++    description:
++      The GNSS receiver's core in the block, with its radio on the A-die.
++      Like the Bluetooth controller it has no bus of its own: its stream
++      passes over BTIF, on another channel of STP, once the block's MCU has
++      turned it on.
++    properties:
++      compatible:
++        const: mediatek,mt6768-gnss
++      lna-enable-gpios:
++        maxItems: 1
++        description:
++          The enable of the board's low-noise amplifier on the GNSS antenna,
++          driven high while the receiver is on.
++    required:
++      - compatible
++    additionalProperties: false
++
+ required:
+   - compatible
+   - reg
+@@ -135,6 +154,7 @@ additionalProperties: false
+ examples:
+   - |
+     #include <dt-bindings/clock/mediatek,mt6768-clk.h>
++    #include <dt-bindings/gpio/gpio.h>
+     #include <dt-bindings/interrupt-controller/arm-gic.h>
+     #include <dt-bindings/interrupt-controller/irq.h>
+     #include <dt-bindings/power/mediatek,mt6768-power.h>
+@@ -173,5 +193,10 @@ examples:
+             bluetooth {
+                 compatible = "mediatek,mt6768-bluetooth";
+             };
++
++            gnss {
++                compatible = "mediatek,mt6768-gnss";
++                lna-enable-gpios = <&pio 166 GPIO_ACTIVE_HIGH>;
++            };
+         };
+     };
+-- 
+2.53.0
+

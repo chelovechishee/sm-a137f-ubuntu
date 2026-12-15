@@ -1,0 +1,49 @@
+From 83ddc3a84f735f418b0923db282fb026f748c08e Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:55:16 +0000
+Subject: [PATCH 87/90] soc: mediatek: pwrap: the MT6768's second interrupt set
+
+LK leaves the MT6768's wrapper with its second set of exceptions
+enabled (INT1_EN 0x17ff), but the driver handled only the first: its
+handler cleared INT_FLG and returned, and an INT1 flag stayed set and
+kept the level interrupt up. That happened on the A13 after one read of
+every PMIC address through regmap's debugfs (pwrap/registers):
+INT1_FLG bit 12 (raw 0x3000) latched and the handler ran some 700,000
+times a second on CPU0, logging "unexpected interrupt int=0x0", until
+INT1 was cleared by hand eight minutes later. The eMMC's interrupt on
+the same CPU starved, and services died of their watchdogs.
+
+Take the INT1 capability with LK's mask: the handler now logs and
+clears INT1 too, so a stray exception costs one interrupt.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-pmic-wrap.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+index 02f7070e6..7a3a16c7a 100644
+--- a/drivers/soc/mediatek/mtk-pmic-wrap.c
++++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
+@@ -2375,10 +2375,16 @@ static const struct pmic_wrapper_type pwrap_mt6768 = {
+ 	.type = PWRAP_MT6768,
+ 	.arb_en_all = 0xfbb7f,
+ 	.int_en_all = 0xfffffffe,
+-	.int1_en_all = 0,
++	/*
++	 * LK's: the wrapper's second set of exceptions is on, so the handler
++	 * must clear it too. Left set, a flag there (bit 12 after a read of
++	 * every PMIC address through regmap's debugfs) holds the level
++	 * interrupt up: some 700,000 a second on CPU0.
++	 */
++	.int1_en_all = 0x17ff,
+ 	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
+ 	.wdt_src = PWRAP_WDT_SRC_MASK_ALL,
+-	.caps = PWRAP_CAP_EINT_ACK,
++	.caps = PWRAP_CAP_EINT_ACK | PWRAP_CAP_INT1_EN,
+ 	.init_reg_clock = pwrap_common_init_reg_clock,
+ 	.init_soc_specific = NULL,
+ };
+-- 
+2.53.0
+

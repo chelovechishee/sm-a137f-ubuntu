@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.a13.Dictation
+Exec=/usr/libexec/a13-dictation
+SystemdService=a13-dictation.service

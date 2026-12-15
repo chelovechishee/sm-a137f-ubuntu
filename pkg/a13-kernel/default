@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-kernel: yes = installing or updating the package writes its boot
+# image to BOOT (a13-boot-image install); no = only staged in
+# /usr/lib/a13-kernel, written by hand.
+A13_KERNEL_FLASH=yes
+# yes = before BOOT is written, RECOVERY gets the last image of ours that
+# booted (the way back: Volume Up + Power with the cable in); the stock
+# recovery it held first is kept in /var/lib/a13-kernel/stock/recovery.img.
+# no = RECOVERY is never written by a13-boot-image.
+A13_KERNEL_RECOVERY=yes

@@ -1,0 +1,353 @@
+Description: the modes as words above the shutter; QR as a button of its own
+ Snapshot's photo/video/QR were three unlabelled icons at the row's far end.
+ Now «Фото» and «Видео» stand as words above the shutter (where a phone
+ camera has them), on a dark capsule that reads over any picture, the
+ chosen one lighter and bold; the QR mode is an icon button at the row's
+ end (tap again or tap a word to leave it). The words hide while a video
+ records (its running time stands there; no mode change mid-recording).
+ camera.rs keeps the words and the QR button in step with capture-mode (the
+ keyboard's p and r, the settings). The other layouts (wide windows) keep the
+ toggles where they were, the QR button next to them.
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+diff --git a/data/resources/style.css b/data/resources/style.css
+index 638e11c..125ec01 100644
+--- a/data/resources/style.css
++++ b/data/resources/style.css
+@@ -44,7 +44,7 @@ gallery {
+ }
+ 
+ .controlsframe {
+-  background: rgba(0, 0, 0, 0.45);
++  background: rgba(0, 0, 0, 0.55);
+ }
+ 
+ camera .controlsframe {
+@@ -61,7 +61,7 @@ camera:not(.mobile) .startcontrolsframe {
+ }
+ 
+ gallery headerbar {
+-  background: rgba(0, 0, 0, 0.45);
++  background: rgba(0, 0, 0, 0.55);
+ }
+ 
+ gallery .controlsframe {
+@@ -87,3 +87,36 @@ camera .recording-label {
+ camera.portrait .recording-label {
+   margin-bottom: 24px;
+ }
++
++/* a13: the mode words above the shutter (Photo, Video), on a dark capsule
++ * so they read over any picture; the chosen one lighter and bold */
++toggle-group.a13-modes {
++  background: rgba(0, 0, 0, 0.55);
++  border-radius: 999px;
++  padding: 3px;
++  box-shadow: none;
++}
++
++toggle-group.a13-modes > toggle {
++  color: rgba(255, 255, 255, 0.85);
++  font-weight: 600;
++  border-radius: 999px;
++  padding: 6px 18px;
++  min-width: 64px;
++  background: none;
++  box-shadow: none;
++}
++
++toggle-group.a13-modes > toggle:checked {
++  color: white;
++  font-weight: 800;
++  background: rgba(255, 255, 255, 0.24);
++}
++
++toggle-group.a13-modes > separator {
++  opacity: 0;
++}
++
++camera .a13-modes-row {
++  margin-bottom: 8px;
++}
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index accf906..b533ea3 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -150,36 +150,46 @@
+                               </object>
+                             </child>
+                             <child type="camera-mode-toggle">
++                              <!-- a13: the modes as words above the shutter, as
++                                   a phone camera has them; QR is a button of its own
++                                   (camera.rs keeps both in step with capture-mode) -->
+                               <object class="AdwToggleGroup" id="camera_mode_toggles">
+                                 <property name="orientation">vertical</property>
+                                 <property name="valign">center</property>
+-                                <property name="active" bind-source="Camera" bind-property="capture-mode" bind-flags="sync-create|bidirectional"/>
++                                <property name="halign">center</property>
++                                <property name="homogeneous">True</property>
+                                 <style>
+-                                  <class name="round" />
++                                  <class name="a13-modes" />
+                                 </style>
+                                 <child>
+                                   <object class="AdwToggle">
+                                     <property name="name">picture</property>
+-                                    <property name="icon-name">camera-photo-symbolic</property>
++                                    <property name="label" translatable="yes" context="camera mode">Photo</property>
+                                     <property name="tooltip" translatable="yes">Picture Mode</property>
+                                   </object>
+                                 </child>
+                                 <child>
+                                   <object class="AdwToggle">
+-                                    <property name="icon-name">camera-web-symbolic</property>
+-                                    <property name="tooltip" translatable="yes">Recording Mode</property>
+                                     <property name="name">video</property>
+-                                  </object>
+-                                </child>
+-                                <child>
+-                                  <object class="AdwToggle">
+-                                    <property name="icon-name">qr-code-symbolic</property>
+-                                    <property name="tooltip" translatable="yes">QR Code Scanning Mode</property>
+-                                    <property name="name">qr-code</property>
++                                    <property name="label" translatable="yes" context="camera mode">Video</property>
++                                    <property name="tooltip" translatable="yes">Recording Mode</property>
+                                   </object>
+                                 </child>
+                               </object>
+                             </child>
++                            <child type="qr-button">
++                              <object class="GtkToggleButton" id="qr_button">
++                                <property name="icon-name">qr-code-symbolic</property>
++                                <property name="valign">center</property>
++                                <property name="halign">center</property>
++                                <property name="tooltip-text" translatable="yes">QR Code Scanning Mode</property>
++                                <style>
++                                  <class name="circular" />
++                                  <class name="flat" />
++                                  <class name="a13-qr" />
++                                </style>
++                              </object>
++                            </child>
+                             <child>
+                               <object class="AdwLayout">
+                                 <property name="name">single_portrait_bp</property>
+@@ -242,6 +252,11 @@
+                                                 <property name="id">camera-mode-toggle</property>
+                                               </object>
+                                             </child>
++                                            <child>
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">qr-button</property>
++                                              </object>
++                                            </child>
+                                           </object>
+                                         </child>
+                                         <child type="center">
+@@ -302,8 +317,19 @@
+                                           </object>
+                                         </child>
+                                         <child type="center">
+-                                          <object class="AdwLayoutSlot">
+-                                            <property name="id">camera-mode-toggle</property>
++                                          <object class="GtkBox">
++                                            <property name="orientation">vertical</property>
++                                            <property name="spacing">6</property>
++                                            <child>
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">camera-mode-toggle</property>
++                                              </object>
++                                            </child>
++                                            <child>
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">qr-button</property>
++                                              </object>
++                                            </child>
+                                           </object>
+                                         </child>
+                                         <child type="end">
+@@ -389,29 +415,44 @@
+                                       </object>
+                                     </child>
+                                     <child>
+-                                      <object class="GtkCenterBox">
+-                                        <property name="orientation">horizontal</property>
++                                      <!-- a13: the mode words, then the row of buttons -->
++                                      <object class="GtkBox">
++                                        <property name="orientation">vertical</property>
+                                         <property name="valign">end</property>
+-                                        <property name="hexpand">True</property>
+                                         <property name="vexpand">True</property>
+-                                        <style>
+-                                          <class name="cameracontrols" />
+-                                          <class name="controlsframe" />
+-                                          <class name="bottom" />
+-                                        </style>
+-                                        <child type="start">
+-                                          <object class="AdwLayoutSlot">
+-                                            <property name="id">countdown-button</property>
+-                                          </object>
+-                                        </child>
+-                                        <child type="center">
++                                        <child>
+                                           <object class="AdwLayoutSlot">
+-                                            <property name="id">camera-controls</property>
++                                            <property name="id">camera-mode-toggle</property>
++                                            <property name="halign">center</property>
++                                            <style>
++                                              <class name="a13-modes-row" />
++                                            </style>
+                                           </object>
+                                         </child>
+-                                        <child type="end">
+-                                          <object class="AdwLayoutSlot">
+-                                            <property name="id">camera-mode-toggle</property>
++                                        <child>
++                                          <object class="GtkCenterBox">
++                                            <property name="orientation">horizontal</property>
++                                            <property name="hexpand">True</property>
++                                            <style>
++                                              <class name="cameracontrols" />
++                                              <class name="controlsframe" />
++                                              <class name="bottom" />
++                                            </style>
++                                            <child type="start">
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">countdown-button</property>
++                                              </object>
++                                            </child>
++                                            <child type="center">
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">camera-controls</property>
++                                              </object>
++                                            </child>
++                                            <child type="end">
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">qr-button</property>
++                                              </object>
++                                            </child>
+                                           </object>
+                                         </child>
+                                       </object>
+@@ -453,8 +494,19 @@
+                                           </object>
+                                         </child>
+                                         <child type="center">
+-                                          <object class="AdwLayoutSlot">
+-                                            <property name="id">camera-mode-toggle</property>
++                                          <object class="GtkBox">
++                                            <property name="orientation">horizontal</property>
++                                            <property name="spacing">6</property>
++                                            <child>
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">camera-mode-toggle</property>
++                                              </object>
++                                            </child>
++                                            <child>
++                                              <object class="AdwLayoutSlot">
++                                                <property name="id">qr-button</property>
++                                              </object>
++                                            </child>
+                                           </object>
+                                         </child>
+                                         <child type="end">
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index ef34d50..fbff524 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -11,6 +11,7 @@ use gtk::{gio, glib};
+ 
+ use super::CameraControls;
+ use crate::enums::ControlsLayout;
++use crate::CaptureMode;
+ use crate::{config, utils};
+ 
+ mod imp {
+@@ -65,6 +66,11 @@ mod imp {
+         #[template_child]
+         pub camera_controls: TemplateChild<crate::CameraControls>,
+ 
++        #[template_child]
++        pub camera_mode_toggles: TemplateChild<adw::ToggleGroup>,
++        #[template_child]
++        pub qr_button: TemplateChild<gtk::ToggleButton>,
++
+         #[template_child]
+         pub bottom_sheet: TemplateChild<adw::BottomSheet>,
+         #[template_child]
+@@ -103,6 +109,7 @@ mod imp {
+                 };
+                 self.obj()
+                     .set_detect_codes(matches!(capture_mode, CaptureMode::QrDetection));
++                self.obj().sync_mode_widgets();
+ 
+                 self.obj().notify_capture_mode();
+             }
+@@ -203,6 +210,29 @@ mod imp {
+ 
+             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
+ 
++            // a13: the words (Photo, Video) and the QR button set the mode
++            self.camera_mode_toggles.connect_active_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |toggles| match toggles.active() {
++                    0 => obj.set_capture_mode(CaptureMode::Picture),
++                    1 => obj.set_capture_mode(CaptureMode::Video),
++                    _ => (),
++                }
++            ));
++            self.qr_button.connect_toggled(glib::clone!(
++                #[weak]
++                obj,
++                move |button| {
++                    if button.is_active() {
++                        obj.set_capture_mode(CaptureMode::QrDetection);
++                    } else if matches!(obj.capture_mode(), CaptureMode::QrDetection) {
++                        obj.set_capture_mode(CaptureMode::Picture);
++                    }
++                }
++            ));
++            obj.sync_mode_widgets();
++
+             obj.update_state();
+ 
+             self.viewfinder.connect_is_recording_notify(glib::clone!(
+@@ -211,6 +241,11 @@ mod imp {
+                 move |viewfinder| {
+                     let window = viewfinder.root().and_downcast::<crate::Window>().unwrap();
+ 
++                    // a13: no mode change while a video records (the words
++                    // stand where its running time is shown)
++                    obj.imp().camera_mode_toggles.set_visible(!viewfinder.is_recording());
++                    obj.imp().qr_button.set_sensitive(!viewfinder.is_recording());
++
+                     if viewfinder.is_recording() {
+                         obj.set_shutter_mode(crate::ShutterMode::Recording);
+                         window.inhibit("Recording Video");
+@@ -498,6 +533,23 @@ impl Camera {
+         self.imp().camera_controls.set_shutter_mode(shutter_mode);
+     }
+ 
++    fn sync_mode_widgets(&self) {
++        let imp = self.imp();
++        let mode = self.capture_mode();
++        let active = match mode {
++            CaptureMode::Picture => 0,
++            CaptureMode::Video => 1,
++            CaptureMode::QrDetection => gtk::INVALID_LIST_POSITION,
++        };
++        if imp.camera_mode_toggles.active() != active {
++            imp.camera_mode_toggles.set_active(active);
++        }
++        let is_qr = matches!(mode, CaptureMode::QrDetection);
++        if imp.qr_button.is_active() != is_qr {
++            imp.qr_button.set_active(is_qr);
++        }
++    }
++
+     fn set_detect_codes(&self, detect_codes: bool) {
+         let imp = self.imp();
+ 

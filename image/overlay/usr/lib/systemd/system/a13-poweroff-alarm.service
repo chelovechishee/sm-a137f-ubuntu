@@ -1,0 +1,8 @@
+# Keeps a copy of a13-alarm-wake's plan in /run/a13-poweroff-alarm (see
+# /usr/sbin/a13-poweroff-alarm); started by a13-poweroff-alarm.path.
+[Unit]
+Description=Clocks' alarms power the phone on: copy their plan
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-poweroff-alarm save

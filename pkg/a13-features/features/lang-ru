@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-lang-ru
+Recommends: a13-words-ru
+Suggests: libreoffice-l10n-ru
+X-A13-RAM: 0
+X-A13-Background: no
+X-A13-Estimate: 15 60
+Description: Russian language (optional feature)
+ The phone in Russian: Ubuntu's and GNOME's translations, this phone's own
+ texts, the spelling dictionary and the keyboard's word suggestions
+ (a13-words-ru).

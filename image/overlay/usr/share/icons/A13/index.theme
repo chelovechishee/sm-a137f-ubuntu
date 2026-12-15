@@ -1,0 +1,50 @@
+# A13 port: the phone's icons (the owner, 12-12): the apps' round icons of
+# Numix Circle (numix-icon-theme-circle, image/packages.txt) and the
+# one-colour (symbolic) icons of GNOME's Adwaita, those of the top bar
+# (Wi-Fi, signal, battery) and of the apps' buttons: symbolic/ links to
+# Adwaita's, found here first. Not Adwaita's places, devices and mimetypes:
+# GTK looks for every name of an icon in a theme before the next one, so
+# their folder-symbolic and the like came before Numix's coloured folder,
+# drive and file icons (grey folders in Files and the file chooser).
+# 90-a13.gschema.override chooses it.
+[Icon Theme]
+Name=A13
+Comment=Numix Circle with the symbolic icons of Adwaita
+Inherits=Numix-Circle,Numix,Adwaita,hicolor
+Directories=symbolic/actions,symbolic/categories,symbolic/emotes,symbolic/legacy,symbolic/status,symbolic/ui
+
+[symbolic/actions]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable
+
+[symbolic/categories]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable
+
+[symbolic/emotes]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable
+
+[symbolic/legacy]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable
+
+[symbolic/status]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable
+
+[symbolic/ui]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable

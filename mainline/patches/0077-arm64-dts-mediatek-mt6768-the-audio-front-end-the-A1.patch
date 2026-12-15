@@ -1,0 +1,234 @@
+From 7d7b750201822a3a6ecdcced7d7a6da9036df291 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 77/84] arm64: dts: mediatek: mt6768: the audio front end; the
+ A13's sound
+
+The audsys block: its clock gates and the audio front end inside it,
+always powered (there is no audio power domain). On the A13 the MT6358's
+codec, the AW88230 loudspeaker amplifier on I2C6 (at 100 kHz: at 400 kHz
+its registers read back shifted by a bit, the cause not found yet), the
+MTKAIF and I2S pins as Samsung's kernel sets them, and the sound card.
+The amplifier's tuning file is Samsung's, from the vendor partition (not
+in the tree).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/mt6768.dts
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/mt6769t-a13ve_common.dtsi
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 98 ++++++++++++++++++-
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 61 ++++++++++++
+ 2 files changed, 158 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index aa715ab0c..555f56c5e 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -16,7 +16,7 @@
+  *
+  * Stage 0: the cores, the memory, the framebuffer. Stage 1: the clocks,
+  * the eMMC (at High Speed for now), the USB device port. Stage 2: the
+- * pins, the PMIC (MT6358) and the keys, the touchscreen.
++ * pins, the PMIC (MT6358) and the keys, the touchscreen. Stage 3: sound.
+  */
+ 
+ /dts-v1/;
+@@ -147,6 +147,31 @@ vemc: regulator-vemc {
+ 		regulator-always-on;
+ 	};
+ 
++	/*
++	 * Sound: the MT6358 codec (earpiece, headset, microphones) over the
++	 * ADDA interface, the loudspeaker on an AW88230 amplifier on I2S1
++	 */
++	sound: sound {
++		compatible = "mediatek,mt6768-mt6358-sound";
++		model = "SM-A137F";
++		mediatek,platform = <&afe>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&aud_pins>;
++		audio-routing =
++			"Speaker", "Speaker OUT",
++			"Earpiece", "Receiver",
++			"Headphones", "Headphone L",
++			"Headphones", "Headphone R",
++			"AIN0", "Main Mic",
++			"AIN1", "Headset Mic",
++			"AIN2", "Sub Mic",
++			"SGEN DL", "Sine Generator";
++
++		speaker-codecs {
++			sound-dai = <&speaker_amp>;
++		};
++	};
++
+ 	reserved-memory {
+ 		#address-cells = <2>;
+ 		#size-cells = <2>;
+@@ -309,6 +334,37 @@ fuel_gauge: fuel-gauge@71 {
+ 	};
+ };
+ 
++/* the loudspeaker's amplifier */
++&i2c6 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c6_pins>;
++	/*
++	 * 100 kHz for now: at 400 kHz the amplifier's registers read back
++	 * with bits shifted by one (a slow clock edge?). TODO: the pins'
++	 * pull-up strength (RSEL, which Samsung's I2C driver sets) or the
++	 * controller's timing
++	 */
++	clock-frequency = <100000>;
++	status = "okay";
++
++	speaker_amp: audio-codec@34 {
++		compatible = "awinic,aw88230";
++		reg = <0x34>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <0>;
++		sound-name-prefix = "Speaker";
++		/*
++		 * Samsung's tuning, from the vendor partition (vendor/firmware):
++		 * not in this repository; the chip's defaults without it
++		 */
++		firmware-name = "aw882xx_pid_2055b_acf.bin";
++	};
++};
++
++&afe {
++	status = "okay";
++};
++
+ &keypad {
+ 	keypad,num-rows = <1>;
+ 	keypad,num-columns = <2>;
+@@ -327,6 +383,11 @@ pmic: pmic {
+ 		/* it powers the phone off (its power hold bit) */
+ 		system-power-controller;
+ 
++		/* its audio codec; VAUD28, its supply, is on from LK */
++		audio-codec {
++			compatible = "mediatek,mt6358-sound";
++		};
++
+ 		/* LK and Samsung's kernel count its years from 1968 */
+ 		rtc {
+ 			compatible = "mediatek,mt6358-rtc";
+@@ -444,6 +505,41 @@ pins-bus {
+ 		};
+ 	};
+ 
++	i2c6_pins: i2c6-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO89__FUNC_SCL6>,
++				 <PINMUX_GPIO90__FUNC_SDA6>;
++			bias-pull-up;
++		};
++	};
++
++	/*
++	 * The MTKAIF to the MT6358 (clock, sync and two data lines each
++	 * way), and I2S1 to the amplifier with I2S2's data input (its
++	 * feedback), as Samsung's kernel sets them
++	 */
++	aud_pins: audio-pins {
++		pins-mtkaif {
++			pinmux = <PINMUX_GPIO136__FUNC_AUD_CLK_MOSI>,
++				 <PINMUX_GPIO137__FUNC_AUD_SYNC_MOSI>,
++				 <PINMUX_GPIO138__FUNC_AUD_DAT_MOSI0>,
++				 <PINMUX_GPIO139__FUNC_AUD_DAT_MOSI1>,
++				 <PINMUX_GPIO140__FUNC_AUD_CLK_MISO>,
++				 <PINMUX_GPIO141__FUNC_AUD_SYNC_MISO>,
++				 <PINMUX_GPIO142__FUNC_AUD_DAT_MISO0>,
++				 <PINMUX_GPIO143__FUNC_AUD_DAT_MISO1>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++
++		pins-i2s {
++			pinmux = <PINMUX_GPIO36__FUNC_I2S1_BCK>,
++				 <PINMUX_GPIO37__FUNC_I2S1_LRCK>,
++				 <PINMUX_GPIO38__FUNC_I2S1_DO>,
++				 <PINMUX_GPIO40__FUNC_I2S2_DI>;
++		};
++	};
++
+ 	spi4_pins: spi4-pins {
+ 		pins-spi {
+ 			pinmux = <PINMUX_GPIO17__FUNC_SPI4_MI>,
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index a04d69e5a..b7af34bb4 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -521,6 +521,67 @@ spi4: spi@11014000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * The audio subsystem: its clock gates in the first registers,
++		 * the audio front end (the MT8183's kind) in the same block.
++		 * It is always powered: there is no audio power domain.
++		 */
++		audsys: clock-controller@11220000 {
++			compatible = "mediatek,mt6768-audsys", "syscon";
++			reg = <0 0x11220000 0 0x1000>;
++			#clock-cells = <1>;
++
++			afe: audio-controller {
++				compatible = "mediatek,mt6768-audio";
++				interrupts = <GIC_SPI 169 IRQ_TYPE_LEVEL_LOW>;
++				clocks = <&audsys CLK_AUD_AFE>,
++					 <&audsys CLK_AUD_DAC>,
++					 <&audsys CLK_AUD_DAC_PREDIS>,
++					 <&audsys CLK_AUD_ADC>,
++					 <&audsys CLK_AUD_22M>,
++					 <&audsys CLK_AUD_24M>,
++					 <&audsys CLK_AUD_APLL_TUNER>,
++					 <&audsys CLK_AUD_I2S1_BCLK>,
++					 <&audsys CLK_AUD_I2S2_BCLK>,
++					 <&audsys CLK_AUD_I2S3_BCLK>,
++					 <&audsys CLK_AUD_I2S4_BCLK>,
++					 <&audsys CLK_AUD_TML>,
++					 <&infracfg_ao CLK_IFR_AUDIO>,
++					 <&infracfg_ao CLK_IFR_AUDIO_26M_BCLK>,
++					 <&topckgen CLK_TOP_AUDIO_SEL>,
++					 <&topckgen CLK_TOP_AUD_INTBUS_SEL>,
++					 <&topckgen CLK_TOP_SYSPLL1_D4>,
++					 <&topckgen CLK_TOP_AUD_1_SEL>,
++					 <&topckgen CLK_TOP_APLL1>,
++					 <&topckgen CLK_TOP_AUD_ENGEN1_SEL>,
++					 <&topckgen CLK_TOP_APLL1_D8>,
++					 <&clk26m>;
++				clock-names = "aud_afe_clk",
++					      "aud_dac_clk",
++					      "aud_dac_predis_clk",
++					      "aud_adc_clk",
++					      "aud_apll22m_clk",
++					      "aud_apll24m_clk",
++					      "aud_apll1_tuner_clk",
++					      "aud_i2s1_bclk_sw",
++					      "aud_i2s2_bclk_sw",
++					      "aud_i2s3_bclk_sw",
++					      "aud_i2s4_bclk_sw",
++					      "aud_tml_clk",
++					      "aud_infra_clk",
++					      "mtkaif_26m_clk",
++					      "top_mux_audio",
++					      "top_mux_aud_intbus",
++					      "top_syspll_d2_d4",
++					      "top_mux_aud_1",
++					      "top_apll1_ck",
++					      "top_mux_aud_eng1",
++					      "top_apll1_d8",
++					      "top_clk26m_clk";
++				status = "disabled";
++			};
++		};
++
+ 		mmc0: mmc@11230000 {
+ 			compatible = "mediatek,mt6768-mmc", "mediatek,mt8183-mmc";
+ 			reg = <0 0x11230000 0 0x10000>,
+-- 
+2.53.0
+

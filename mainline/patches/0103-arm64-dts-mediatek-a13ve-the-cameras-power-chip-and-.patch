@@ -1,0 +1,242 @@
+From e7647d0c5e42cd533ff588814ae02cae527e1655 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 13:33:30 +0000
+Subject: [PATCH 103/131] arm64: dts: mediatek: a13ve: the cameras' power chip
+ and two sensors
+
+The cameras' supplies come from Samsung's S2MPB03 on a bit-banged bus
+(GPIO79 SCL, GPIO80 SDA, address 0x56), as in Samsung's DT: LDO3 is the
+I/O supply of all five cameras, LDO2 and LDO5 the front camera's core
+and analog supplies, LDO1 and LDO6 the main camera's, at the voltages
+of Samsung's camera power table.
+
+The front camera, an S5K4HAYX, sits on I2C8 (GPIO24 SCL8, GPIO22 SDA8,
+400 kHz) at 0x2d, with MCLK3 (GPIO111) from camtg3_sel at 26 MHz and
+reset on GPIO107. The rear main camera, an S5KJN1, sits on I2C4
+(GPIO105 SCL4, GPIO106 SDA4, 1 MHz) at 0x2d, with MCLK0 (GPIO99) from
+camtg_sel at the 24 MHz its driver needs (usb20_192m / 8) and reset on
+GPIO102; its CSI-2 endpoint is described without a receiver yet. Both
+are mounted as Samsung's table says: the front one at 270 degrees, the
+main one at 90. The buses keep the SoC's numbers; the bit-banged one is
+bus 9.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/mt6769t-a13ve_camera_00.dtsi
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/mt6768/camera_project/aav_v13ve/camera_hw/imgsensor_cfg_table.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 169 ++++++++++++++++++
+ 1 file changed, 169 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 361cc32dc..66792fb07 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -37,8 +37,11 @@ aliases {
+ 		i2c0 = &i2c0;
+ 		i2c2 = &i2c2;
+ 		i2c3 = &i2c3;
++		i2c4 = &i2c4;
+ 		i2c6 = &i2c6;
+ 		i2c7 = &i2c7;
++		i2c8 = &i2c8;
++		i2c9 = &cam_pmic_i2c;
+ 	};
+ 
+ 	/*
+@@ -382,6 +385,61 @@ accelerometer@0 {
+ 		};
+ 	};
+ 
++	/*
++	 * The cameras' power chip, Samsung's S2MPB03, on GPIO79 (SCL) and
++	 * GPIO80 (SDA), bit-banged as in Samsung's DT; the bus has its own
++	 * pull-ups. LDO3 is the I/O supply of all five cameras; the front
++	 * camera has LDO2 and LDO5, the main one LDO1 and LDO6 (Samsung's
++	 * voltages, from its camera power table).
++	 */
++	cam_pmic_i2c: i2c-cam-pmic {
++		compatible = "i2c-gpio";
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_pmic_i2c_pins>;
++		sda-gpios = <&pio 80 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 79 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cam_pmic: pmic@56 {
++			compatible = "samsung,s2mpb03";
++			reg = <0x56>;
++
++			regulators {
++				cam_main_dvdd: ldo1 {
++					regulator-name = "cam_main_dvdd";
++					regulator-min-microvolt = <1050000>;
++					regulator-max-microvolt = <1050000>;
++				};
++
++				cam_front_dvdd: ldo2 {
++					regulator-name = "cam_front_dvdd";
++					regulator-min-microvolt = <1200000>;
++					regulator-max-microvolt = <1200000>;
++				};
++
++				cam_dovdd: ldo3 {
++					regulator-name = "cam_dovdd";
++					regulator-min-microvolt = <1800000>;
++					regulator-max-microvolt = <1800000>;
++				};
++
++				cam_front_avdd: ldo5 {
++					regulator-name = "cam_front_avdd";
++					regulator-min-microvolt = <2800000>;
++					regulator-max-microvolt = <2800000>;
++				};
++
++				cam_main_avdd: ldo6 {
++					regulator-name = "cam_main_avdd";
++					regulator-min-microvolt = <2800000>;
++					regulator-max-microvolt = <2800000>;
++				};
++			};
++		};
++	};
++
+ 	/*
+ 	 * The vibrator: a coin DC motor on the PMIC's VIBR LDO, on while it
+ 	 * runs. The effect's magnitude picks the voltage from 2.0 V up to
+@@ -654,6 +712,42 @@ fuel_gauge: fuel-gauge@71 {
+ };
+ 
+ /* the loudspeaker's amplifier */
++/*
++ * The rear main camera, Samsung's S5KJN1 (50 MP), on I2C4 at 1 MHz: its
++ * clock is MCLK0 (GPIO99) from camtg_sel, at the 24 MHz the driver needs
++ * (Samsung runs it at 26), reset GPIO102. Its CSI-2 link goes to CSI2,
++ * not described yet. Its focus motor (I2C1, VLDO28) is left out.
++ */
++&i2c4 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c4_pins>;
++	clock-frequency = <1000000>;
++	status = "okay";
++
++	camera@2d {
++		compatible = "samsung,s5kjn1";
++		reg = <0x2d>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_main_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
++		reset-gpios = <&pio 102 GPIO_ACTIVE_LOW>;
++		vdda-supply = <&cam_main_avdd>;
++		vddd-supply = <&cam_main_dvdd>;
++		vddio-supply = <&cam_dovdd>;
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			cam_main_out: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <700000000>;
++			};
++		};
++	};
++};
++
+ &i2c6 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&i2c6_pins>;
+@@ -702,6 +796,35 @@ magnetometer@c {
+ 	};
+ };
+ 
++/*
++ * The cameras' own bus: the front camera, the ultrawide, depth and macro
++ * cameras (the last three not described yet), at 400 kHz as in Samsung's
++ * DT. The front camera, Samsung's S5K4HAYX (8 MP), takes MCLK3 (GPIO111)
++ * from camtg3_sel at 26 MHz, as Samsung runs it, reset GPIO107.
++ */
++&i2c8 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c8_pins>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	camera@2d {
++		compatible = "samsung,s5k4hayx";
++		reg = <0x2d>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_front_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clock-parents = <&clk26m>;
++		reset-gpios = <&pio 107 GPIO_ACTIVE_LOW>;
++		avdd-supply = <&cam_front_avdd>;
++		dvdd-supply = <&cam_front_dvdd>;
++		dovdd-supply = <&cam_dovdd>;
++		orientation = <0>;
++		rotation = <270>;
++	};
++};
++
+ &afe {
+ 	status = "okay";
+ };
+@@ -1022,6 +1145,52 @@ pins-bus {
+ 		};
+ 	};
+ 
++	i2c4_pins: i2c4-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO105__FUNC_SCL4>,
++				 <PINMUX_GPIO106__FUNC_SDA4>;
++			bias-pull-up;
++		};
++	};
++
++	i2c8_pins: i2c8-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO24__FUNC_SCL8>,
++				 <PINMUX_GPIO22__FUNC_SDA8>;
++			bias-pull-up;
++		};
++	};
++
++	cam_pmic_i2c_pins: cam-pmic-i2c-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO79__FUNC_GPIO79>,
++				 <PINMUX_GPIO80__FUNC_GPIO80>;
++			bias-disable;
++		};
++	};
++
++	cam_front_pins: cam-front-pins {
++		pins-mclk {
++			pinmux = <PINMUX_GPIO111__FUNC_CMMCLK3>;
++		};
++
++		pins-reset {
++			pinmux = <PINMUX_GPIO107__FUNC_GPIO107>;
++			output-low;
++		};
++	};
++
++	cam_main_pins: cam-main-pins {
++		pins-mclk {
++			pinmux = <PINMUX_GPIO99__FUNC_CMMCLK0>;
++		};
++
++		pins-reset {
++			pinmux = <PINMUX_GPIO102__FUNC_GPIO102>;
++			output-low;
++		};
++	};
++
+ 	/*
+ 	 * The MTKAIF to the MT6358 (clock, sync and two data lines each
+ 	 * way), and I2S1 to the amplifier with I2S2's data input (its
+-- 
+2.53.0
+

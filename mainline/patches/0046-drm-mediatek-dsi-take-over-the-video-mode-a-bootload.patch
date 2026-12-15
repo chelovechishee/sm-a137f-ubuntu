@@ -1,0 +1,126 @@
+From 90315df192e1753855fdf11510c19953bb0e4501 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:35 +0000
+Subject: [PATCH 46/84] drm/mediatek: dsi: take over the video mode a
+ bootloader left running
+
+The MT6768's LK leaves the DSI sending video. Power-on reset the engine
+and went on in command mode, which the engine's reset does not restore:
+the panel's setup commands then waited for the end of a frame that never
+came. Stop the video first and wait for the frame's end, while the
+bootloader's shadow register setup is still in force. At power-off, wait
+for the end of a frame only while video runs.
+
+The interrupt is requested before the host is registered: registering it
+can bring the panel and the whole display up at once, setup commands
+included, and those wait for the interrupt. A failed component_add() (a
+deferral) is reported through dev_err_probe(), not through a DRM device
+that does not exist yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/mediatek/mtk_dsi.c | 56 +++++++++++++++++++++++-------
+ 1 file changed, 43 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 796113933..989e732ac 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -732,6 +732,30 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 
+ 	mtk_dsi_enable(dsi);
+ 
++	/*
++	 * A bootloader may leave the DSI sending video: stop it and start in
++	 * command mode, which the engine's reset does not restore. A command
++	 * would otherwise wait for the end of a frame that never comes. This
++	 * comes first, while its own shadow register setup is still in force.
++	 */
++	if (readl(dsi->regs + DSI_MODE_CTRL) & MODE) {
++		u32 sta;
++
++		/* the video controller stops at the end of its frame */
++		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
++		mtk_dsi_stop(dsi);
++		mtk_dsi_set_cmd_mode(dsi);
++		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, sta,
++				       sta & VM_DONE_INT_FLAG, 100, 100000))
++			dev_warn(dev, "video left running: %08x\n", sta);
++		else
++			dev_info(dev, "video stopped at the end of a frame\n");
++		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
++	} else {
++		mtk_dsi_stop(dsi);
++		mtk_dsi_set_cmd_mode(dsi);
++	}
++
+ 	if (dsi->driver_data->has_shadow_ctl)
+ 		writel(FORCE_COMMIT | BYPASS_SHADOW,
+ 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+@@ -769,9 +793,14 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 	 * mtk_dsi_start() needs to be called in mtk_output_dsi_enable(),
+ 	 * after dsi is fully set.
+ 	 */
+-	mtk_dsi_stop(dsi);
+-
+-	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++	/* the end of a frame comes only while video runs */
++if (readl(dsi->regs + DSI_MODE_CTRL) & MODE) {
++		mtk_dsi_stop(dsi);
++		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++	} else {
++		mtk_dsi_stop(dsi);
++		mtk_dsi_set_cmd_mode(dsi);
++	}
+ 	mtk_dsi_reset_engine(dsi);
+ 	mtk_dsi_lane0_ulp_mode_enter(dsi);
+ 	mtk_dsi_clk_ulp_mode_enter(dsi);
+@@ -989,7 +1018,6 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ {
+ 	struct mtk_dsi *dsi = host_to_dsi(host);
+ 	struct device *dev = host->dev;
+-	struct drm_device *drm = dsi->bridge.dev;
+ 	int ret;
+ 
+ 	dsi->lanes = device->lanes;
+@@ -1011,9 +1039,8 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ 
+ 	ret = component_add(host->dev, &mtk_dsi_component_ops);
+ 	if (ret) {
+-		drm_err(drm, "failed to add dsi_host component: %d\n", ret);
+ 		drm_bridge_remove(&dsi->bridge);
+-		return ret;
++		return dev_err_probe(dev, ret, "failed to add dsi_host component\n");
+ 	}
+ 
+ 	return 0;
+@@ -1247,16 +1274,19 @@ static int mtk_dsi_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, dsi);
+ 
+-	ret = mipi_dsi_host_register(&dsi->host);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
+-
++	/*
++	 * The interrupt first: registering the host can bring the panel and
++	 * the whole display up at once, its setup commands included, and
++	 * those wait for the interrupt.
++	 */
+ 	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dsi_irq,
+ 			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), dsi);
+-	if (ret) {
+-		mipi_dsi_host_unregister(&dsi->host);
++	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "Failed to request DSI irq\n");
+-	}
++
++	ret = mipi_dsi_host_register(&dsi->host);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
+ 
+ 	dsi->bridge.of_node = dev->of_node;
+ 	dsi->bridge.type = DRM_MODE_CONNECTOR_DSI;
+-- 
+2.53.0
+

@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-wallpaper-loops: the lock screen's own backgrounds, made from numbers.
+
+    tools/a13-wallpaper-loops [--only NAME[,NAME]] [--png] OUTDIR
+
+writes into OUTDIR (the image: /usr/share/a13-wallpaper/):
+  mist.a13f     Mist / «Туман»: slow drifting soft light, a seamless 8 s loop
+  ripples.a13f  Ripples / «Рябь»: slow rings on dark water, a seamless 8 s loop
+  still.a13f    the still picture (the default lock screen): Mist's light,
+                one frame at the full 384 x 856
+With --png also NAME.png of the first frame (to look at them on the PC).
+
+Everything is computed here (sums of waves in numpy, a fixed seed): no
+photo, no clip, nothing of anyone else's; the same files every run. The
+loops are 192 x 428 (the screen's 9:20; soft pictures lose nothing when the
+GPU stretches them) at 15 fps: 9.9 MB each, against 39 MB at 384 px.
+Each wave turns a whole number of times in the loop's length, so the last
+frame leads into the first. The format is the one tools/a13-make-frames.sh
+describes (wallpaper.js reads it). Needs python3-numpy (the build machine).
+"""
+import argparse
+import os
+import struct
+import sys
+import zlib
+
+import numpy as np
+
+FPS = 15
+SECONDS = 8
+LOOP_W, LOOP_H = 192, 428
+STILL_W, STILL_H = 384, 856
+SEED = 0xA13
+
+
+def write_a13f(path, frames, fps):
+    """frames: uint8 array (count, height, width); written whole, then renamed"""
+    count, height, width = frames.shape
+    tmp = path + '.part'
+    with open(tmp, 'wb') as f:
+        f.write(struct.pack('<4sHHHHHHH14x', b'A13F', 1, 0, width, height, count, fps, 1))
+        f.write(np.ascontiguousarray(frames, dtype=np.uint8).tobytes())
+    os.replace(tmp, path)
+    print(f'{path}: {width}x{height}, {count} frames at {fps} fps, {os.path.getsize(path)} bytes')
+
+
+def write_png(path, grey):
+    """a grey PNG (8 bit), with zlib alone"""
+    h, w = grey.shape
+    raw = b''.join(b'\0' + grey[y].tobytes() for y in range(h))
+
+    def chunk(kind, data):
+        return (struct.pack('>I', len(data)) + kind + data
+                + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff))
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+    with open(path, 'wb') as f:
+        f.write(png)
+
+
+def grid(width, height):
+    """u, v in screen heights (v 0..1 down, u 0..width/height across)"""
+    v, u = np.mgrid[0:height, 0:width].astype(np.float64)
+    return (u + 0.5) / height, (v + 0.5) / height
+
+
+def dither(width, height):
+    """a fixed pattern of +-0.5 of a step against banding (not per frame:
+    that would shimmer)"""
+    rng = np.random.default_rng(SEED + 7)
+    return rng.random((height, width)) - 0.5
+
+
+def waves(rng, count, k_lo, k_hi):
+    """random plane waves: (kx, ky, phase, turns per loop, amplitude)"""
+    out = []
+    for _ in range(count):
+        k = rng.uniform(k_lo, k_hi)
+        a = rng.uniform(0, 2 * np.pi)
+        out.append((k * np.cos(a), k * np.sin(a), rng.uniform(0, 2 * np.pi),
+                    int(rng.choice([-1, 1])), 1.0 / k))
+    return out
+
+
+def wave_sum(ws, u, v, phase):
+    """phase: 2 pi t / T"""
+    f = np.zeros_like(u)
+    for kx, ky, p, m, amp in ws:
+        f += amp * np.sin(2 * np.pi * (kx * u + ky * v) + p + m * phase)
+    return f
+
+
+class Mist:
+    """soft light drifting: a sum of slow waves, its space bent by two more
+    such sums (a domain warp), pressed through tanh into soft clouds"""
+
+    def __init__(self):
+        rng = np.random.default_rng(SEED)
+        self.main = waves(rng, 22, 0.7, 2.6)
+        self.warp_u = waves(rng, 8, 0.5, 1.6)
+        self.warp_v = waves(rng, 8, 0.5, 1.6)
+        # the spread of the sum, for an even contrast whatever the waves
+        norm = np.sqrt(sum(w[4] ** 2 for w in self.main) / 2)
+        self.scale = 1.0 / norm
+
+    def frame(self, u, v, phase):
+        wu = 0.11 * wave_sum(self.warp_u, u, v, phase)
+        wv = 0.11 * wave_sum(self.warp_v, u, v, phase)
+        f = wave_sum(self.main, u + wu, v + wv, phase) * self.scale
+        light = 0.5 + 0.5 * np.tanh(0.8 * f)            # 0..1, soft
+        # a little more light in the middle of the screen, less at its edges
+        uc = (u.max() + u.min()) / 2
+        across, down = (u - uc) / (u.max() - uc), (v - 0.5) / 0.5     # -1..1
+        vignette = 1 - 0.18 * across ** 2 - 0.12 * down ** 2
+        return np.clip(0.05 + 0.62 * light ** 1.5 * vignette, 0, 1)
+
+
+class Ripples:
+    """slow rings from two points on dark water, lit from the upper left:
+    the brightness is the slope of the water's height along the light"""
+
+    CENTRES = ((0.14, 0.34, 2), (0.31, 0.76, 2))
+    WAVELENGTH = 0.12                   # screen heights
+    REACH = 0.24                        # the rings fade over this distance
+
+    def frame(self, u, v, phase):
+        height = np.zeros_like(u)
+        for cu, cv, turns in self.CENTRES:
+            r = np.hypot(u - cu, v - cv)
+            env = np.exp(-r / self.REACH) * (1 - np.exp(-(r / 0.03) ** 2))
+            height += env * np.sin(2 * np.pi * r / self.WAVELENGTH - turns * phase)
+        dv, du = np.gradient(height, v[:, 0], u[0, :])
+        slope = (du * 0.6 + dv * 0.8) * self.WAVELENGTH / (2 * np.pi)
+        light = 0.5 + 0.5 * np.tanh(1.6 * slope)
+        depth = 0.75 + 0.25 * (1 - v)                   # a little lighter far up
+        return np.clip((0.08 + 0.50 * light ** 1.8) * depth, 0, 1)
+
+
+def render(maker, width, height, count):
+    u, v = grid(width, height)
+    noise = dither(width, height)
+    frames = np.empty((count, height, width), np.uint8)
+    for i in range(count):
+        phase = 2 * np.pi * i / count
+        frames[i] = np.clip(np.rint(maker.frame(u, v, phase) * 255 + noise), 0, 255)
+    return frames
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('outdir')
+    ap.add_argument('--only', default='mist,ripples,still')
+    ap.add_argument('--png', action='store_true')
+    a = ap.parse_args()
+    os.makedirs(a.outdir, exist_ok=True)
+    count = FPS * SECONDS
+    jobs = {
+        'mist': lambda: render(Mist(), LOOP_W, LOOP_H, count),
+        'ripples': lambda: render(Ripples(), LOOP_W, LOOP_H, count),
+        'still': lambda: render(Mist(), STILL_W, STILL_H, 1),
+    }
+    for name in a.only.split(','):
+        if name not in jobs:
+            sys.exit(f'unknown: {name} (mist, ripples, still)')
+        frames = jobs[name]()
+        write_a13f(os.path.join(a.outdir, f'{name}.a13f'), frames, FPS)
+        if a.png:
+            write_png(os.path.join(a.outdir, f'{name}.png'), frames[0])
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,442 @@
+From 433942b678f33a1db4a6c3246a3cd375262974bd Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:33 +0000
+Subject: [PATCH 26/84] clk: mediatek: mt6768: mfgcfg, mmsys and audsys;
+ infracfg_ao's resets
+
+The gates of three more clock controllers, from the tables of MediaTek's
+driver in Samsung's 4.19 kernel for the Galaxy A13:
+
+- mfgcfg: the one gate of the GPU's core (BG3D). Its registers sit inside
+  the MFG power domain, which runtime PM keeps on while they are touched.
+- mmsys: 32 gates in CG_CON0 (with set and clear registers), the clocks
+  of the display engines, the DSI, the MDP engines and the SMI. The
+  registers sit in the DIS power domain; the mmsys driver creates the
+  device.
+- audsys: the power-down bits of AUDIO_TOP_CON0/1, the first registers
+  of the audio front end, which is created as a child once they exist.
+
+MFGPLL changes its rate under the running GPU (its divider and post
+divider in one register): a mux notifier moves mfg_sel to the 26 MHz
+crystal while it settles, as on the MT8186.
+
+infracfg_ao's software reset bank INFRA_GLOBALCON_RST0 (set at 0x120,
+clear at 0x124), for the thermal controller's reset; it is the only bank
+known on the MT6768.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/mediatek/Kconfig               |  25 +++++
+ drivers/clk/mediatek/Makefile              |   3 +
+ drivers/clk/mediatek/clk-mt6768-aud.c      | 102 +++++++++++++++++++++
+ drivers/clk/mediatek/clk-mt6768-infra_ao.c |  13 +++
+ drivers/clk/mediatek/clk-mt6768-mfgcfg.c   |  54 +++++++++++
+ drivers/clk/mediatek/clk-mt6768-mm.c       |  91 ++++++++++++++++++
+ drivers/clk/mediatek/clk-mt6768-topckgen.c |  30 ++++++
+ 7 files changed, 318 insertions(+)
+ create mode 100644 drivers/clk/mediatek/clk-mt6768-aud.c
+ create mode 100644 drivers/clk/mediatek/clk-mt6768-mfgcfg.c
+ create mode 100644 drivers/clk/mediatek/clk-mt6768-mm.c
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index 17cec00d8..a53fd3020 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -256,6 +256,31 @@ config COMMON_CLK_MT6768
+ 	  This driver supports the MediaTek MT6768's basic clocks: the PLLs
+ 	  of apmixedsys, topckgen, and the gates of infracfg_ao and pericfg.
+ 
++config COMMON_CLK_MT6768_MFGCFG
++	bool "Clock driver for MediaTek MT6768 mfgcfg"
++	depends on COMMON_CLK_MT6768
++	default COMMON_CLK_MT6768
++	help
++	  This driver supports the MediaTek MT6768's GPU clock gate (mfgcfg).
++
++config COMMON_CLK_MT6768_MMSYS
++	bool "Clock driver for MediaTek MT6768 mmsys"
++	depends on COMMON_CLK_MT6768 && MTK_MMSYS
++	default COMMON_CLK_MT6768
++	help
++	  This driver supports the gates of the MediaTek MT6768's multimedia
++	  subsystem (mmsys): the clocks of the display engines, the DSI, the
++	  MDP engines and the SMI. The mmsys driver creates its device; the
++	  DIS power domain needs its SMI gates.
++
++config COMMON_CLK_MT6768_AUDSYS
++	tristate "Clock driver for the MediaTek MT6768's audio subsystem"
++	depends on COMMON_CLK_MT6768
++	default COMMON_CLK_MT6768
++	help
++	  This driver supports the gates of the MediaTek MT6768's audio
++	  subsystem, which live in the registers of its audio front end.
++
+ config COMMON_CLK_MT6779
+ 	tristate "Clock driver for MediaTek MT6779"
+ 	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index ace174121..f7dfba528 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -16,6 +16,9 @@ obj-$(CONFIG_COMMON_CLK_MT6765_MMSYS) += clk-mt6765-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_VCODECSYS) += clk-mt6765-vcodec.o
+ obj-$(CONFIG_COMMON_CLK_MT6768) += clk-mt6768-apmixedsys.o clk-mt6768-topckgen.o \
+ 				   clk-mt6768-infra_ao.o clk-mt6768-pericfg.o
++obj-$(CONFIG_COMMON_CLK_MT6768_MFGCFG) += clk-mt6768-mfgcfg.o
++obj-$(CONFIG_COMMON_CLK_MT6768_AUDSYS) += clk-mt6768-aud.o
++obj-$(CONFIG_COMMON_CLK_MT6768_MMSYS) += clk-mt6768-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6779) += clk-mt6779.o
+ obj-$(CONFIG_COMMON_CLK_MT6779_MMSYS) += clk-mt6779-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6779_IMGSYS) += clk-mt6779-img.o
+diff --git a/drivers/clk/mediatek/clk-mt6768-aud.c b/drivers/clk/mediatek/clk-mt6768-aud.c
+new file mode 100644
+index 000000000..9e2c6a352
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6768-aud.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6768 (Helio G80/G85) clocks: the audio subsystem's gates.
++ *
++ * They sit in the first two registers of the audio front end
++ * (AUDIO_TOP_CON0 and AUDIO_TOP_CON1), one power-down bit each: a set bit
++ * stops the clock. The front end itself is a child of this node and is
++ * created here once the gates exist.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/mod_devicetable.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++#include <dt-bindings/clock/mediatek,mt6768-clk.h>
++
++static const struct mtk_gate_regs aud0_cg_regs = {
++	.set_ofs = 0x0,
++	.clr_ofs = 0x0,
++	.sta_ofs = 0x0,
++};
++
++static const struct mtk_gate_regs aud1_cg_regs = {
++	.set_ofs = 0x4,
++	.clr_ofs = 0x4,
++	.sta_ofs = 0x4,
++};
++
++#define GATE_AUD0(_id, _name, _parent, _shift)				\
++	GATE_MTK(_id, _name, _parent, &aud0_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_no_setclr)
++
++#define GATE_AUD1(_id, _name, _parent, _shift)				\
++	GATE_MTK(_id, _name, _parent, &aud1_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_no_setclr)
++
++static const struct mtk_gate aud_clks[] = {
++	/* AUDIO_TOP_CON0 */
++	GATE_AUD0(CLK_AUD_AFE, "aud_afe", "audio_ck", 2),
++	/* the engine clocks of the 44.1 and the 48 kHz families */
++	GATE_AUD0(CLK_AUD_22M, "aud_22m", "aud_engen1_ck", 8),
++	GATE_AUD0(CLK_AUD_24M, "aud_24m", "aud_engen1_ck", 9),
++	GATE_AUD0(CLK_AUD_APLL_TUNER, "aud_apll_tuner", "aud_engen1_ck", 19),
++	GATE_AUD0(CLK_AUD_ADC, "aud_adc", "audio_ck", 24),
++	GATE_AUD0(CLK_AUD_DAC, "aud_dac", "audio_ck", 25),
++	GATE_AUD0(CLK_AUD_DAC_PREDIS, "aud_dac_predis", "audio_ck", 26),
++	GATE_AUD0(CLK_AUD_TML, "aud_tml", "audio_ck", 27),
++	/* AUDIO_TOP_CON1 */
++	GATE_AUD1(CLK_AUD_I2S1_BCLK, "aud_i2s1_bclk", "audio_ck", 4),
++	GATE_AUD1(CLK_AUD_I2S2_BCLK, "aud_i2s2_bclk", "audio_ck", 5),
++	GATE_AUD1(CLK_AUD_I2S3_BCLK, "aud_i2s3_bclk", "audio_ck", 6),
++	GATE_AUD1(CLK_AUD_I2S4_BCLK, "aud_i2s4_bclk", "audio_ck", 7),
++};
++
++static const struct mtk_clk_desc aud_desc = {
++	.clks = aud_clks,
++	.num_clks = ARRAY_SIZE(aud_clks),
++};
++
++static int clk_mt6768_aud_probe(struct platform_device *pdev)
++{
++	int ret;
++
++	ret = mtk_clk_simple_probe(pdev);
++	if (ret)
++		return ret;
++
++	ret = devm_of_platform_populate(&pdev->dev);
++	if (ret)
++		mtk_clk_simple_remove(pdev);
++
++	return ret;
++}
++
++static void clk_mt6768_aud_remove(struct platform_device *pdev)
++{
++	of_platform_depopulate(&pdev->dev);
++	mtk_clk_simple_remove(pdev);
++}
++
++static const struct of_device_id of_match_clk_mt6768_aud[] = {
++	{ .compatible = "mediatek,mt6768-audsys", .data = &aud_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6768_aud);
++
++static struct platform_driver clk_mt6768_aud_drv = {
++	.probe = clk_mt6768_aud_probe,
++	.remove = clk_mt6768_aud_remove,
++	.driver = {
++		.name = "clk-mt6768-aud",
++		.of_match_table = of_match_clk_mt6768_aud,
++	},
++};
++module_platform_driver(clk_mt6768_aud_drv);
++
++MODULE_DESCRIPTION("MediaTek MT6768 audio subsystem clocks driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/clk/mediatek/clk-mt6768-infra_ao.c b/drivers/clk/mediatek/clk-mt6768-infra_ao.c
+index 84d15c63e..aaa34fe87 100644
+--- a/drivers/clk/mediatek/clk-mt6768-infra_ao.c
++++ b/drivers/clk/mediatek/clk-mt6768-infra_ao.c
+@@ -141,9 +141,22 @@ static const struct mtk_gate infra_ao_clks[] = {
+ 	GATE_MTK_FLAGS(CLK_IFR_CCIF3_MD, "ifr_ccif3_md", "axi_ck", &ifr5_cg_regs, 21, &mtk_clk_gate_ops_setclr, 0),
+ };
+ 
++/*
++ * Software resets: INFRA_GLOBALCON_RST0, set at 0x120 and cleared at 0x124
++ * (bit 0: the thermal controller). Only this bank is known on the MT6768.
++ */
++static u16 infra_ao_rst_ofs[] = { INFRA_RST0_SET_OFFSET };
++
++static const struct mtk_clk_rst_desc infra_ao_rst_desc = {
++	.version = MTK_RST_SET_CLR,
++	.rst_bank_ofs = infra_ao_rst_ofs,
++	.rst_bank_nr = ARRAY_SIZE(infra_ao_rst_ofs),
++};
++
+ static const struct mtk_clk_desc infra_ao_desc = {
+ 	.clks = infra_ao_clks,
+ 	.num_clks = ARRAY_SIZE(infra_ao_clks),
++	.rst_desc = &infra_ao_rst_desc,
+ };
+ 
+ static const struct of_device_id of_match_clk_mt6768_infra_ao[] = {
+diff --git a/drivers/clk/mediatek/clk-mt6768-mfgcfg.c b/drivers/clk/mediatek/clk-mt6768-mfgcfg.c
+new file mode 100644
+index 000000000..8d2cd2018
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6768-mfgcfg.c
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6768 (Helio G80/G85) clocks: the GPU's (MFGCFG) clock gate.
++ *
++ * MFGCFG has one gate, the clock of the Mali GPU's core (BG3D), fed by
++ * topckgen's mfg_sel. Its registers sit inside the GPU's MFG power domain,
++ * which the driver keeps on through runtime PM while it touches them.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++#include <dt-bindings/clock/mediatek,mt6768-clk.h>
++
++static const struct mtk_gate_regs mfg_cg_regs = {
++	.set_ofs = 0x4,
++	.clr_ofs = 0x8,
++	.sta_ofs = 0x0,
++};
++
++/* A rate set on the gate goes up to mfg_sel and MFGPLL behind it */
++static const struct mtk_gate mfg_clks[] = {
++	GATE_MTK_FLAGS(CLK_MFGCFG_BG3D, "mfgcfg_bg3d", "mfg_ck", &mfg_cg_regs, 0,
++		       &mtk_clk_gate_ops_setclr, CLK_SET_RATE_PARENT),
++};
++
++static const struct mtk_clk_desc mfgcfg_desc = {
++	.clks = mfg_clks,
++	.num_clks = ARRAY_SIZE(mfg_clks),
++	.need_runtime_pm = true,
++};
++
++static const struct of_device_id of_match_clk_mt6768_mfgcfg[] = {
++	{ .compatible = "mediatek,mt6768-mfgcfg", .data = &mfgcfg_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6768_mfgcfg);
++
++static struct platform_driver clk_mt6768_mfgcfg_drv = {
++	.probe = mtk_clk_simple_probe,
++	.remove = mtk_clk_simple_remove,
++	.driver = {
++		.name = "clk-mt6768-mfgcfg",
++		.of_match_table = of_match_clk_mt6768_mfgcfg,
++	},
++};
++module_platform_driver(clk_mt6768_mfgcfg_drv);
++
++MODULE_DESCRIPTION("MediaTek MT6768 GPU (MFGCFG) clock driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/clk/mediatek/clk-mt6768-mm.c b/drivers/clk/mediatek/clk-mt6768-mm.c
+new file mode 100644
+index 000000000..a02aaaa31
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6768-mm.c
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6768 (Helio G80/G85) clocks: the multimedia subsystem's
++ * (MMSYS) gates.
++ *
++ * MMSYS has 32 gates in one register (CG_CON0, with set and clear
++ * registers beside it): the clocks of the display engines, the DSI, the
++ * MDP engines and the SMI, all from topckgen's mm_sel but the last one.
++ * The registers sit inside the DIS power domain; the mmsys driver
++ * creates this device for them.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++#include <dt-bindings/clock/mediatek,mt6768-clk.h>
++
++static const struct mtk_gate_regs mm_cg_regs = {
++	.set_ofs = 0x104,
++	.clr_ofs = 0x108,
++	.sta_ofs = 0x100,
++};
++
++#define GATE_MM(_id, _name, _parent, _shift)				\
++	GATE_MTK(_id, _name, _parent, &mm_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate mm_clks[] = {
++	GATE_MM(CLK_MM_MDP_RDMA0, "mm_mdp_rdma0", "mm_ck", 0),
++	GATE_MM(CLK_MM_MDP_CCORR0, "mm_mdp_ccorr0", "mm_ck", 1),
++	GATE_MM(CLK_MM_MDP_RSZ0, "mm_mdp_rsz0", "mm_ck", 2),
++	GATE_MM(CLK_MM_MDP_RSZ1, "mm_mdp_rsz1", "mm_ck", 3),
++	GATE_MM(CLK_MM_MDP_TDSHP0, "mm_mdp_tdshp0", "mm_ck", 4),
++	GATE_MM(CLK_MM_MDP_WROT0, "mm_mdp_wrot0", "mm_ck", 5),
++	GATE_MM(CLK_MM_MDP_WDMA0, "mm_mdp_wdma0", "mm_ck", 6),
++	GATE_MM(CLK_MM_DISP_OVL0, "mm_disp_ovl0", "mm_ck", 7),
++	GATE_MM(CLK_MM_DISP_OVL0_2L, "mm_disp_ovl0_2l", "mm_ck", 8),
++	GATE_MM(CLK_MM_DISP_RSZ0, "mm_disp_rsz0", "mm_ck", 9),
++	GATE_MM(CLK_MM_DISP_RDMA0, "mm_disp_rdma0", "mm_ck", 10),
++	GATE_MM(CLK_MM_DISP_WDMA0, "mm_disp_wdma0", "mm_ck", 11),
++	GATE_MM(CLK_MM_DISP_COLOR0, "mm_disp_color0", "mm_ck", 12),
++	GATE_MM(CLK_MM_DISP_CCORR0, "mm_disp_ccorr0", "mm_ck", 13),
++	GATE_MM(CLK_MM_DISP_AAL0, "mm_disp_aal0", "mm_ck", 14),
++	GATE_MM(CLK_MM_DISP_GAMMA0, "mm_disp_gamma0", "mm_ck", 15),
++	GATE_MM(CLK_MM_DISP_DITHER0, "mm_disp_dither0", "mm_ck", 16),
++	GATE_MM(CLK_MM_DSI0, "mm_dsi0", "mm_ck", 17),
++	GATE_MM(CLK_MM_FAKE_ENG, "mm_fake_eng", "mm_ck", 18),
++	GATE_MM(CLK_MM_SMI_COMMON, "mm_smi_common", "mm_ck", 19),
++	GATE_MM(CLK_MM_SMI_LARB0, "mm_smi_larb0", "mm_ck", 20),
++	GATE_MM(CLK_MM_SMI_COMM0, "mm_smi_comm0", "mm_ck", 21),
++	GATE_MM(CLK_MM_SMI_COMM1, "mm_smi_comm1", "mm_ck", 22),
++	GATE_MM(CLK_MM_CAM_MDP, "mm_cam_mdp", "mm_ck", 23),
++	GATE_MM(CLK_MM_SMI_IMG, "mm_smi_img", "mm_ck", 24),
++	GATE_MM(CLK_MM_SMI_CAM, "mm_smi_cam", "mm_ck", 25),
++	GATE_MM(CLK_MM_SMI_VENC, "mm_smi_venc", "mm_ck", 26),
++	GATE_MM(CLK_MM_SMI_VDEC, "mm_smi_vdec", "mm_ck", 27),
++	GATE_MM(CLK_MM_IMG_DL_RELAY, "mm_img_dl_relay", "mm_ck", 28),
++	GATE_MM(CLK_MM_IMG_DL_ASYNC_TOP, "mm_img_dl_async_top", "mm_ck", 29),
++	/* the DSI's interface clock */
++	GATE_MM(CLK_MM_DIG_DSI, "mm_dig_dsi", "mm_ck", 30),
++	GATE_MM(CLK_MM_F26M_HRTWT, "mm_f26m_hrtwt", "f_f26m_ck", 31),
++};
++
++static const struct mtk_clk_desc mm_desc = {
++	.clks = mm_clks,
++	.num_clks = ARRAY_SIZE(mm_clks),
++};
++
++static const struct platform_device_id clk_mt6768_mm_id_table[] = {
++	{ .name = "clk-mt6768-mm", .driver_data = (kernel_ulong_t)&mm_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(platform, clk_mt6768_mm_id_table);
++
++static struct platform_driver clk_mt6768_mm_drv = {
++	.probe = mtk_clk_pdev_probe,
++	.remove = mtk_clk_pdev_remove,
++	.driver = {
++		.name = "clk-mt6768-mm",
++	},
++	.id_table = clk_mt6768_mm_id_table,
++};
++module_platform_driver(clk_mt6768_mm_drv);
++
++MODULE_DESCRIPTION("MediaTek MT6768 multimedia (mmsys) clock driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/clk/mediatek/clk-mt6768-topckgen.c b/drivers/clk/mediatek/clk-mt6768-topckgen.c
+index c4459a827..7270091b5 100644
+--- a/drivers/clk/mediatek/clk-mt6768-topckgen.c
++++ b/drivers/clk/mediatek/clk-mt6768-topckgen.c
+@@ -7,7 +7,9 @@
+  * gen-clk-mt6768.py turns it into these tables.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/device.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ 
+@@ -387,6 +389,32 @@ static const struct mtk_gate top_clks[] = {
+ 	GATE_MTK_FLAGS(CLK_TOP_F_BIST2FPC_EN, "bist2fpc", "f_bist2fpc_ck", &top1_cg_regs, 16, &mtk_clk_gate_ops_no_setclr_inv, 0),
+ };
+ 
++/*
++ * MFGPLL changes its rate under the running GPU (its divider and post
++ * divider in one register); while it settles, mfg_sel feeds the GPU from
++ * the 26 MHz crystal, its first parent, and goes back to MFGPLL after.
++ */
++static int clk_mt6768_reg_mfg_mux_notifier(struct device *dev, struct clk *clk)
++{
++	struct mtk_mux_nb *mfg_mux_nb;
++	int i;
++
++	mfg_mux_nb = devm_kzalloc(dev, sizeof(*mfg_mux_nb), GFP_KERNEL);
++	if (!mfg_mux_nb)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(top_muxes); i++)
++		if (top_muxes[i].id == CLK_TOP_MFG_SEL)
++			break;
++	if (i == ARRAY_SIZE(top_muxes))
++		return -EINVAL;
++
++	mfg_mux_nb->ops = top_muxes[i].ops;
++	mfg_mux_nb->bypass_index = 0;
++
++	return devm_mtk_clk_mux_notifier_register(dev, clk, mfg_mux_nb);
++}
++
+ static const struct mtk_clk_desc topckgen_desc = {
+ 	.fixed_clks = top_fixed_clks,
+ 	.num_fixed_clks = ARRAY_SIZE(top_fixed_clks),
+@@ -397,6 +425,8 @@ static const struct mtk_clk_desc topckgen_desc = {
+ 	.clks = top_clks,
+ 	.num_clks = ARRAY_SIZE(top_clks),
+ 	.clk_lock = &mt6768_top_lock,
++	.clk_notifier_func = clk_mt6768_reg_mfg_mux_notifier,
++	.mfg_clk_idx = CLK_TOP_MFG_SEL,
+ };
+ 
+ static const struct of_device_id of_match_clk_mt6768_topckgen[] = {
+-- 
+2.53.0
+

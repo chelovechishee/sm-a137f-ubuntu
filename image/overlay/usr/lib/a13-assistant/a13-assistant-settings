@@ -1,0 +1,424 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The backend of Settings -> Assistant (gnome-control-center's a13-assistant
+panel runs it; also usable by hand). One command per run; the last line of
+the output is one JSON object ({"ok": true, ...} or {"ok": false, "error":
+code, "detail": ...}); long commands print "progress DONE TOTAL" lines
+before it. Keys are read from stdin, never from the command line.
+
+  get                       the effective settings (all files merged)
+  set KEY VALUE | unset KEY the person's ~/.config/a13-assistant/assistant.conf
+  models                    the local GGUF models, each with its fit
+  add FILE                  copy a GGUF into ~/.local/share/a13-assistant/models
+  download URL [SHA256]     fetch a GGUF there (resumable .part; free space checked)
+  remove FILE               delete one of the person's models
+  speech                    the speech model voice input uses: present, the
+                            person's own or the system's, its engine
+  speech-add FILE           copy a speech model (a ggml file, .bin)
+                            into ~/.local/share/a13-assistant/speech, checked
+                            by loading it in a13-asr, which tells its engine
+  speech-remove             delete the person's speech model
+  facts                     the facts file paths for the session's language
+  rebuild                   prepare the facts' saved state now (format 7 only)
+  api-models URL            the service's model names (key on stdin, else the keyring)
+  api-test URL MODEL        one tiny request (key on stdin, else the keyring)
+"""
+import hashlib
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+sys.path[:0] = ["/usr/lib/a13-assistant/py"]
+here = os.path.dirname(os.path.realpath(__file__))
+if os.path.isdir(os.path.join(here, "py", "a13assistant")):  # from the repo
+    sys.path[:0] = [os.path.join(here, "py")]
+    os.environ.setdefault("A13_ASSISTANT_KB", os.path.join(here, "..", "..", "share", "a13-assistant", "kb"))
+else:
+    os.environ.setdefault("A13_ASSISTANT_KB", "/usr/share/a13-assistant/kb")
+
+from a13assistant import api, config, models, speechmodel  # noqa: E402
+
+FREE_RESERVE = 1 << 30   # a model needs its size + 1 GB free
+
+
+def out(d):
+    print(json.dumps(d, ensure_ascii=False), flush=True)
+
+
+def fail(code, detail=""):
+    out({"ok": False, "error": code, "detail": str(detail)[:300]})
+    sys.exit(1)
+
+
+def progress(done, total):
+    print("progress %d %d" % (done, total), flush=True)
+
+
+def stdin_key():
+    if sys.stdin.isatty():
+        return None
+    k = sys.stdin.readline().strip()
+    return k or None
+
+
+def cmd_get(_a):
+    c = config.load()
+    keys = ("mode", "model", "api_url", "api_model", "api_kind", "privacy_ack", "request_log",
+            "online_fallback", "ctx", "max_tokens", "prompt_format")
+    d = {k: c[k] for k in keys}
+    d.update(ok=True, lang=config.lang(), format=config.prompt_format(c),
+             model_present=config.local_model_present(c), shipped_model=config.shipped_model(),
+             user_conf=config.user_conf())
+    out(d)
+
+
+def cmd_set(a):
+    if len(a) != 2:
+        fail("usage")
+    try:
+        config.write_user(a[0], a[1])
+    except (KeyError, ValueError) as e:
+        fail("bad_key", e)
+    out({"ok": True})
+
+
+def cmd_unset(a):
+    if len(a) != 1:
+        fail("usage")
+    try:
+        config.write_user(a[0], None)
+    except KeyError as e:
+        fail("bad_key", e)
+    out({"ok": True})
+
+
+def cmd_models(_a):
+    d = models.listing()
+    d["ok"] = True
+    out(d)
+
+
+def _free(path):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def _target(name):
+    d = models.user_dir()
+    os.makedirs(d, exist_ok=True)
+    base = os.path.basename(name)
+    if not base.lower().endswith(".gguf"):
+        base += ".gguf"
+    return os.path.join(d, base)
+
+
+def _check_fit(path):
+    d = models.describe(path)
+    if not d.get("ok"):
+        fail("not_gguf", d.get("detail"))
+    if d["verdict"] == "too_big":
+        fail("too_big", "%d MB > %d MB" % (d["need_mb"], models.meminfo()[0] - models.RESERVE_MB))
+    return d
+
+
+def cmd_add(a):
+    if len(a) != 1 or not os.path.isfile(a[0]):
+        fail("no_file", a[0] if a else "")
+    src = a[0]
+    _check_fit(src)
+    dst = _target(src)
+    if os.path.realpath(src) == os.path.realpath(dst):
+        out({"ok": True, "path": dst})
+        return
+    size = os.path.getsize(src)
+    if _free(os.path.dirname(dst)) < size + FREE_RESERVE:
+        fail("no_space", size)
+    part = dst + ".part"
+    done = 0
+    with open(src, "rb") as fi, open(part, "wb") as fo:
+        while True:
+            b = fi.read(4 << 20)
+            if not b:
+                break
+            fo.write(b)
+            done += len(b)
+            progress(done, size)
+    os.replace(part, dst)
+    out({"ok": True, "path": dst})
+
+
+def cmd_download(a):
+    if not a:
+        fail("usage")
+    url = a[0]
+    want = a[1].lower() if len(a) > 1 and a[1] else None
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        fail("bad_url", url)
+    name = os.path.basename(urllib.parse.unquote(u.path)) or "model.gguf"
+    dst = _target(name)
+    part = dst + ".part"
+    have = os.path.getsize(part) if os.path.exists(part) else 0
+    req = urllib.request.Request(url, headers={"User-Agent": "a13-assistant"})
+    if have:
+        req.add_header("Range", "bytes=%d-" % have)
+    try:
+        r = urllib.request.urlopen(req, timeout=30)
+    except Exception as e:  # noqa: BLE001
+        code = getattr(e, "code", None)
+        fail("http_%d" % code if code else "no_network", e)
+    if have and r.status != 206:
+        have = 0      # the server ignores ranges: start again
+    total = int(r.headers.get("Content-Length") or 0) + have
+    if total and _free(os.path.dirname(dst)) < (total - have) + FREE_RESERVE:
+        fail("no_space", total)
+    with open(part, "ab" if have else "wb") as f:
+        done = have
+        if done == 0:
+            first = r.read(4)
+            if first != models.GGUF_MAGIC:
+                f.close()
+                os.unlink(part)
+                fail("not_gguf", "magic")
+            f.write(first)
+            done = 4
+        last = 0.0
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+            done += len(b)
+            if time.monotonic() - last > 0.25:
+                progress(done, total)
+                last = time.monotonic()
+    if total and done < total:
+        fail("incomplete", "%d of %d" % (done, total))
+    if want:
+        h = hashlib.sha256()
+        with open(part, "rb") as f:
+            for b in iter(lambda: f.read(4 << 20), b""):
+                h.update(b)
+        if h.hexdigest() != want:
+            os.unlink(part)
+            fail("sha256", h.hexdigest())
+    os.replace(part, dst)
+    d = models.describe(dst)
+    if not d.get("ok"):
+        os.unlink(dst)
+        fail("not_gguf", d.get("detail"))
+    out({"ok": True, "path": dst, "verdict": d["verdict"]})
+
+
+def cmd_remove(a):
+    if len(a) != 1:
+        fail("usage")
+    p = os.path.realpath(a[0])
+    if not p.startswith(os.path.realpath(models.user_dir()) + os.sep):
+        fail("readonly", a[0])
+    try:
+        os.unlink(p)
+    except OSError as e:
+        fail("remove", e)
+    c = config.load()
+    if os.path.realpath(c.model) == p:
+        config.write_user("model", None)
+    out({"ok": True})
+
+
+def cmd_speech(_a):
+    c = config.load()
+    own_eng, own = speechmodel.user_speech()
+    eng, path = speechmodel.speech_model(c)
+    name = ""
+    if own:
+        try:
+            with open(os.path.join(speechmodel.user_speech_dir(), "name")) as f:
+                name = f.read().strip()
+        except OSError:
+            pass
+    out({"ok": True, "present": path is not None, "own": own is not None, "engine": eng or "",
+         "name": name,
+         "size_mb": os.path.getsize(path) // 1000000 if path else 0,
+         "helper": os.access(c.asr_helper, os.X_OK)})
+
+
+def _loads(helper, eng, path):
+    """a13-asr loads the file with this engine: "READY" before stdin's end"""
+    import subprocess
+    try:
+        p = subprocess.run([helper, "--engine", eng, "-m", path, "-t", "4"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180, text=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0 and p.stdout.startswith("READY")
+
+
+def cmd_speech_add(a):
+    if len(a) != 1 or not os.path.isfile(a[0]):
+        fail("no_file", a[0] if a else "")
+    c = config.load()
+    if not os.access(c.asr_helper, os.X_OK):
+        fail("no_engine", c.asr_helper)
+    src = a[0]
+    size = os.path.getsize(src)
+    with open(src, "rb") as f:
+        head = f.read(4)
+    # a language model (GGUF) or anything too small to be a speech model
+    if head == models.GGUF_MAGIC or size < (1 << 20):
+        fail("not_speech", "gguf" if head == models.GGUF_MAGIC else "size")
+    d = speechmodel.user_speech_dir()
+    os.makedirs(d, exist_ok=True)
+    own = os.path.join(d, "model.bin")
+    replaced = os.path.getsize(own) if os.path.isfile(own) else 0
+    if _free(d) + replaced < size + FREE_RESERVE:
+        fail("no_space", size)
+    part = os.path.join(d, "model.bin.part")
+
+    def cancelled(*_a):   # Settings' Cancel: no half copy left behind
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        fail("cancelled")
+    import signal
+    signal.signal(signal.SIGTERM, cancelled)
+    done = 0
+    with open(src, "rb") as fi, open(part, "wb") as fo:
+        for b in iter(lambda: fi.read(4 << 20), b""):
+            fo.write(b)
+            done += len(b)
+            progress(done, size)
+    for eng in speechmodel.ENGINES:
+        if _loads(c.asr_helper, eng, part):
+            break
+    else:
+        os.unlink(part)
+        fail("not_speech", "load")
+    os.replace(part, own)
+    for name, text in (("engine", eng), ("name", os.path.basename(src))):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text + "\n")
+    out({"ok": True, "speech": True, "engine": eng, "path": own})
+
+
+def cmd_speech_remove(_a):
+    d = speechmodel.user_speech_dir()
+    for name in ("model.bin", "model.bin.part", "engine", "name"):
+        try:
+            os.unlink(os.path.join(d, name))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            fail("remove", e)
+    out({"ok": True, "speech": True})
+
+
+def cmd_facts(_a):
+    import facts
+    lang = config.lang()
+    out({"ok": True, "lang": lang, "user": facts.user_path(lang), "shipped": facts.shipped_path(lang),
+         "current": facts.current_path(lang), "limit": 650,
+         "chars_per_token": 3.2 if lang == "ru" else 4.0,
+         "format": config.prompt_format(config.load())})
+
+
+def cmd_rebuild(_a):
+    """the facts' saved slot state, built now so the next question is quick:
+    only for format 7 (the owner's model); a general model or the online
+    service needs nothing"""
+    from a13assistant import facts_state, llm
+    c = config.load()
+    if config.prompt_format(c) != "ft" or not config.local_model_present(c):
+        out({"ok": True, "action": "none"})
+        return
+    srv = llm.Server(c)
+    was = srv.running()
+    srv.start()
+    if not srv.wait_ready(timeout=120):
+        fail("server")
+    fs = facts_state.FactsState(srv, c)
+    t0 = [None, 0]
+
+    def on_build(started, n):
+        t0[0] = time.monotonic() if started else None
+        t0[1] = n or 600
+    fs.on_build = on_build
+    stop = threading.Event()
+
+    def ticker():
+        while not stop.wait(0.5):
+            if t0[0] is not None:
+                exp = t0[1] / float(c.prefill_tps)
+                progress(int(min(0.97, (time.monotonic() - t0[0]) / exp) * 1000), 1000)
+    threading.Thread(target=ticker, daemon=True).start()
+    info = fs.ensure()
+    stop.set()
+    if not was:
+        srv.stop()
+    out({"ok": info.get("action") not in ("error",), "action": info.get("action"),
+         "ms": info.get("ms"), "n_tokens": info.get("n_tokens")})
+
+
+def _api_args(a, n):
+    if len(a) < n:
+        fail("usage")
+    try:
+        api.check_url(a[0])
+    except api.ApiError as e:
+        fail(e.category, e.detail)
+    key = stdin_key() or api.key_lookup(a[0])
+    return key
+
+
+def cmd_api_models(a):
+    key = _api_args(a, 1)
+    try:
+        names, kind = api.list_models(a[0], key)
+    except api.ApiError as e:
+        fail(e.category, e.detail)
+    out({"ok": True, "models": names, "kind": kind})
+
+
+def cmd_api_test(a):
+    key = _api_args(a, 2)
+    if not key and not api.local_host(api.host_of(a[0])):
+        fail("no_key")
+    try:
+        d = api.test(a[0], key, a[1])
+    except api.ApiError as e:
+        fail(e.category, e.detail)
+    kind = ""
+    try:
+        kind = api.list_models(a[0], key)[1]
+    except api.ApiError:
+        pass
+    d.update(ok=True, kind=kind)
+    out(d)
+
+
+CMDS = {"get": cmd_get, "set": cmd_set, "unset": cmd_unset, "models": cmd_models, "add": cmd_add,
+        "download": cmd_download, "remove": cmd_remove, "facts": cmd_facts, "rebuild": cmd_rebuild,
+        "api-models": cmd_api_models, "api-test": cmd_api_test, "speech": cmd_speech,
+        "speech-add": cmd_speech_add, "speech-remove": cmd_speech_remove}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in CMDS:
+        sys.stderr.write(__doc__)
+        sys.exit(2)
+    try:
+        CMDS[sys.argv[1]](sys.argv[2:])
+    except KeyboardInterrupt:
+        fail("cancelled")
+    except OSError as e:
+        fail("os", e)
+
+
+if __name__ == "__main__":
+    main()

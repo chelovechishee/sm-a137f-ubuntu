@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* a13-assistant: kept small and flat; animations only on ~30 pt regions */
+window.a13-assistant { background: @window_bg_color; }
+.a13-chips { margin-bottom: 4px; }
+.a13-chip { min-height: 48px; padding: 0 18px; border-radius: 24px; font-weight: normal;
+            background: alpha(@accent_bg_color, 0.12); color: @view_fg_color; }
+.a13-chip:hover { background: alpha(@accent_bg_color, 0.18); }
+.a13-chip:active { background: alpha(@accent_bg_color, 0.26); }
+.a13-chat { padding: 8px 12px; }
+.bubble { padding: 8px 12px; border-radius: 16px; }
+.bubble.me { background: alpha(@accent_bg_color, 0.18); }
+.bubble.bot { background: alpha(@view_fg_color, 0.07); }
+.bubble.pending { color: alpha(@view_fg_color, 0.55); }
+.bubble.error { color: @error_color; }
+.dots { font-weight: 900; letter-spacing: 3px; animation: a13-breathe 1.2s ease-in-out infinite; }
+@keyframes a13-breathe { 0% { opacity: 0.25; } 50% { opacity: 1; } 100% { opacity: 0.25; } }
+.shimmer { animation: a13-breathe 1.2s steps(6) infinite; }
+.card { padding: 12px; border-radius: 14px; background: @card_bg_color;
+        box-shadow: 0 1px 3px alpha(black, 0.25); }
+.card .card-title { font-weight: 700; font-size: 1.1em; }
+.card .card-detail { color: alpha(@view_fg_color, 0.65); }
+.card button { min-height: 48px; }
+.card .sms-text { min-height: 72px; padding: 6px; border-radius: 8px; }
+.undo-chip { min-height: 32px; padding: 0 12px; border-radius: 16px; }
+.a13-input { padding: 0 16px 8px 8px; }   /* 16 pt right: clear of the shell's right-edge back strip */
+.a13-entry-frame { border-radius: 24px; padding: 0; min-height: 48px;
+                   background: alpha(@view_fg_color, 0.07); }
+.a13-entry-frame textview, .a13-entry-frame textview text { background: transparent; }
+.round { min-width: 56px; min-height: 56px; border-radius: 28px;
+         background: @accent_bg_color; color: @accent_fg_color; }
+.round.listening { background: @destructive_bg_color; color: @destructive_fg_color; }
+.round.lvl1 { outline: 3px solid alpha(@destructive_bg_color, 0.30); outline-offset: 2px; }
+.round.lvl2 { outline: 3px solid alpha(@destructive_bg_color, 0.30); outline-offset: 5px; }
+.round.lvl3 { outline: 3px solid alpha(@destructive_bg_color, 0.30); outline-offset: 8px; }
+.round.lvl4 { outline: 3px solid alpha(@destructive_bg_color, 0.30); outline-offset: 11px; }
+.round.busy { background: alpha(@view_fg_color, 0.15); color: @view_fg_color; }
+.loadline { min-height: 3px; }
+.loadline trough, .loadline progress { min-height: 3px; }
+.round .round-word { font-size: 11px; font-weight: bold; margin-top: 1px; }
+.statusline { padding: 4px 16px 6px 16px; }

@@ -1,0 +1,13 @@
+[Unit]
+Description=On-device assistant (org.a13.Assistant)
+# Started only by D-Bus activation (the app grid icon or the shell); never
+# enabled. Running as its own unit lets the model server bind to it
+# (BindsTo=a13-assistant.service), so the model unloads even if the app dies.
+
+[Service]
+Type=dbus
+BusName=org.a13.Assistant
+ExecStart=/usr/bin/a13-assistant --gapplication-service
+# GTK's GL renderer crashed inside Mesa (panfrost) and used about 670 MB;
+# the cairo renderer is stable at 65-90 MB for this window
+Environment=GSK_RENDERER=cairo

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-recorder
+X-A13-RAM: 100
+X-A13-Background: no
+X-A13-Estimate: 1 3
+Description: Voice recorder (optional feature)
+ GNOME Sound Recorder: record with the phone's microphone and play it
+ back.

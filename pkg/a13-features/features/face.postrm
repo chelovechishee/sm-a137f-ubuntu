@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# gdm-password without face unlock again
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+	[ ! -f /etc/pam.d/gdm-password ] ||
+		sed -i -e '/^# face unlock (a13-faced)/d' -e '/a13-face-pin/d' /etc/pam.d/gdm-password
+fi

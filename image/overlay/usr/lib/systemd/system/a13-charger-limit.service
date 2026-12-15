@@ -1,0 +1,14 @@
+# The charge limit chosen in Ubuntu ("Preserve battery health"), kept for
+# the charging screen of the initramfs (/var/lib/a13-charger/limit):
+# at each boot, and by a13-charger-limit.path when UPower's toggle changes
+[Unit]
+Description=Keep the charge limit for the charging screen
+After=systemd-udev-trigger.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-charger-limit-save
+
+[Install]
+WantedBy=multi-user.target
+Also=a13-charger-limit.path

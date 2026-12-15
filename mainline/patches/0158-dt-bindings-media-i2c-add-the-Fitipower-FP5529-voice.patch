@@ -1,0 +1,71 @@
+From 8aa24b4323e438a92e8744da35dbdc7116db0626 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 19:14:18 +0000
+Subject: [PATCH 158/174] dt-bindings: media: i2c: add the Fitipower FP5529
+ voice coil driver
+
+The FP5529 drives a camera lens' voice coil motor with a 10-bit current
+DAC and a damped ("ring") move, over I2C, from one supply. The Samsung
+Galaxy A13's rear camera module has it (Samsung's lens table pairs its
+S5KJN1 sensor with the FP5529 driver).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/i2c/fitipower,fp5529.yaml  | 45 +++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/media/i2c/fitipower,fp5529.yaml
+
+diff --git a/Documentation/devicetree/bindings/media/i2c/fitipower,fp5529.yaml b/Documentation/devicetree/bindings/media/i2c/fitipower,fp5529.yaml
+new file mode 100644
+index 000000000..221f4fa90
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/i2c/fitipower,fp5529.yaml
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/i2c/fitipower,fp5529.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Fitipower FP5529 voice coil motor driver
++
++maintainers:
++  - chelovechishee <261262090+chelovechishee@users.noreply.github.com>
++
++description:
++  The FP5529 drives a camera lens' voice coil motor (VCM) with a 10-bit
++  current DAC and a damped ("ring") move, controlled over I2C.
++
++properties:
++  compatible:
++    const: fitipower,fp5529
++
++  reg:
++    maxItems: 1
++
++  vdd-supply:
++    description: the chip's and the motor's supply
++
++required:
++  - compatible
++  - reg
++  - vdd-supply
++
++additionalProperties: false
++
++examples:
++  - |
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        camera-lens@c {
++            compatible = "fitipower,fp5529";
++            reg = <0x0c>;
++            vdd-supply = <&vcm_2v8>;
++        };
++    };
++...
+-- 
+2.53.0
+

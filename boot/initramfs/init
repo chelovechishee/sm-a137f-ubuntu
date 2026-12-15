@@ -1,0 +1,416 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The initramfs of every boot.img of the phone.
+#
+# a13.mode=dump (kernel command line): the raw-partition dump, read-only.
+# LK's power-off charging boot (a charger plugged into the phone while it
+# was off): the charging screen (a13-charger) first; its power key held
+# goes on with the boot below, unplugging the charger powers the phone off.
+# Otherwise Ubuntu: the root is userdata (ext4, label a13root); this init
+# sets up the USB gadget (RNDIS network rndis0 + ACM console ttyGS0, which
+# Ubuntu keeps), counts the boot attempt in the root (/.boot-attempt) and
+# hands the root over to systemd read-only, so that systemd-fsck-root
+# checks it before systemd-remount-fs makes it writable (fstab).
+# a13-boot-ok.timer removes the count two minutes after boot, once
+# multi-user is up (after the modem has started: an oops there panics,
+# oops=panic), and a clean shutdown of a boot that reached multi-user
+# removes it too (a13-boot-ok.service).
+#
+# Rescue instead of Ubuntu when there is no Ubuntu on userdata, when the
+# last two boots of this kernel ended within two minutes without a clean
+# shutdown (one may just have lost its battery or been cut short with
+# Power + Volume Down; a panic restarts the phone, panic=10) or when
+# /rescue exists in the root; the reason is shown on the screen. The count
+# (/.boot-attempt, "N BUILD") belongs to the kernel that made it: another
+# kernel (a13.build= of mainline/make-boot.sh: the last good one, started
+# from RECOVERY with Volume Up + Power) starts counting afresh.
+#
+# Open or closed. Before Ubuntu was ever started from userdata (the
+# install) the rescue is open, as it always was. The first switch to
+# Ubuntu writes /.a13-installed into the root; from then on the rescue is
+# closed (the person's data is on userdata, not encrypted): no telnet, no
+# console on the USB serial port, and /cgi-bin/part answers only list,
+# state, reboot and a wipe of userdata confirmed by a 6-digit code shown
+# on this screen (3 wrong codes: no wipe until the next start). After the
+# wipe it takes writes of userdata and boot again (a new install), still
+# without a shell. /etc/a13/rescue.conf with RESCUE=open (or "open") in the
+# root keeps it open (the maintainer's own phone). A root that cannot be
+# mounted but carries our file system's label (a13root) counts as
+# installed; rescue.conf is then read from a read-only mount without the
+# journal (rescue_conf_ro), so the open rescue stays open exactly when the
+# root is broken. A root that does not mount even so stays closed.
+#
+# Dump and an open rescue serve on 172.16.42.1:
+#   telnet (root shell, no password; USB only), the ACM console,
+#   http /cgi-bin/part: list, read and hash partitions (scripts/dump-partitions.sh);
+#   in rescue also write userdata and boot (scripts/write-partition.sh).
+
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+mkdir -p /dev/pts /tmp /dev/block/by-name /newroot
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+log() { echo "a13: $*" > /dev/kmsg; }
+MODE=boot
+grep -q 'a13.mode=dump' /proc/cmdline && MODE=dump
+log "init, $MODE"
+
+# LK's charger boot: LK starts the kernel with its boot mode 8
+# (androidboot.mode=charger) in its own DTB, which the wrapper keeps and
+# mtk-lk-devinfo logs before init ("LK: mode=8 ..."); our own command line
+# never has it. a13.charger=1 or =0 on the command line forces it on or off.
+# Before the eMMC, the USB gadget and the root: nothing of Ubuntu is
+# touched, and the boot after it is a normal one
+charger_boot() {
+  case " $(cat /proc/cmdline) " in
+    *" a13.charger=0 "*) return 1 ;;
+    *" a13.charger=1 "*) return 0 ;;
+  esac
+  n=0
+  while ! dmesg | grep -q 'lk-devinfo.* LK:' && [ $n -lt 10 ]; do sleep 0.1; n=$((n + 1)); done
+  dmesg | grep 'lk-devinfo.* LK:' | grep -q -e ' LK: mode=8 ' -e ' androidboot\.mode=charger'
+}
+# The power-on alarm (an alarm of Clocks set when Ubuntu powered off: the
+# kernel's rtc-mt6397 makes the RTC power the phone on a few minutes before
+# it, see a13-poweroff-alarm). Powered on by it with a charger in, LK may
+# still take its charging path: then no charging screen, Ubuntu boots at
+# once. In the charging screen (powered off with a charger in, or one
+# plugged in since), the screen gives way at the power-on time, which the
+# kernel reports at boot, as the power key held would: Ubuntu boots and the
+# alarm rings. A power-on time more than ALARM_STALE s past (the alarm's
+# own minutes are over) is left alone.
+ALARM_STALE=420
+alarm_power_on() {
+  dmesg | grep -q -e 'rtc.*: powered on by the alarm$' \
+    -e ' LK:.* androidboot\.bootreason=rtc\( \|$\)'
+}
+alarm_watch() {
+  at=$(dmesg | sed -n 's/.*rtc.*: power-on alarm set for .* (\([0-9]*\))$/\1/p' | tail -n 1)
+  [ -n "$at" ] || return 0
+  now=$(date +%s)
+  if [ $now -gt $((at + ALARM_STALE)) ]; then
+    log "power-on alarm at $at is long past (now $now): the charging screen stays"
+    return 0
+  fi
+  log "power-on alarm at $at (in $((at - now)) s): the charging screen gives way then"
+  while [ $(date +%s) -lt $at ]; do
+    left=$((at - $(date +%s)))
+    [ $left -gt 30 ] && left=30
+    sleep $left
+  done
+  log "power-on alarm: booting Ubuntu for it"
+  killall a13-charger
+}
+
+# The charge limit set in Ubuntu ("Preserve battery health": stop at E %,
+# charge again below S %) for the charging screen. Ubuntu keeps the
+# choice in /var/lib/a13-charger/limit, "S E" or "off" (written by
+# a13-charger-limit-save whenever UPower's toggle changes, and at each
+# boot). It is read in the background while the screen starts: with the
+# partition itself set read-only (else ext4 cleans up orphan inodes even
+# on a read-only mount, and without the journal here), the root is
+# mounted read-only without its journal (noload: nothing replayed), read
+# and unmounted at once, the partition is made writable again, and the
+# battery's thresholds are written; the screen sees them in power_supply.
+# The boot below starts only once all that is over. Anything
+# amiss (no root within 3 s, no file, garbage in it) leaves the
+# thresholds alone: charging to 100 %, as before, with a log line.
+# A13CH_ROOT (the PC's tests only) puts the battery below a fake root.
+LIMIT_MNT=/a13-limit
+LIMIT_BAT=$A13CH_ROOT/sys/class/power_supply/sm5714-battery
+LIMIT_SET=/tmp/a13-limit-set
+LIMIT_DONE=/tmp/a13-limit-done
+LIMIT_RO=/tmp/a13-limit-ro
+# The language of the charging screen's texts, from the same read-only
+# root: the account's language as AccountsService keeps it (chosen at the
+# first run or in Settings), else the system's (/etc/default/locale);
+# "ru" or "en" in /tmp/a13-charger-lang, which a13-charger looks for (no
+# file: English).
+charger_lang() {
+  l=
+  for u in $LIMIT_MNT/var/lib/AccountsService/users/*; do
+    [ -f "$u" ] || continue
+    l=$(sed -n 's/^Language=//p' "$u" 2>/dev/null | head -n 1)
+    [ -n "$l" ] && break
+  done
+  [ -n "$l" ] || l=$(sed -n 's/^LANGUAGE=//p; s/^LANG=//p' $LIMIT_MNT/etc/default/locale 2>/dev/null |
+                     tr -d '"' | head -n 1)
+  case $l in ru*) l=ru ;; *) l=en ;; esac
+  echo $l > /tmp/a13-charger-lang.new && mv /tmp/a13-charger-lang.new /tmp/a13-charger-lang
+  log "charging screen: language $l"
+}
+
+charge_limit() {
+  dev=
+  n=0
+  while :; do
+    for d in /sys/class/block/mmcblk0p*; do
+      grep -qx 'PARTNAME=userdata' "$d/uevent" 2>/dev/null || continue
+      [ -b "/dev/${d##*/}" ] && dev=/dev/${d##*/}
+      break
+    done
+    [ -n "$dev" ] && break
+    [ $n -ge 30 ] && { log "charge limit: no userdata partition in 3 s: charging to 100 %"; return 1; }
+    sleep 0.1
+    n=$((n + 1))
+  done
+  echo "$dev" > $LIMIT_RO
+  if ! blockdev --setro "$dev"; then
+    log "charge limit: cannot make $dev read-only: charging to 100 %"
+    rm -f $LIMIT_RO
+    return 1
+  fi
+  mkdir -p $LIMIT_MNT
+  if ! mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" $LIMIT_MNT 2>/tmp/limit.err; then
+    log "charge limit: no root on $dev ($(cat /tmp/limit.err)): charging to 100 %"
+    rmdir $LIMIT_MNT
+    blockdev --setrw "$dev" && rm -f $LIMIT_RO
+    return 1
+  fi
+  charger_lang
+  f=$LIMIT_MNT/var/lib/a13-charger/limit
+  v=
+  had=0
+  [ -f $f ] && had=1 && v=$(head -c 32 $f 2>/dev/null)
+  umount $LIMIT_MNT || umount -l $LIMIT_MNT || log "charge limit: cannot unmount $LIMIT_MNT"
+  rmdir $LIMIT_MNT 2>/dev/null
+  blockdev --setrw "$dev" && rm -f $LIMIT_RO
+  if [ $had = 0 ]; then
+    log "charge limit: Ubuntu has kept no choice (/var/lib/a13-charger/limit): charging to 100 %"
+    return 1
+  fi
+  [ "$v" = off ] && { log "charge limit: off: charging to 100 %"; return 0; }
+  s=${v%% *}
+  e=${v#* }
+  case "$s/$e" in
+    [0-9]/[5-9][0-9]|[1-9][0-9]/[5-9][0-9]) ;;
+    *) log "charge limit: not understood (\"$(printf %s "$v" | tr '\n' ' ' | sed 's/[^ -~]/?/g')\"): charging to 100 %"; return 1 ;;
+  esac
+  if [ "$s" -ge "$e" ]; then
+    log "charge limit: start $s not below end $e: charging to 100 %"
+    return 1
+  fi
+  if ! echo "$s" > "$LIMIT_BAT/charge_control_start_threshold" ||
+     ! echo "$e" > "$LIMIT_BAT/charge_control_end_threshold" ||
+     [ "$(cat "$LIMIT_BAT/charge_control_end_threshold")" != "$e" ]; then
+    log "charge limit: the battery did not take $s-$e %: charging to 100 %"
+    echo 100 > "$LIMIT_BAT/charge_control_end_threshold" 2>/dev/null
+    echo 0 > "$LIMIT_BAT/charge_control_start_threshold" 2>/dev/null
+    return 1
+  fi
+  touch $LIMIT_SET
+  log "charge limit: up to $e %, charging again below $s %"
+}
+
+if [ $MODE = boot ] && [ -x /bin/a13-charger ] && charger_boot && alarm_power_on; then
+  log "charger boot, but powered on by the alarm: no charging screen"
+elif [ $MODE = boot ] && [ -x /bin/a13-charger ] && charger_boot; then
+  log "charger boot: the charging screen"
+  ( charge_limit; touch $LIMIT_DONE ) &
+  alarm_watch &
+  watch=$!
+  /bin/a13-charger
+  log "charging screen: $? (0: the power key, 143: the alarm), booting Ubuntu"
+  kill $watch 2>/dev/null
+  # the root must be free before the boot below mounts it: wait for the
+  # read (a mount stuck on a sick eMMC would stick the boot's own too)
+  n=0
+  while [ ! -e $LIMIT_DONE ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e $LIMIT_DONE ] || log "charge limit: the root's read still runs after 10 s"
+  grep -q " $LIMIT_MNT " /proc/mounts && { umount $LIMIT_MNT || umount -l $LIMIT_MNT; }
+  if [ -e $LIMIT_RO ]; then
+    blockdev --setrw "$(cat $LIMIT_RO)" || log "charge limit: $(cat $LIMIT_RO) stays read-only"
+    rm -f $LIMIT_RO
+  fi
+  # Ubuntu starts as from a cold boot: no thresholds; UPower sets them
+  # again from its own state if the limit is on
+  if [ -e $LIMIT_SET ]; then
+    echo 100 > "$LIMIT_BAT/charge_control_end_threshold"
+    echo 0 > "$LIMIT_BAT/charge_control_start_threshold"
+    rm -f $LIMIT_SET
+    log "charge limit: thresholds back to 0-100 % for Ubuntu"
+  fi
+fi
+
+# the eMMC appears a moment after init starts
+n=0
+while [ ! -e /sys/class/block/mmcblk0p49 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+for d in /sys/class/block/mmcblk0p*; do
+  name=$(sed -n 's/^PARTNAME=//p' "$d/uevent")
+  [ -n "$name" ] && ln -sf "/dev/${d##*/}" "/dev/block/by-name/$name"
+done
+log "$(ls /dev/block/by-name | wc -l) partitions"
+
+# USB: RNDIS + ACM serial console, on MediaTek's musb controller
+CFS=/sys/kernel/config
+mount -t configfs configfs $CFS
+G=$CFS/usb_gadget/g1
+mkdir -p $G/strings/0x409 $G/functions/rndis.usb0 $G/functions/acm.gs0 $G/configs/c.1/strings/0x409
+echo 0x1d6b > $G/idVendor
+echo 0x0104 > $G/idProduct
+echo a13 > $G/strings/0x409/serialnumber
+echo Samsung > $G/strings/0x409/manufacturer
+echo "SM-A137F Ubuntu" > $G/strings/0x409/product
+echo "RNDIS + ACM" > $G/configs/c.1/strings/0x409/configuration
+echo 02:00:00:a1:37:01 > $G/functions/rndis.usb0/dev_addr
+echo 02:00:00:a1:37:10 > $G/functions/rndis.usb0/host_addr
+ln -s $G/functions/rndis.usb0 $G/configs/c.1/
+ln -s $G/functions/acm.gs0 $G/configs/c.1/
+UDC=musb-hdrc
+[ -e /sys/class/udc/$UDC ] || UDC=$(ls /sys/class/udc | head -n1)
+echo "$UDC" > $G/UDC
+IF=$(cat $G/functions/rndis.usb0/ifname)
+ip link set lo up
+ip link set "$IF" up
+ip addr add 172.16.42.1/24 dev "$IF"
+log "USB $UDC, $IF 172.16.42.1"
+
+serve() {  # dump or rescue: the servers, then never return
+  printf 'start 172.16.42.100\nend 172.16.42.120\ninterface %s\nmax_leases 4\nlease_file /tmp/udhcpd.leases\n' "$IF" > /tmp/udhcpd.conf
+  touch /tmp/udhcpd.leases
+  udhcpd /tmp/udhcpd.conf
+  [ -e /tmp/closed ] || telnetd -l /bin/sh
+  # httpd spun at full CPU without its socket for the first minutes after
+  # some boots (cause not found; the random generator is ready within a
+  # second): start it again while port 80 is still closed. a13-crng logs
+  # when getrandom() is ready, in case it is that after all
+  (
+    a13-crng
+    while ! netstat -lnt | grep -q ':80 '; do
+      killall httpd 2>/dev/null
+      httpd -p 80 -h /www
+      sleep 3
+    done
+    log "httpd on port 80"
+  ) &
+  [ -e /tmp/closed ] || ( while :; do getty -n -l /bin/sh 115200 /dev/ttyGS0; sleep 1; done ) &
+  echo 300 > /sys/class/timed_output/vibrator/enable 2>/dev/null
+  log "$MODE: ready on 172.16.42.1"
+  # the reason on the screen, in the console's large font, for whoever
+  # holds the phone (kernel messages may scroll it up later)
+  if [ $MODE = rescue ]; then
+    {
+      printf '\033[2J\033[H\n  RESCUE MODE: Ubuntu was not started\n\n'
+      printf '  %s\n\n' "$(cat /tmp/rescue-reason)"
+      if [ -e /tmp/closed ]; then
+        # (English: the console font has no Cyrillic)
+        printf '  Your data is locked. Over USB this mode\n'
+        printf '  only restarts the phone, or erases it\n'
+        printf '  for a new install after a code shown\n'
+        printf '  here.\n\n'
+        printf '  Restart: hold Volume Down + Power.\n\n'
+        printf '  After a kernel update, to start the\n'
+        printf '  kernel that worked before it: hold\n'
+        printf '  Volume Down + Power until the screen\n'
+        printf '  goes dark, then at once Volume Up +\n'
+        printf '  Power, with the USB cable in.\n'
+      else
+        printf '  Over USB: telnet 172.16.42.1 (a root shell)\n'
+      fi
+    } > /dev/tty0 2>/dev/null
+  fi
+  # init must never exit (Samsung's kernel panics then)
+  while :; do sleep 3600; done
+}
+
+[ $MODE = dump ] && serve
+
+# Ubuntu. The root is mounted by its /dev/mmcblk0pNN name, which the real
+# root has too: /proc/mounts shows the name it was mounted by, and the
+# by-name link exists only here
+ROOTDEV=$(readlink -f /dev/block/by-name/userdata)
+[ -b "$ROOTDEV" ] || ROOTDEV=/dev/block/by-name/userdata
+# this kernel's identity (mainline/make-boot.sh); none in older images
+BUILD=$(sed -n 's/.*a13\.build=\([0-9a-f]*\).*/\1/p' /proc/cmdline)
+why=
+tries=0
+installed=0
+# our file system's label (ext4 superblock at 1024: magic 0xef53 at 0x38,
+# the label at 0x78): Ubuntu was installed here, even when it does not mount
+ours_label() {
+  [ "$(dd if="$ROOTDEV" bs=1 skip=$((1024 + 56)) count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53ef ] &&
+    [ "$(dd if="$ROOTDEV" bs=1 skip=$((1024 + 120)) count=7 2>/dev/null)" = a13root ]
+}
+if ! mount -t ext4 -o noatime,errors=remount-ro "$ROOTDEV" /newroot 2>/tmp/mount.err; then
+  why="no ext4 root on userdata ($(cat /tmp/mount.err))"
+  ours_label && installed=1
+elif [ ! -x /newroot/sbin/init ] && [ ! -L /newroot/sbin/init ]; then
+  why="no /sbin/init in the root"
+  [ -e /newroot/.a13-installed ] && installed=1
+else
+  [ -e /newroot/.a13-installed ] && installed=1
+  # boots begun and not yet up (a13-boot-ok removes the file): "N BUILD",
+  # or "N" and an empty file from older images (counted for any kernel)
+  if [ -e /newroot/.boot-attempt ]; then
+    read -r tries by < /newroot/.boot-attempt 2>/dev/null
+    case $tries in ''|*[!0-9]*) tries=1 ;; esac
+    if [ -n "$by" ] && [ -n "$BUILD" ] && [ "$by" != "$BUILD" ]; then
+      log "the boot count ($tries) was of kernel $by, this is $BUILD: counted afresh"
+      tries=0
+    fi
+  fi
+  if [ "$tries" -ge 2 ]; then
+    why="the last $tries boots stopped within two minutes"
+  elif [ -e /newroot/rescue ]; then
+    why="/rescue in the root"
+  fi
+fi
+# RESCUE= of DIR/etc/a13/rescue.conf (the last one; quotes allowed)
+rescue_conf() {
+  sed -n "s/^[ ]*RESCUE=[\"']\{0,1\}\([a-z]*\).*/\1/p" "$1/etc/a13/rescue.conf" 2>/dev/null | tail -n 1
+}
+# the same from a root that did not mount: read-only and without its
+# journal (noload: nothing replayed), the partition itself read-only
+# meanwhile (else ext4 cleans up orphan inodes even on a read-only mount),
+# unmounted at once and the partition writable again for the rescue's
+# writes, as charge_limit reads it. An external "open" marker was not
+# chosen: no partition outside the root is ours to keep it (BOOT and
+# RECOVERY are rewritten by every kernel update), and a marker would
+# outlive the system that set it (a new install, another owner)
+rescue_conf_ro() {
+  blockdev --setro "$ROOTDEV" || { log "rescue: cannot make $ROOTDEV read-only: rescue.conf not read"; return 0; }
+  mkdir -p /a13-conf
+  if mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$ROOTDEV" /a13-conf 2>/tmp/conf.err; then
+    rescue_conf /a13-conf
+    umount /a13-conf || umount -l /a13-conf
+  else
+    log "rescue: the root does not mount read-only either ($(cat /tmp/conf.err)): rescue.conf not read"
+  fi
+  rmdir /a13-conf 2>/dev/null
+  blockdev --setrw "$ROOTDEV" || log "rescue: $ROOTDEV stays read-only"
+}
+if [ -n "$why" ]; then
+  log "rescue: $why"
+  echo "$why" > /tmp/rescue-reason
+  if [ $installed = 1 ]; then
+    if grep -q " /newroot " /proc/mounts; then
+      conf=$(rescue_conf /newroot)
+    else
+      conf=$(rescue_conf_ro)
+    fi
+    if [ "$conf" = open ]; then
+      log "rescue: open (RESCUE=open in /etc/a13/rescue.conf)"
+    else
+      touch /tmp/closed
+      log "rescue: closed (Ubuntu was installed here)"
+    fi
+  fi
+  umount /newroot 2>/dev/null
+  touch /tmp/rescue
+  MODE=rescue
+  serve
+fi
+
+echo "$((tries + 1)) $BUILD" > /newroot/.boot-attempt
+# from the first start of Ubuntu on, the rescue is closed (see above)
+[ -e /newroot/.a13-installed ] || { echo "$BUILD" > /newroot/.a13-installed; log "first start of Ubuntu: rescue closed from now on"; }
+sync
+# read-only for systemd: it checks the root, then remounts it as fstab says
+mount -o remount,ro /newroot || log "the root stays read-write: no check"
+log "switch to Ubuntu, attempt $((tries + 1))"
+umount /dev/pts /tmp
+for m in dev proc sys; do mount --move /$m /newroot/$m; done
+exec switch_root /newroot /sbin/init

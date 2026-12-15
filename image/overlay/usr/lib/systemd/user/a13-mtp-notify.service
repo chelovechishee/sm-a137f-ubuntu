@@ -1,0 +1,17 @@
+# The photos to a computer over USB: the notification «Подключён компьютер»
+# with «Передать фото» in the person's session (/usr/bin/a13-mtp-notify;
+# it starts a13-mtp@USER.service). Started with the session (systemctl
+# --global enable), not for system users (the GDM greeter).
+[Unit]
+Description=Photos to a computer over USB: the notification
+PartOf=gnome-session.target
+After=gnome-session.target
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/bin/a13-mtp-notify
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=gnome-session.target

@@ -1,0 +1,38 @@
+From 72962838c6561f478787428a1e1bd60f960748a3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 15:47:45 +0000
+Subject: [PATCH 07/14] mfd: mt6358: ack the interrupt the PMIC wrapper latched
+
+On the MT6768 the wrapper keeps the PMIC's interrupt raised until it is
+told to let go: without that the line fires some 8000 times a second.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mfd/mt6358-irq.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/mfd/mt6358-irq.c b/drivers/mfd/mt6358-irq.c
+index 74cf20843..7d127725a 100644
+--- a/drivers/mfd/mt6358-irq.c
++++ b/drivers/mfd/mt6358-irq.c
+@@ -15,6 +15,7 @@
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/soc/mediatek/mtk-pmic-wrap.h>
+ 
+ #define MTK_PMIC_REG_WIDTH 16
+ 
+@@ -203,6 +204,9 @@ static irqreturn_t mt6358_irq_handler(int irq, void *data)
+ 		}
+ 	}
+ 
++	/* where the wrapper latches the interrupt (MT6768), let it go */
++	mtk_pwrap_eint_ack(chip->dev->parent);
++
+ 	return IRQ_HANDLED;
+ }
+ 
+-- 
+2.53.0
+

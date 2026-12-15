@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-maps
+Depends: gnome-maps (>= 49.3-1+a13.1)
+X-A13-RAM: 250
+X-A13-Background: no
+X-A13-Estimate: 5 20
+Description: Maps (optional feature)
+ GNOME Maps made for the phone's narrow screen (portrait route panel,
+ wrapping toasts, a clear wait for the first GPS fix).

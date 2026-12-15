@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The second half of the first run (a13-first-run: text size, the language
+# package, the mobile network, more apps), at the first login of each
+# account, after GDM's gnome-initial-setup made it. Not again once it
+# wrote its file. The only welcome of that login: before the window,
+# gis-done marks Ubuntu's own first-login and upgrade flows of
+# gnome-initial-setup as done, so they do not open over it (they start
+# only without those marks, after this unit has started: Before=); the
+# copy of the first setup's settings into the account runs first (After=).
+[Unit]
+Description=The phone's first run: text size, language package, mobile network
+BindsTo=gnome-session.target
+After=gnome-session.target gnome-initial-setup-copy-worker.service
+Before=gnome-initial-setup-first-login.service gnome-initial-setup-upgrade-login.service
+ConditionPathExists=!%E/a13-first-run-done
+ConditionUser=!@system
+ConditionEnvironment=XDG_SESSION_CLASS=user
+
+[Service]
+Type=simple
+ExecStartPre=/usr/lib/a13-first-run/gis-done
+ExecStart=/usr/bin/python3 -I /usr/lib/a13-first-run/a13-first-run.py
+Restart=no
+
+[Install]
+WantedBy=gnome-session.target

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Files of image/overlay that only the dev image has (A13_PROFILE=owner):
+# A13_PROFILE=release, and a13-support (pkg/build-system.sh), leave each
+# absolute path below out, as they do with the paths of
+# image/features/*.list. The release has its own files in
+# image/overlay-release instead. The maintainer's own phone runs the release
+# and gets some of these files (its ssh, the console, the open rescue) from
+# a private package, built from image/overlay, never published.
+# ssh with the password on the owner's home Wi-Fi (the release: ssh off,
+# a13-dev-access turns it on)
+/usr/sbin/a13-ssh-home
+/usr/lib/NetworkManager/dispatcher.d/50-a13-ssh-home
+/etc/ssh/sshd_config.d/20-a13-home-password.conf
+# a root shell on the USB serial console (the release: no console login)
+/usr/lib/systemd/system/serial-getty@ttyGS0.service.d
+# the automatic login with nopasswdlogin, no PIN at all (the release:
+# a13-login-setup, the automatic login to the lock screen and its PIN)
+/usr/sbin/a13-autologin
+/usr/lib/systemd/system/a13-autologin.service
+# Google Chrome's part of ours (the release has no Chrome and no feature of
+# it: whoever wants Chrome installs Google's deb; the owner's decision
+# 12-12): the flags and page zoom of our wrapper (image/chrome, put in place
+# by build-rootfs.sh), the policies, the extension "A13 phone identity",
+# the zoom helpers, the icons of sites installed as apps
+/etc/a13/chrome-flags.conf
+/etc/opt/chrome
+/usr/share/a13/chrome-ext
+/usr/bin/a13-chrome-zoom
+/usr/bin/a13-chrome-ntp-zoom
+/usr/bin/a13-webapp-icons
+/usr/lib/systemd/user/a13-webapp-icons.path
+/usr/lib/systemd/user/a13-webapp-icons.service
+# the open rescue system: a shell and the partitions over USB (the release:
+# closed once Ubuntu is installed, boot/initramfs/init)
+/etc/a13/rescue.conf

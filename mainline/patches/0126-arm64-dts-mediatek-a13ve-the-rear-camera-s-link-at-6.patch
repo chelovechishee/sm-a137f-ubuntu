@@ -1,0 +1,30 @@
+From ca6b808c1a9032e6fcab3af55ab0b3a6d28acee7 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 126/131] arm64: dts: mediatek: a13ve: the rear camera's link
+ at 695.5 MHz
+
+The link frequency the S5KJN1 driver now runs with a 26 MHz MCLK: at 585
+MHz the sensor did not stream.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 9da02ee05..8517702fa 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -492,7 +492,7 @@ port {
+ 				cam_main_out: endpoint {
+ 					remote-endpoint = <&seninf_csi2_in>;
+ 					data-lanes = <1 2 3 4>;
+-					link-frequencies = /bits/ 64 <585000000>;
++					link-frequencies = /bits/ 64 <695500000>;
+ 				};
+ 			};
+ 		};
+-- 
+2.53.0
+

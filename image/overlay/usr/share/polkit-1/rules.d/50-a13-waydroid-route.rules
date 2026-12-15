@@ -1,0 +1,16 @@
+// The person's session (the shell, a13-phone calls.js) may start and stop
+// a13-waydroid-route@UID.service for its own uid: the earpiece or the
+// loudspeaker for a call in an Android app. Nothing else of systemd.
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" ||
+        !subject.local || !subject.active)
+        return polkit.Result.NOT_HANDLED;
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    var m = /^a13-waydroid-route@([0-9]+)\.service$/.exec(unit || "");
+    if (!m || (verb !== "start" && verb !== "stop"))
+        return polkit.Result.NOT_HANDLED;
+    // (polkit gives the name; the uid in the unit must be the subject's)
+    var uid = polkit.spawn(["id", "-u", subject.user]).trim();
+    return uid === m[1] ? polkit.Result.YES : polkit.Result.NOT_HANDLED;
+});

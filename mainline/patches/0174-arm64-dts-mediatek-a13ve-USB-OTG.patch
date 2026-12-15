@@ -1,0 +1,98 @@
+From 9ddc5691c48fee5b3b181c41308ce54257414e0f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 14:47:36 +0000
+Subject: [PATCH 174/174] arm64: dts: mediatek: a13ve: USB OTG
+
+The USB controller dual role, a device by default and from the start
+(the USB link to a PC as before), its role switch in the hands of the
+SM5714's Type-C port: its block on I2C0 at 0x33, interrupt on EINT 0
+(GPIO0, active low, LK's pull-up), its connector's USB 2.0 port linked
+to the controller. VBUS out is the SM5714 charger's OTG boost, as the
+regulator "usb-otg-vbus".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 53 ++++++++++++++++++-
+ 1 file changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 4f148ec19..d4e1c718d 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -759,6 +759,39 @@ &i2c0 {
+ 	pinctrl-0 = <&i2c0_pins>;
+ 	clock-frequency = <400000>;
+ 	status = "okay";
++
++	/*
++	 * The SM5714's Type-C block: CC only, for USB OTG. Its interrupt
++	 * line is EINT 0, active low, with LK's pull-up on GPIO0; a wakeup.
++	 */
++	typec@33 {
++		compatible = "siliconmitus,sm5714-typec";
++		reg = <0x33>;
++		interrupts-extended = <&pio 0 IRQ_TYPE_LEVEL_LOW>;
++		vbus-supply = <&otg_vbus>;
++
++		connector {
++			compatible = "usb-c-connector";
++			label = "USB-C";
++			power-role = "dual";
++			data-role = "dual";
++			typec-power-opmode = "default";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				/* USB 2.0: the MUSB controller */
++				port@0 {
++					reg = <0>;
++
++					typec_hs: endpoint {
++						remote-endpoint = <&usb_role>;
++					};
++				};
++			};
++		};
++	};
+ };
+ 
+ /*
+@@ -847,6 +880,11 @@ led {
+ 			led-max-microamp = <225000>;
+ 			enable-gpios = <&pio 110 GPIO_ACTIVE_HIGH>;
+ 		};
++
++		/* VBUS out for USB OTG: the charger's OTG mode, up to 900 mA */
++		otg_vbus: usb-otg-vbus {
++			regulator-name = "usb-otg-vbus";
++		};
+ 	};
+ 
+ 	fuel_gauge: fuel-gauge@71 {
+@@ -1672,7 +1710,20 @@ &u2port0 {
+ 	mediatek,force-vbus;
+ };
+ 
++/*
++ * Dual role, the role set by the SM5714's Type-C port: a host with an OTG
++ * device on the port; a device otherwise, and from the start, so that the
++ * USB link to a PC does not wait for (or depend on) the Type-C port
++ */
+ &usb {
+-	dr_mode = "peripheral";
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
+ 	status = "okay";
++
++	port {
++		usb_role: endpoint {
++			remote-endpoint = <&typec_hs>;
++		};
++	};
+ };
+-- 
+2.53.0
+

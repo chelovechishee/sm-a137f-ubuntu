@@ -1,0 +1,146 @@
+From a2e2484f669705742ee7b49f8387ed2533196ba4 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 14:40:01 +0000
+Subject: [PATCH 170/174] usb: musb: mediatek: a default role for the role
+ switch
+
+With dr_mode "otg" the controller started with no role, the PHY off,
+until the role switch's user said otherwise; the core's own request for
+OTG mode at probe took it back to no role. Read
+"role-switch-default-mode" and start in that role instead, and make the
+core's OTG request mean that role: with "peripheral" the device side is
+up from probe on, as with dr_mode "peripheral", whatever the role
+switch's user does or whether it ever probes.
+
+Into the host role, set the PHY's mode (the ID of an A-device) before
+the session starts; out of it, report the devices on the port gone: the
+controller may not raise its disconnect interrupt for a session ended
+from here, as MediaTek's vendor kernels note. With a role switch, no
+timer ends a host's session that no device has joined: the switch's
+user takes VBUS away.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/musb/mediatek.c | 59 +++++++++++++++++++++++++++++++++----
+ 1 file changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+index c6cbe718b..44c8ec642 100644
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -17,6 +17,7 @@
+ #include <linux/usb/usb_phy_generic.h>
+ #include "musb_core.h"
+ #include "musb_dma.h"
++#include "musb_host.h"
+ 
+ #define USB_L1INTS		0x00a0
+ #define USB_L1INTM		0x00a4
+@@ -49,6 +50,8 @@ struct mtk_glue {
+ 	enum phy_mode phy_mode;
+ 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
+ 	enum usb_role role;
++	/* the role with nothing told by the role switch's user (dr_mode otg) */
++	enum usb_role default_role;
+ 	struct usb_role_switch *role_sw;
+ };
+ 
+@@ -66,12 +69,26 @@ static int mtk_musb_clks_get(struct mtk_glue *glue)
+ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
+ {
+ 	struct musb *musb = glue->musb;
+-	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
++	unsigned long flags;
++	u8 devctl;
+ 	enum usb_role new_role;
+ 
+ 	if (role == glue->role)
+ 		return 0;
+ 
++	/*
++	 * Leaving the host role: the devices on the port are gone, whether
++	 * or not the controller tells (it may not when the session is ended
++	 * from here)
++	 */
++	if (glue->role == USB_ROLE_HOST) {
++		spin_lock_irqsave(&musb->lock, flags);
++		if (musb->port1_status & USB_PORT_STAT_CONNECTION)
++			musb_root_disconnect(musb);
++		spin_unlock_irqrestore(&musb->lock, flags);
++	}
++
++	devctl = readb(musb->mregs + MUSB_DEVCTL);
+ 	switch (role) {
+ 	case USB_ROLE_HOST:
+ 		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
+@@ -80,6 +97,8 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
+ 		if (glue->role == USB_ROLE_NONE)
+ 			phy_power_on(glue->phy);
+ 
++		/* the ID an A-device's before the session starts */
++		phy_set_mode(glue->phy, glue->phy_mode);
+ 		devctl |= MUSB_DEVCTL_SESSION;
+ 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+ 		MUSB_HST_MODE(musb);
+@@ -232,8 +251,14 @@ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
+ 		new_role = USB_ROLE_DEVICE;
+ 		break;
+ 	case MUSB_OTG:
+-		new_mode = PHY_MODE_USB_OTG;
+-		new_role = USB_ROLE_NONE;
++		/* the role switch decides; until it does, its default role */
++		new_role = glue->default_role;
++		if (new_role == USB_ROLE_HOST)
++			new_mode = PHY_MODE_USB_HOST;
++		else if (new_role == USB_ROLE_DEVICE)
++			new_mode = PHY_MODE_USB_DEVICE;
++		else
++			new_mode = PHY_MODE_USB_OTG;
+ 		break;
+ 	default:
+ 		dev_err(glue->dev, "Invalid mode request\n");
+@@ -269,6 +294,12 @@ static int mtk_musb_init(struct musb *musb)
+ 	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
+ 
+ 	if (musb->port_mode == MUSB_OTG) {
++		/*
++		 * The role switch's user (a Type-C port) ends a host's
++		 * session by taking VBUS away, not a timer waiting for a
++		 * device to connect
++		 */
++		musb->a_wait_bcon = 0;
+ 		ret = mtk_otg_switch_init(glue);
+ 		if (ret)
+ 			return ret;
+@@ -443,8 +474,26 @@ static int mtk_musb_probe(struct platform_device *pdev)
+ 		glue->role = USB_ROLE_DEVICE;
+ 		break;
+ 	case USB_DR_MODE_OTG:
+-		glue->phy_mode = PHY_MODE_USB_OTG;
+-		glue->role = USB_ROLE_NONE;
++		/*
++		 * A default role for the role switch: "peripheral" keeps the
++		 * device side up (and a USB link to a PC working) whatever
++		 * the role switch's user does or whether it ever comes
++		 */
++		switch (usb_get_role_switch_default_mode(dev)) {
++		case USB_DR_MODE_PERIPHERAL:
++			glue->phy_mode = PHY_MODE_USB_DEVICE;
++			glue->role = USB_ROLE_DEVICE;
++			break;
++		case USB_DR_MODE_HOST:
++			glue->phy_mode = PHY_MODE_USB_HOST;
++			glue->role = USB_ROLE_HOST;
++			break;
++		default:
++			glue->phy_mode = PHY_MODE_USB_OTG;
++			glue->role = USB_ROLE_NONE;
++			break;
++		}
++		glue->default_role = glue->role;
+ 		break;
+ 	default:
+ 		return dev_err_probe(&pdev->dev, -EINVAL,
+-- 
+2.53.0
+

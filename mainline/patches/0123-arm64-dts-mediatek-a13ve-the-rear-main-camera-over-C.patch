@@ -1,0 +1,231 @@
+From b159ea056342869e4d052a741104205eb64349cc Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 123/131] arm64: dts: mediatek: a13ve: the rear main camera
+ over CSI2
+
+The S5KJN1 as Samsung's kernel runs it: MCLK0 from camtg_sel at 26 MHz
+(clk26m) rather than 24 MHz, its pin driving 8 mA, and the focus
+motor's supply (the PMIC's VLDO28, 2.8 V) among its supplies, which
+Samsung's power-up includes. Its link goes to the camera node's port 1
+(CSI2); the node's port 0 keeps the front camera.
+
+Its bus: I2C4's pins (GPIO105 SCL, GPIO106 SDA) bit-banged, as bus 4.
+I2C4's controller is shared between masters, the processor's registers
+at 0x100, and Samsung's I2C driver runs such a controller in a mode of
+its own (acknowledge errors masked, a FIFO clear bit of its own, the
+DMA mode set through the secure firmware). Through the mainline driver
+the sensor's ID read as zero without an error, which a missing
+acknowledge going unseen would also give. Bit-banged, a missing
+acknowledge is an error. I2C4's controller stays disabled.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/mt6769t-a13ve_camera_00.dtsi
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/imgsensor/src/mt6768/camera_project/aav_v13ve/camera_hw/imgsensor_cfg_table.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 142 ++++++++++++------
+ 1 file changed, 96 insertions(+), 46 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 171a89174..9da02ee05 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -37,7 +37,7 @@ aliases {
+ 		i2c0 = &i2c0;
+ 		i2c2 = &i2c2;
+ 		i2c3 = &i2c3;
+-		i2c4 = &i2c4;
++		i2c4 = &cam_main_i2c;
+ 		i2c6 = &i2c6;
+ 		i2c7 = &i2c7;
+ 		i2c8 = &i2c8;
+@@ -440,6 +440,64 @@ cam_main_avdd: ldo6 {
+ 		};
+ 	};
+ 
++	/*
++	 * The rear main camera's bus: I2C4's pins (GPIO105 SCL, GPIO106 SDA),
++	 * bit-banged. I2C4's controller is one MediaTek shares between
++	 * masters (the processor's registers at 0x100, as Samsung's kernel
++	 * sets it up), and Samsung's I2C driver runs such a controller in a
++	 * mode of its own: acknowledge errors masked, its FIFO cleared by a
++	 * bit of its own, the DMA mode set through the secure firmware. The
++	 * mainline driver does none of that; through it the camera's ID read
++	 * as zero, without an error, which tells nothing (a missing
++	 * acknowledge may go unseen). Bit-banged, a missing acknowledge is an
++	 * error. The bus has its own pull-ups (Samsung's DT runs it at 1 MHz
++	 * with the pins' pulls off); the pins' pull-ups are added for when
++	 * the camera is off.
++	 */
++	cam_main_i2c: i2c-cam-main {
++		compatible = "i2c-gpio";
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_main_i2c_pins>;
++		sda-gpios = <&pio 106 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 105 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		/*
++		 * The rear main camera, Samsung's S5KJN1 (50 MP): its clock is
++		 * MCLK0 (GPIO99) from camtg_sel at 26 MHz, as Samsung runs it,
++		 * at its 8 mA drive; reset GPIO102. Its supplies as Samsung's
++		 * camera power table has them, the focus motor's (VLDO28)
++		 * among them, which the sensor's power-up includes. The motor
++		 * itself (on I2C1) is left out. Its link goes to CSI2.
++		 */
++		camera@2d {
++			compatible = "samsung,s5kjn1";
++			reg = <0x2d>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&cam_main_pins>;
++			clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++			assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++			assigned-clock-parents = <&clk26m>;
++			reset-gpios = <&pio 102 GPIO_ACTIVE_LOW>;
++			afvdd-supply = <&mt6358_vldo28_reg>;
++			vdda-supply = <&cam_main_avdd>;
++			vddd-supply = <&cam_main_dvdd>;
++			vddio-supply = <&cam_dovdd>;
++			orientation = <1>;
++			rotation = <90>;
++
++			port {
++				cam_main_out: endpoint {
++					remote-endpoint = <&seninf_csi2_in>;
++					data-lanes = <1 2 3 4>;
++					link-frequencies = /bits/ 64 <585000000>;
++				};
++			};
++		};
++	};
++
+ 	/*
+ 	 * The vibrator: a coin DC motor on the PMIC's VIBR LDO, on while it
+ 	 * runs. The effect's magnitude picks the voltage from 2.0 V up to
+@@ -712,42 +770,6 @@ fuel_gauge: fuel-gauge@71 {
+ };
+ 
+ /* the loudspeaker's amplifier */
+-/*
+- * The rear main camera, Samsung's S5KJN1 (50 MP), on I2C4 at 1 MHz: its
+- * clock is MCLK0 (GPIO99) from camtg_sel, at the 24 MHz the driver needs
+- * (Samsung runs it at 26), reset GPIO102. Its CSI-2 link goes to CSI2,
+- * not described yet. Its focus motor (I2C1, VLDO28) is left out.
+- */
+-&i2c4 {
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&i2c4_pins>;
+-	clock-frequency = <1000000>;
+-	status = "okay";
+-
+-	camera@2d {
+-		compatible = "samsung,s5kjn1";
+-		reg = <0x2d>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&cam_main_pins>;
+-		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+-		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+-		assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+-		reset-gpios = <&pio 102 GPIO_ACTIVE_LOW>;
+-		vdda-supply = <&cam_main_avdd>;
+-		vddd-supply = <&cam_main_dvdd>;
+-		vddio-supply = <&cam_dovdd>;
+-		orientation = <1>;
+-		rotation = <90>;
+-
+-		port {
+-			cam_main_out: endpoint {
+-				data-lanes = <1 2 3 4>;
+-				link-frequencies = /bits/ 64 <700000000>;
+-			};
+-		};
+-	};
+-};
+-
+ &i2c6 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&i2c6_pins>;
+@@ -834,14 +856,31 @@ cam_front_out: endpoint {
+ };
+ 
+ /*
+- * The front camera's link: CSI1, all four lanes, through the analog switch
+- * it shares with the ultrawide camera (GPIO 91, set by its pins).
++ * The cameras' links: the front camera's on CSI1, through the analog switch
++ * it shares with the ultrawide camera (GPIO 91, set by its pins), the rear
++ * main camera's on CSI2; all four lanes each.
+  */
+ &seninf_camsv {
+-	port {
+-		seninf_csi1_in: endpoint {
+-			remote-endpoint = <&cam_front_out>;
+-			data-lanes = <1 2 3 4>;
++	ports {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		port@0 {
++			reg = <0>;
++
++			seninf_csi1_in: endpoint {
++				remote-endpoint = <&cam_front_out>;
++				data-lanes = <1 2 3 4>;
++			};
++		};
++
++		port@1 {
++			reg = <1>;
++
++			seninf_csi2_in: endpoint {
++				remote-endpoint = <&cam_main_out>;
++				data-lanes = <1 2 3 4>;
++			};
+ 		};
+ 	};
+ };
+@@ -992,6 +1031,14 @@ mt6358_vibr_reg: ldo_vibr {
+ 				regulator-max-microvolt = <3000000>;
+ 				regulator-enable-ramp-delay = <60>;
+ 			};
++
++			/* the rear main camera's focus motor: 2.8 V, as Samsung sets it */
++			mt6358_vldo28_reg: ldo_vldo28 {
++				regulator-name = "vldo28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++			};
+ 		};
+ 
+ 		keys {
+@@ -1166,10 +1213,11 @@ pins-bus {
+ 		};
+ 	};
+ 
+-	i2c4_pins: i2c4-pins {
++	/* I2C4's pins as GPIOs, for the main camera's bit-banged bus */
++	cam_main_i2c_pins: cam-main-i2c-pins {
+ 		pins-bus {
+-			pinmux = <PINMUX_GPIO105__FUNC_SCL4>,
+-				 <PINMUX_GPIO106__FUNC_SDA4>;
++			pinmux = <PINMUX_GPIO105__FUNC_GPIO105>,
++				 <PINMUX_GPIO106__FUNC_GPIO106>;
+ 			bias-pull-up;
+ 		};
+ 	};
+@@ -1208,8 +1256,10 @@ pins-reset {
+ 	};
+ 
+ 	cam_main_pins: cam-main-pins {
++		/* 8 mA (the raw setting 3), as Samsung drives it for this sensor */
+ 		pins-mclk {
+ 			pinmux = <PINMUX_GPIO99__FUNC_CMMCLK0>;
++			drive-strength = <3>;
+ 		};
+ 
+ 		pins-reset {
+-- 
+2.53.0
+

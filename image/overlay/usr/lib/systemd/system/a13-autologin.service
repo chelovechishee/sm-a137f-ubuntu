@@ -1,0 +1,11 @@
+[Unit]
+Description=Automatic login for the one account of the phone
+Before=display-manager.service gdm.service
+ConditionPathExists=/etc/gdm3/custom.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/a13-autologin
+
+[Install]
+WantedBy=graphical.target

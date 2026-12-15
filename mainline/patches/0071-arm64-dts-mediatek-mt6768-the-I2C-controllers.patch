@@ -1,0 +1,194 @@
+From a21befa10cd81085121f90a48afbf87fdc4ff3ff Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 71/84] arm64: dts: mediatek: mt6768: the I2C controllers
+
+The SoC's nine I2C controllers (the MT8186's kind), each with its channel
+of the AP DMA; I2C2, I2C3 and I2C4 are shared by several masters, the
+processor's registers starting at 0x100. On the A13 the buses keep the
+SoC's numbers (aliases), and I2C0 is enabled on its pins, at 400 kHz.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     |  21 ++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 118 ++++++++++++++++++
+ 2 files changed, 139 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index d794f894b..f9d37671c 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -29,6 +29,11 @@ / {
+ 
+ 	aliases {
+ 		display0 = &framebuffer0;
++		/* the buses keep the SoC's numbers, whichever are enabled */
++		i2c0 = &i2c0;
++		i2c2 = &i2c2;
++		i2c3 = &i2c3;
++		i2c6 = &i2c6;
+ 	};
+ 
+ 	chosen {
+@@ -125,6 +130,13 @@ reserved@113000000 {
+ };
+ 
+ /* Volume Up: a key of the SoC's keypad (row 0, column 1) */
++&i2c0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c0_pins>;
++	clock-frequency = <400000>;
++	status = "okay";
++};
++
+ &keypad {
+ 	keypad,num-rows = <1>;
+ 	keypad,num-columns = <2>;
+@@ -188,6 +200,15 @@ &mmc0 {
+ };
+ 
+ &pio {
++	i2c0_pins: i2c0-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO82__FUNC_SDA0>,
++				 <PINMUX_GPIO83__FUNC_SCL0>;
++			/* as LK leaves them */
++			bias-pull-up;
++		};
++	};
++
+ 	spi4_pins: spi4-pins {
+ 		pins-spi {
+ 			pinmux = <PINMUX_GPIO17__FUNC_SPI4_MI>,
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 041bb98fd..ff1768c12 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -239,6 +239,124 @@ usb: usb@11200000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * The I2C controllers: the MT8186's kind (version 2 registers,
++		 * 36-bit DMA), each with its channels of the AP DMA
++		 */
++		i2c7: i2c@11004000 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11004000 0 0x1000>, <0 0x11000680 0 0x180>;
++			interrupts = <GIC_SPI 110 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c8: i2c@11005000 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11005000 0 0x1000>, <0 0x11000800 0 0x180>;
++			interrupts = <GIC_SPI 111 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c0: i2c@11007000 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11007000 0 0x1000>, <0 0x11000080 0 0x80>;
++			interrupts = <GIC_SPI 105 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c1: i2c@11008000 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11008000 0 0x1000>, <0 0x11000100 0 0x80>;
++			interrupts = <GIC_SPI 106 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		/* shared like I2C3: the processor's registers start at 0x100 */
++		i2c2: i2c@11009100 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11009100 0 0xf00>, <0 0x11000180 0 0x180>;
++			interrupts = <GIC_SPI 107 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c6: i2c@1100d000 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x1100d000 0 0x1000>, <0 0x11000600 0 0x80>;
++			interrupts = <GIC_SPI 148 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		/*
++		 * I2C3 is shared by several masters, each with its own set of
++		 * registers: the processor's starts at 0x100
++		 */
++		i2c3: i2c@1100f100 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x1100f100 0 0xf00>, <0 0x11000300 0 0x100>;
++			interrupts = <GIC_SPI 108 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		/* shared like I2C3: the processor's registers start at 0x100 */
++		i2c4: i2c@11011100 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11011100 0 0xf00>, <0 0x11000400 0 0x180>;
++			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c5: i2c@11016000 {
++			compatible = "mediatek,mt6768-i2c", "mediatek,mt8186-i2c";
++			reg = <0 0x11016000 0 0x1000>, <0 0x11000580 0 0x80>;
++			interrupts = <GIC_SPI 147 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_IFR_I2C_AP>, <&infracfg_ao CLK_IFR_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		spi4: spi@11014000 {
+ 			compatible = "mediatek,mt6768-spi", "mediatek,mt6765-spi";
+ 			reg = <0 0x11014000 0 0x1000>;
+-- 
+2.53.0
+

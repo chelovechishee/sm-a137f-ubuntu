@@ -1,0 +1,17 @@
+# With each session of a user, before xdg-user-dirs-update and GNOME's
+# "update the folders' names" dialog (xdg-user-dirs-gtk-update): after a
+# switch of the language the person's folders get the new names WITH their
+# contents (/usr/bin/a13-user-dirs); the dialog then has nothing to offer.
+[Unit]
+Description=The person's folders follow the language, with their contents
+Before=xdg-user-dirs.service user-dirs-update-gtk.service graphical-session-pre.target
+ConditionUser=!@system
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/a13-user-dirs
+SyslogIdentifier=a13-user-dirs
+TimeoutStartSec=120
+
+[Install]
+WantedBy=graphical-session-pre.target

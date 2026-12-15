@@ -1,0 +1,261 @@
+From c65b917773888d3885bf9b90071d86f74602cf58 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:33 +0000
+Subject: [PATCH 29/84] pmdomain: mediatek: add the MT6768
+
+The SPM is laid out as the MT8183's; the control registers of the GPU's
+domains are even at the same offsets, but the status bits differ. The
+GPU's, CONNSYS's and the display's domains, as Samsung's 4.19 kernel
+switches them:
+
+- MFG_ASYNC (the bridge to the bus, with mfg_sel), MFG inside it, the two
+  shader cores' domains inside MFG. MFG's SRAM is only powered with the
+  GPU clock running; its bus protection goes in two steps (bit 25, then
+  bits 21-22), the release not waited for, as the vendor kernel does.
+- CONN (Wi-Fi, Bluetooth, GPS, FM): three steps of bus protection, one in
+  INFRACFG's second bank. Off until its driver asks; kept on over suspend
+  to idle for a device in the wake path (Wi-Fi).
+- DIS (display, MDP, SMI): mm_sel and the SMI's gates in MMSYS for its
+  bus; always on, as LK leaves it scanning out.
+
+The modem's MD1 domain is switched by its own driver (its sequence is not
+the SPM's usual one); the other numbers of the binding are refused until
+their data is added.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768-pg.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/pmdomain/mediatek/mt6768-pm-domains.h | 197 ++++++++++++++++++
+ drivers/pmdomain/mediatek/mtk-pm-domains.c    |   5 +
+ 2 files changed, 202 insertions(+)
+ create mode 100644 drivers/pmdomain/mediatek/mt6768-pm-domains.h
+
+diff --git a/drivers/pmdomain/mediatek/mt6768-pm-domains.h b/drivers/pmdomain/mediatek/mt6768-pm-domains.h
+new file mode 100644
+index 000000000..1ff7bdd6f
+--- /dev/null
++++ b/drivers/pmdomain/mediatek/mt6768-pm-domains.h
+@@ -0,0 +1,197 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6768_PM_DOMAINS_H
++#define __SOC_MEDIATEK_MT6768_PM_DOMAINS_H
++
++#include "mtk-pm-domains.h"
++#include <dt-bindings/power/mediatek,mt6768-power.h>
++
++/*
++ * MT6768 power domain support
++ *
++ * The SPM's registers are laid out as the MT8183's: the control registers
++ * of the GPU's domains are even at the same offsets, but the status bits
++ * differ. Only the GPU's, CONNSYS's and the display's domains are
++ * described so far; the other numbers of the DT binding are refused until
++ * their data is added here.
++ *
++ * The GPU's domains nest: MFG_ASYNC (the bridge to the bus, which needs
++ * the mfg_sel clock), MFG inside it, and the two shader cores' domains
++ * inside MFG. MFG's SRAM is only powered with the GPU clock running, and
++ * its bus protection is set in two steps: bit 25 first, then bits 21-22.
++ * The status of the release is not waited for, as the vendor kernel does.
++ *
++ * CONN (Wi-Fi, Bluetooth, GPS, FM) has three steps of bus protection, one
++ * of them in INFRACFG's second bank: bit 13, then bit 18 of the second
++ * bank, then bits 14 and 16. It stays off until its driver asks, and
++ * stays on over suspend to idle for a device in the wake path (Wi-Fi).
++ *
++ * DIS, the multimedia subsystem (display engines, DSI, MDP, SMI), needs
++ * mm_sel and, for its bus, the SMI's gates in MMSYS. Its bus protection
++ * has four steps: two in the second bank (bits 19, 20, 30 and 31, then
++ * 16 and 17), then two in the first (bits 10 and 11, then 1 and 2). LK
++ * leaves it on with the display running in it, and it stays on: powered
++ * off, it loses MMSYS's routes and gates and SMI larb 0's port setup,
++ * whose ports then come back translated by the M4U.
++ */
++
++#define MT6768_SPM_PWR_STATUS			0x0180
++#define MT6768_SPM_PWR_STATUS_2ND		0x0184
++
++#define MT6768_SPM_DIS_PWR_CON			0x030c
++#define MT6768_SPM_MFG_CORE1_PWR_CON		0x0310
++#define MT6768_SPM_CONN_PWR_CON			0x032c
++#define MT6768_SPM_MFG_ASYNC_PWR_CON		0x0334
++#define MT6768_SPM_MFG_PWR_CON			0x0338
++#define MT6768_SPM_MFG_CORE0_PWR_CON		0x034c
++
++#define MT6768_PWR_STATUS_CONN			BIT(1)
++#define MT6768_PWR_STATUS_DIS			BIT(5)
++#define MT6768_PWR_STATUS_MFG			BIT(11)
++#define MT6768_PWR_STATUS_MFG_CORE0		BIT(12)
++#define MT6768_PWR_STATUS_MFG_CORE1		BIT(13)
++#define MT6768_PWR_STATUS_MFG_ASYNC		BIT(14)
++
++#define MT6768_TOP_AXI_PROT_EN_SET		0x02a0
++#define MT6768_TOP_AXI_PROT_EN_CLR		0x02a4
++#define MT6768_TOP_AXI_PROT_EN_STA1		0x0228
++#define MT6768_TOP_AXI_PROT_EN_1_SET		0x02a8
++#define MT6768_TOP_AXI_PROT_EN_1_CLR		0x02ac
++#define MT6768_TOP_AXI_PROT_EN_1_STA1		0x0258
++
++#define MT6768_TOP_AXI_PROT_EN_MFG_STEP1	BIT(25)
++#define MT6768_TOP_AXI_PROT_EN_MFG_STEP2	(BIT(21) | BIT(22))
++#define MT6768_TOP_AXI_PROT_EN_CONN_STEP1	BIT(13)
++#define MT6768_TOP_AXI_PROT_EN_1_CONN_STEP1	BIT(18)
++#define MT6768_TOP_AXI_PROT_EN_CONN_STEP2	(BIT(14) | BIT(16))
++#define MT6768_TOP_AXI_PROT_EN_1_DIS_STEP1	(BIT(19) | BIT(20) | BIT(30) | BIT(31))
++#define MT6768_TOP_AXI_PROT_EN_1_DIS_STEP2	(BIT(16) | BIT(17))
++#define MT6768_TOP_AXI_PROT_EN_DIS_STEP3	(BIT(10) | BIT(11))
++#define MT6768_TOP_AXI_PROT_EN_DIS_STEP4	(BIT(1) | BIT(2))
++
++static enum scpsys_bus_prot_block scpsys_bus_prot_blocks_mt6768[] = {
++	BUS_PROT_BLOCK_INFRA,
++};
++
++static const struct scpsys_domain_data scpsys_domain_data_mt6768[] = {
++	[MT6768_POWER_DOMAIN_CONN] = {
++		.name = "conn",
++		.sta_mask = MT6768_PWR_STATUS_CONN,
++		.ctl_offs = MT6768_SPM_CONN_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = 0,
++		.sram_pdn_ack_bits = 0,
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_ACTIVE_WAKEUP,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_CONN_STEP1,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_1_CONN_STEP1,
++					MT6768_TOP_AXI_PROT_EN_1_SET,
++					MT6768_TOP_AXI_PROT_EN_1_CLR,
++					MT6768_TOP_AXI_PROT_EN_1_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_CONN_STEP2,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++		},
++	},
++	[MT6768_POWER_DOMAIN_DIS] = {
++		.name = "dis",
++		.sta_mask = MT6768_PWR_STATUS_DIS,
++		.ctl_offs = MT6768_SPM_DIS_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_ALWAYS_ON,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_1_DIS_STEP1,
++					MT6768_TOP_AXI_PROT_EN_1_SET,
++					MT6768_TOP_AXI_PROT_EN_1_CLR,
++					MT6768_TOP_AXI_PROT_EN_1_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_1_DIS_STEP2,
++					MT6768_TOP_AXI_PROT_EN_1_SET,
++					MT6768_TOP_AXI_PROT_EN_1_CLR,
++					MT6768_TOP_AXI_PROT_EN_1_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_DIS_STEP3,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_DIS_STEP4,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++		},
++	},
++	[MT6768_POWER_DOMAIN_MFG_ASYNC] = {
++		.name = "mfg_async",
++		.sta_mask = MT6768_PWR_STATUS_MFG_ASYNC,
++		.ctl_offs = MT6768_SPM_MFG_ASYNC_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = 0,
++		.sram_pdn_ack_bits = 0,
++		.caps = MTK_SCPD_DOMAIN_SUPPLY | MTK_SCPD_KEEP_DEFAULT_OFF,
++	},
++	[MT6768_POWER_DOMAIN_MFG] = {
++		.name = "mfg",
++		.sta_mask = MT6768_PWR_STATUS_MFG,
++		.ctl_offs = MT6768_SPM_MFG_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_DOMAIN_SUPPLY | MTK_SCPD_KEEP_DEFAULT_OFF,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_MFG_STEP1,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6768_TOP_AXI_PROT_EN_MFG_STEP2,
++					MT6768_TOP_AXI_PROT_EN_SET,
++					MT6768_TOP_AXI_PROT_EN_CLR,
++					MT6768_TOP_AXI_PROT_EN_STA1),
++		},
++	},
++	[MT6768_POWER_DOMAIN_MFG_CORE0] = {
++		.name = "mfg_core0",
++		.sta_mask = MT6768_PWR_STATUS_MFG_CORE0,
++		.ctl_offs = MT6768_SPM_MFG_CORE0_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++	},
++	[MT6768_POWER_DOMAIN_MFG_CORE1] = {
++		.name = "mfg_core1",
++		.sta_mask = MT6768_PWR_STATUS_MFG_CORE1,
++		.ctl_offs = MT6768_SPM_MFG_CORE1_PWR_CON,
++		.pwr_sta_offs = MT6768_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6768_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++	},
++};
++
++static const struct scpsys_soc_data mt6768_scpsys_data = {
++	.domains_data = scpsys_domain_data_mt6768,
++	.num_domains = ARRAY_SIZE(scpsys_domain_data_mt6768),
++	.bus_prot_blocks = scpsys_bus_prot_blocks_mt6768,
++	.num_bus_prot_blocks = ARRAY_SIZE(scpsys_bus_prot_blocks_mt6768),
++};
++
++#endif /* __SOC_MEDIATEK_MT6768_PM_DOMAINS_H */
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index 7e9d8d407..3ff6d1860 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -19,6 +19,7 @@
+ #include <linux/soc/mediatek/mtk_sip_svc.h>
+ 
+ #include "mt6735-pm-domains.h"
++#include "mt6768-pm-domains.h"
+ #include "mt6795-pm-domains.h"
+ #include "mt6858-pm-domains.h"
+ #include "mt6893-pm-domains.h"
+@@ -1292,6 +1293,10 @@ static const struct of_device_id scpsys_of_match[] = {
+ 		.compatible = "mediatek,mt6735-power-controller",
+ 		.data = &mt6735_scpsys_data,
+ 	},
++	{
++		.compatible = "mediatek,mt6768-power-controller",
++		.data = &mt6768_scpsys_data,
++	},
+ 	{
+ 		.compatible = "mediatek,mt6795-power-controller",
+ 		.data = &mt6795_scpsys_data,
+-- 
+2.53.0
+

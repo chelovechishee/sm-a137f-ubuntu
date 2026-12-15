@@ -1,0 +1,351 @@
+From 71a4047bc61ee2c08ab2345426f1c67d7a160beb Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 16:43:17 +0000
+Subject: [PATCH 134/151] wifi: mt76: mt7615: mt6768: the firmware's sleepy
+ notices given back asleep
+
+With 802.11 power save and the firmware's suspend mode on, the firmware
+sends its "sleepy" notice (LP info, event 0x07) about once a second: it
+asks the host for the device's ownership, which MediaTek's driver then
+gives it. Ours keeps the device and ignores the notice awake, but asleep
+the notices waited in the MCU ring until it was half full and woke the
+system (stage A6: 256 of them, a wake at 223 s).
+
+Asleep, those notices and TX done events (0x0f, ignored awake as well),
+unsolicited, are now given back to the ring as they reach its tail: each
+buffer moves to the ring's empty slot, as the refill would put a new one
+there, and the DMA index follows. The first other event stops it for the
+rest of the sleep; it and what follows wait for the resume as before.
+mt6768_sleep_recycle (default on) turns it off; a line per wake says how
+many were given back.
+
+Stage A6 also showed the firmware hearing the AP's broadcasts only some
+40 s into its suspend mode with power save, and all along without. The
+new mt6768_sleep_ps sets the firmware's power save profile over the sleep
+(off, maximum, fast; default as awake), sent before the suspend mode and
+mac80211's profile restored after it at the resume: to try the profiles,
+and to keep power save off only while asleep if none works.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0 OR BSD-3-Clause), vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mediatek/mt76/mt7615/mcu_legacy.c         |  51 +++++++-
+ .../wireless/mediatek/mt76/mt7615/mt7615.h    |  13 ++-
+ .../mediatek/mt76/mt7615/sleep_legacy.c       | 109 +++++++++++++++++-
+ .../mediatek/mt76/mt7615/soc_mt6768.c         |  21 ++++
+ 4 files changed, 186 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+index 7993319ec..5548c99ec 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+@@ -77,6 +77,7 @@
+ #define LEGACY_ENC_GCMP			8
+ 
+ #define LEGACY_PS_AWAKE			0
++#define LEGACY_PS_MAX			1
+ #define LEGACY_PS_FAST			2
+ 
+ /* CE commands mt76 has no name for */
+@@ -2966,11 +2967,42 @@ static void mt7615_legacy_sleep_ip(struct mt7615_dev *dev,
+ 				   sizeof(req6.ip[0]));
+ }
+ 
++static const char * const mt7615_legacy_ps_names[] = {
++	[LEGACY_PS_AWAKE] = "off",
++	[LEGACY_PS_MAX] = "maximum",
++	[LEGACY_PS_FAST] = "fast",
++};
++
++/*
++ * The firmware's power save profile over the sleep (mt6768_sleep_ps), sent
++ * before its suspend mode; at the resume, after it, mac80211's again
++ */
++static void mt7615_legacy_sleep_ps(struct mt7615_dev *dev,
++				   struct ieee80211_vif *vif, u32 cmds,
++				   bool asleep)
++{
++	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
++	u8 awake = vif->cfg.ps ? LEGACY_PS_FAST : LEGACY_PS_AWAKE;
++	struct mt7615_legacy_ps_req req = {
++		.bss_idx = mvif->mt76.idx,
++		.profile = asleep ? FIELD_GET(MT7615_SOC_SLEEP_PS, cmds) - 1 :
++				    awake,
++	};
++
++	mt7615_legacy_send(dev, MCU_CE_CMD(SET_PS_PROFILE), &req, sizeof(req));
++	if (asleep)
++		dev_info(dev->mt76.dev,
++			 "asleep: the firmware's power save %s (awake: %s)\n",
++			 mt7615_legacy_ps_names[req.profile],
++			 mt7615_legacy_ps_names[awake]);
++}
++
+ /*
+- * Asleep: the addresses, then the suspend mode on; awake: the addresses
+- * cleared, then the suspend mode off. The suspend mode comes with the
+- * addresses (it turns their filter on), or alone for multi-DTIM; its N
+- * is 1 (every DTIM, as awake) unless mt6768_sleep_dtim says otherwise.
++ * Asleep: the power save profile if one is chosen, the addresses, then the
++ * suspend mode on; awake: the addresses cleared, the suspend mode off,
++ * then the profile as awake. The suspend mode comes with the addresses (it
++ * turns their filter on), or alone for multi-DTIM; its N is 1 (every DTIM,
++ * as awake) unless mt6768_sleep_dtim says otherwise.
+  */
+ static void mt7615_legacy_sleep_cmds(struct mt7615_dev *dev,
+ 				     struct ieee80211_vif *vif, u32 cmds,
+@@ -2983,12 +3015,19 @@ static void mt7615_legacy_sleep_cmds(struct mt7615_dev *dev,
+ 		.enable = asleep,
+ 		.multi_dtim = FIELD_GET(MT7615_SOC_SLEEP_DTIM, cmds) ?: 1,
+ 	};
++	bool ps = FIELD_GET(MT7615_SOC_SLEEP_PS, cmds);
+ 
++	if (ps && asleep)
++		mt7615_legacy_sleep_ps(dev, vif, cmds, true);
+ 	if (cmds & MT7615_SOC_SLEEP_ARP)
+ 		mt7615_legacy_sleep_ip(dev, vif, cmds, asleep);
+-	mt7615_legacy_send(dev, LEGACY_CMD_SET_SUSPEND_MODE, &req, sizeof(req));
++	if (cmds & MT7615_SOC_SLEEP_SUSPEND)
++		mt7615_legacy_send(dev, LEGACY_CMD_SET_SUSPEND_MODE, &req,
++				   sizeof(req));
++	if (ps && !asleep)
++		mt7615_legacy_sleep_ps(dev, vif, cmds, false);
+ 
+-	if (!asleep)
++	if (!asleep || !(cmds & MT7615_SOC_SLEEP_SUSPEND))
+ 		return;
+ 	if (cmds & MT7615_SOC_SLEEP_ARP && sl->fw_ip4)
+ 		dev_info(dev->mt76.dev,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+index 2290ab315..3e0217d9a 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+@@ -435,6 +435,9 @@ struct mt7615_sleep_rx {
+ 	/* the other events: per 30 s of the sleep, per ID (testing) */
+ 	u16 ev_time[20];
+ 	u16 ev_id[256];
++	/* MCU ring entries given back to the firmware; where that stopped */
++	u32 recycled;
++	u8 recycle_stop;
+ };
+ 
+ struct mt7615_soc {
+@@ -530,12 +533,20 @@ struct mt7615_soc {
+ #define MT7615_SOC_SLEEP_DTIM		GENMASK(7, 0)
+ #define MT7615_SOC_SLEEP_ARP		BIT(8)	/* the firmware answers ARP */
+ #define MT7615_SOC_SLEEP_NS		BIT(9)	/* and NS (with ARP only) */
+-#define MT7615_SOC_SLEEP_CMDS		GENMASK(9, 0)
++/* the commands that turn the firmware's suspend mode on */
++#define MT7615_SOC_SLEEP_SUSPEND	GENMASK(9, 0)
+ #define MT7615_SOC_SLEEP_WAKE_RX	BIT(10)	/* frames to us */
+ #define MT7615_SOC_SLEEP_WAKE_EVENT	BIT(11)	/* the firmware's events that matter */
+ #define MT7615_SOC_SLEEP_WAKE_ADDR	BIT(12)	/* ARP, NS for our addresses */
+ #define MT7615_SOC_SLEEP_WAKE_ANY	BIT(13)	/* anything (testing) */
+ #define MT7615_SOC_SLEEP_DROP_MCAST	BIT(14)	/* the RMAC drops multicast */
++/* the firmware's power save profile asleep, LEGACY_PS_* + 1; 0 as awake */
++#define MT7615_SOC_SLEEP_PS		GENMASK(16, 15)
++/* the firmware's sleepy notices given back to it asleep */
++#define MT7615_SOC_SLEEP_RECYCLE	BIT(17)
++/* what is sent to the firmware at the sleep, and undone at the resume */
++#define MT7615_SOC_SLEEP_CMDS		(MT7615_SOC_SLEEP_SUSPEND | \
++					 MT7615_SOC_SLEEP_PS)
+ 
+ #define MT7615_SOC_WATCHDOG_LOG		BIT(0)
+ #define MT7615_SOC_WATCHDOG_RESTART	BIT(1)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+index 26026f566..f968c26da 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+@@ -21,6 +21,14 @@
+  * absence and block ack events, TX statuses) waits in its ring, and the
+  * CPU goes back to idle at once. Meanwhile the RMAC drops multicast frames
+  * (mt6768_sleep_rx): broadcast still comes, for ARP.
++ *
++ * With power save, the firmware asks the host about once a second to
++ * give it the device's ownership (its "sleepy" notice, LP info 0x07;
++ * MediaTek's driver answers with the firmware's own). Waiting in the MCU
++ * ring, those filled half of it in under four minutes and woke the system.
++ * The host ignores them awake too, so asleep (MT7615_SOC_SLEEP_RECYCLE)
++ * they, and TX done events (0x0f, also ignored), are given back to the
++ * ring as they reach its tail: their buffers go to its empty slot.
+  */
+ #include <linux/dma-mapping.h>
+ #include <linux/etherdevice.h>
+@@ -276,6 +284,94 @@ static u8 mt7615_sleep_entry(struct mt7615_dev *dev, struct mt76_queue *q,
+ 	}
+ }
+ 
++/*
++ * Whether the MCU event at the ring's tail is one the host would only
++ * drop: the firmware's sleepy notice or a TX done, unsolicited, whole.
++ * Its ID in *eid (0xff: not an event).
++ */
++static bool mt7615_sleep_droppable(struct mt7615_dev *dev,
++				   struct mt76_queue *q, u8 *eid)
++{
++	struct mt76_queue_entry *e = &q->entry[q->tail];
++	u32 ctrl = le32_to_cpu(READ_ONCE(q->desc[q->tail].ctrl));
++	const struct mt7615_mcu_rxd *rxd;
++	u32 rxd0;
++
++	*eid = 0xff;
++	if (!(ctrl & MT_DMA_CTL_DMA_DONE) || !(ctrl & MT_DMA_CTL_LAST_SEC0) ||
++	    FIELD_GET(MT_DMA_CTL_SD_LEN0, ctrl) < sizeof(*rxd) || !e->buf)
++		return false;
++
++	/* synced for the CPU when it was looked at */
++	rxd = (const void *)((const u8 *)e->buf + q->buf_offset);
++	rxd0 = le32_to_cpu(rxd->rxd[0]);
++	if (FIELD_GET(MT_RXD0_PKT_TYPE, rxd0) != PKT_TYPE_RX_EVENT ||
++	    FIELD_GET(MT_RXD0_PKT_FLAG, rxd0) == 1)
++		return false;
++
++	*eid = rxd->eid;
++	return !rxd->seq && (rxd->eid == MCU_EVENT_LP_INFO ||
++			     rxd->eid == MCU_EVENT_TX_DONE);
++}
++
++/*
++ * The MCU ring's droppable events, from its tail up to what was looked at,
++ * given back: each buffer goes to the empty slot at the head (as the
++ * refill would put a new one there) and the DMA is told. Stops at the
++ * first other entry; that one waits for the resume, and so does all after
++ * it. From the interrupt handler (NAPI stopped) or with it masked.
++ */
++static void mt7615_sleep_recycle(struct mt7615_dev *dev, struct mt76_queue *q,
++				 u16 next)
++{
++	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
++	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
++	int n = 0;
++	u8 eid;
++
++	while (q->tail != next && mt7615_sleep_droppable(dev, q, &eid)) {
++		struct mt76_queue_entry *from = &q->entry[q->tail];
++		struct mt76_queue_entry *to = &q->entry[q->head];
++		struct mt76_desc *desc = &q->desc[q->head];
++		u32 buf1 = 0, ctrl;
++
++		if (to->buf) {
++			/* not the empty slot: leave it all as it is */
++			eid = 0xfe;
++			break;
++		}
++
++		dma_sync_single_for_device(dev->mt76.dma_dev,
++					   from->dma_addr[0],
++					   from->dma_len[0], dir);
++		*to = *from;
++		from->buf = NULL;
++#ifdef CONFIG_ARCH_DMA_ADDR_T_64BIT
++		buf1 = FIELD_PREP(MT_DMA_CTL_SDP0_H, to->dma_addr[0] >> 32);
++#endif
++		WRITE_ONCE(desc->buf0, cpu_to_le32(lower_32_bits(to->dma_addr[0])));
++		WRITE_ONCE(desc->buf1, cpu_to_le32(buf1));
++		WRITE_ONCE(desc->info, 0);
++		/* DMA_DONE cleared last; the DMA reads it at the index's move */
++		ctrl = FIELD_PREP(MT_DMA_CTL_SD_LEN0, to->dma_len[0]);
++		dma_wmb();
++		WRITE_ONCE(desc->ctrl, cpu_to_le32(ctrl));
++
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->head = (q->head + 1) % q->ndesc;
++		n++;
++	}
++
++	if (q->tail != next && !sl->recycle_stop)
++		sl->recycle_stop = eid;
++	if (!n)
++		return;
++
++	sl->recycled += n;
++	/* writel() orders the descriptors before the index */
++	Q_WRITE(q, cpu_idx, q->head);
++}
++
+ static u8 mt7615_sleep_ring(struct mt7615_dev *dev, enum mt76_rxq_id qid)
+ {
+ 	struct mt7615_sleep_rx *sl = &dev->soc->sleep;
+@@ -303,6 +399,9 @@ static u8 mt7615_sleep_ring(struct mt7615_dev *dev, enum mt76_rxq_id qid)
+ 		*next = (*next + 1) % q->ndesc;
+ 	}
+ 
++	if (qid == MT_RXQ_MCU && sl->cfg & MT7615_SOC_SLEEP_RECYCLE)
++		mt7615_sleep_recycle(dev, q, *next);
++
+ 	pending = (*next - q->tail + q->ndesc) % q->ndesc;
+ 	if (!why && pending >= q->ndesc / 2)
+ 		why = MT7615_SLEEP_FULL;
+@@ -414,7 +513,7 @@ void mt7615_sleep_start(struct mt7615_dev *dev)
+ 	rfcr = mt76_rr(dev, MT_WF_RFCR(0));
+ 	sl->rfcr_start = rfcr;
+ 	if (cfg & MT7615_SOC_SLEEP_DROP_MCAST &&
+-	    !(cfg & MT7615_SOC_SLEEP_CMDS)) {
++	    !(cfg & MT7615_SOC_SLEEP_SUSPEND)) {
+ 		mt76_wr(dev, MT_WF_RFCR(0), rfcr | MT_WF_RFCR_DROP_MCAST);
+ 		sl->rfcr_set = true;
+ 	}
+@@ -442,6 +541,14 @@ static void mt7615_sleep_end_events(struct mt7615_dev *dev, u32 rfcr, s64 ms)
+ 	dev_info(dev->mt76.dev,
+ 		 "asleep: RFCR %08x at the start, %08x at the wake; other events per 30 s:%s; by ID:%s\n",
+ 		 sl->rfcr_start, rfcr, t, ids ? id : " none");
++	if (sl->recycle_stop)
++		dev_info(dev->mt76.dev,
++			 "asleep: %u firmware notices given back to the MCU ring, then stopped at %02x (it waited for the wake)\n",
++			 sl->recycled, sl->recycle_stop);
++	else if (sl->recycled)
++		dev_info(dev->mt76.dev,
++			 "asleep: %u firmware notices given back to the MCU ring\n",
++			 sl->recycled);
+ }
+ 
+ /* At the resume, mutex held, before NAPI takes what came in */
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c b/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
+index 112683ae7..d95d7162a 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/soc_mt6768.c
+@@ -212,6 +212,22 @@ module_param(mt6768_sleep_ns, bool, 0644);
+ MODULE_PARM_DESC(mt6768_sleep_ns,
+ 		 "MT6768, testing: with mt6768_sleep_arp, IPv6 neighbour solicitations for our addresses answered by the firmware too (3 addresses in all, IPv4 first; default off)");
+ 
++/*
++ * Asleep with 802.11 power save, the firmware stopped hearing the AP's
++ * broadcasts some 40 s into its suspend mode (stage A6; without power save
++ * it heard them all along): its power save profile over the sleep, to try
++ * the others and, if need be, to keep power save off only while asleep.
++ */
++static int mt6768_sleep_ps = -1;
++module_param(mt6768_sleep_ps, int, 0644);
++MODULE_PARM_DESC(mt6768_sleep_ps,
++		 "MT6768, testing: asleep, the firmware's power save profile: -1 as awake (default), 0 off, 1 maximum (PS-Poll), 2 fast (as mac80211's power save awake)");
++
++static bool mt6768_sleep_recycle = true;
++module_param(mt6768_sleep_recycle, bool, 0644);
++MODULE_PARM_DESC(mt6768_sleep_recycle,
++		 "MT6768: asleep, the firmware's sleepy notices and TX done events (ignored by the host) given back to the MCU ring at once instead of filling it until a wake (default on)");
++
+ static uint mt6768_sleep_wake = 7;
+ module_param(mt6768_sleep_wake, uint, 0644);
+ MODULE_PARM_DESC(mt6768_sleep_wake,
+@@ -237,6 +253,7 @@ MODULE_PARM_DESC(mt6768_rxfix,
+ static u32 mt6768_wmac_sleep_cfg(void)
+ {
+ 	uint wake = READ_ONCE(mt6768_sleep_wake);
++	int ps = READ_ONCE(mt6768_sleep_ps);
+ 	u32 cfg = FIELD_PREP(MT7615_SOC_SLEEP_DTIM,
+ 			     min_t(uint, READ_ONCE(mt6768_sleep_dtim), 10));
+ 
+@@ -255,6 +272,10 @@ static u32 mt6768_wmac_sleep_cfg(void)
+ 		cfg |= MT7615_SOC_SLEEP_WAKE_ANY;
+ 	if (READ_ONCE(mt6768_sleep_rx))
+ 		cfg |= MT7615_SOC_SLEEP_DROP_MCAST;
++	if (ps >= 0 && ps <= 2)
++		cfg |= FIELD_PREP(MT7615_SOC_SLEEP_PS, ps + 1);
++	if (READ_ONCE(mt6768_sleep_recycle))
++		cfg |= MT7615_SOC_SLEEP_RECYCLE;
+ 
+ 	return cfg;
+ }
+-- 
+2.53.0
+

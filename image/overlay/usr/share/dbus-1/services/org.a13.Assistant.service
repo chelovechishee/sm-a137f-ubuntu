@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.a13.Assistant
+Exec=/usr/bin/a13-assistant --gapplication-service
+SystemdService=a13-assistant.service

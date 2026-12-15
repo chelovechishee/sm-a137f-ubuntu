@@ -1,0 +1,13 @@
+[Unit]
+Description=MediaTek CONNSYS (Wi-Fi, Bluetooth, GPS, FM): wmt_drv and a13-wmt
+Requires=a13-vendor.service
+After=a13-vendor.service
+
+[Service]
+Type=notify
+ExecStartPre=/usr/sbin/modprobe wmt_drv
+ExecStart=/usr/bin/a13-wmt
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

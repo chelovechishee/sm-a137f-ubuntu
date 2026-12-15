@@ -1,0 +1,267 @@
+# Russian for GNOME Snapshot («Камера») 50, ours: Ubuntu 26.04's
+# language-pack-gnome-ru has no snapshot.mo, so the app spoke English.
+# The msgids are the ones Snapshot 50.0 asks gettext for (its .ui files and
+# the strings of its binary, domain "snapshot"); build-rootfs.sh compiles
+# this file into /usr/share/locale/ru/LC_MESSAGES/snapshot.mo. A language
+# pack that brings its own later wins (glibc reads locale-langpack first).
+# Wording for a phone: "Connect a camera device" says what helps there.
+# The folders stay Изображения/Camera and Видео/Camera whatever "Camera"
+# says (checked on the twin). Our build of Snapshot (pkg/gnome-snapshot,
+# +a13.N) names new files IMG_…/VID_… with no words, moves a deleted
+# shot to the Trash with «Отменить», shows the modes as words above the
+# shutter; it ships no Russian .mo of its own, so this file stays the
+# only one.
+msgid ""
+msgstr ""
+"Project-Id-Version: snapshot 50.0 a13\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+# the camera page
+msgid "Camera"
+msgstr "Камера"
+
+msgid "Main Menu"
+msgstr "Меню"
+
+msgid "No Camera Found"
+msgstr "Камера не найдена"
+
+msgid "Connect a camera device"
+msgstr "Закройте «Камеру» и откройте снова. Не помогло — перезагрузите телефон"
+
+msgid "Missing Camera Permission"
+msgstr "Нет доступа к камере"
+
+msgid "Allow camera usage in Settings"
+msgstr "Разрешите её: «Настройки» › «Конфиденциальность и безопасность» › «Камера»"
+
+msgid "Could not play camera stream"
+msgstr "Камера не показывает изображение"
+
+msgid "Countdown"
+msgstr "Таймер"
+
+msgid "None"
+msgstr "Выключен"
+
+msgid "3s"
+msgstr "3 секунды"
+
+msgid "5s"
+msgstr "5 секунд"
+
+msgid "10s"
+msgstr "10 секунд"
+
+msgid "Picture Mode"
+msgstr "Фото"
+
+msgid "Recording Mode"
+msgstr "Видео"
+
+# our build: the mode words above the shutter
+msgctxt "camera mode"
+msgid "Photo"
+msgstr "Фото"
+
+msgctxt "camera mode"
+msgid "Video"
+msgstr "Видео"
+
+msgid "QR Code Scanning Mode"
+msgstr "QR-код"
+
+msgid "_Preferences"
+msgstr "_Настройки"
+
+msgid "_Keyboard Shortcuts"
+msgstr "_Клавиши"
+
+msgid "_About Camera"
+msgstr "_О приложении"
+
+msgid "Open Gallery"
+msgstr "Открыть снимки"
+
+msgid "Take Picture"
+msgstr "Снять"
+
+msgid "Start Recording"
+msgstr "Начать запись"
+
+msgid "Stop Recording"
+msgstr "Остановить запись"
+
+msgid "Recording Video"
+msgstr "Идёт запись"
+
+msgid "Select Camera"
+msgstr "Выбрать камеру"
+
+msgctxt "Switch between front and back camera button"
+msgid "Switch Camera"
+msgstr "Другая камера"
+
+msgid "Scan Code"
+msgstr "Наведите на код"
+
+# the gallery
+msgid "Gallery"
+msgstr "Снимки"
+
+msgid "Gallery Menu"
+msgstr "Меню снимка"
+
+msgid "Next Image"
+msgstr "Следующий"
+
+msgid "Previous Image"
+msgstr "Предыдущий"
+
+msgid "Open in Image Viewer"
+msgstr "Открыть в Shotwell"
+
+msgid "Open in Video Player"
+msgstr "Открыть в видеоплеере"
+
+msgid "_Copy Picture"
+msgstr "_Копировать снимок"
+
+msgid "_Copy Video"
+msgstr "_Копировать видео"
+
+msgid "_Delete"
+msgstr "_Удалить"
+
+# our build: the Trash, with Undo
+msgid "Picture moved to the Trash"
+msgstr "Снимок в корзине"
+
+msgid "Video moved to the Trash"
+msgstr "Видео в корзине"
+
+msgid "_Undo"
+msgstr "_Отменить"
+
+msgid "Could not move to the Trash"
+msgstr "Не удалось переместить в корзину"
+
+msgid "Could not restore it, see the Trash"
+msgstr "Не удалось вернуть — посмотрите в «Корзине»"
+
+# Ubuntu's build (deletes for good)
+msgid "Picture deleted"
+msgstr "Снимок удалён"
+
+msgid "Video deleted"
+msgstr "Видео удалено"
+
+# the QR code sheet
+msgid "Code Detected"
+msgstr "Найден код"
+
+msgid "Contents"
+msgstr "Содержимое"
+
+msgid "Copy to Clipboard"
+msgstr "Копировать"
+
+msgid "Copied to clipboard"
+msgstr "Скопировано"
+
+msgid "Open Link"
+msgstr "Открыть ссылку"
+
+# preferences
+msgid "General"
+msgstr "Основные"
+
+msgid "_Shutter Sound"
+msgstr "_Звук затвора"
+
+msgid "_Composition Guidelines"
+msgstr "_Сетка"
+
+msgid "Video Recording"
+msgstr "Видео"
+
+msgid "_Record Audio"
+msgstr "_Записывать звук"
+
+msgid "Experimental"
+msgstr "Опыты"
+
+msgid ""
+"Some graphic drivers may cause the system to be unstable or crash. In these "
+"cases, reboot the system and disable the option."
+msgstr ""
+"С некоторыми графическими драйверами система может работать неустойчиво или "
+"зависнуть. Тогда перезагрузите телефон и выключите этот параметр."
+
+msgid "_Hardware Video Encoding"
+msgstr "_Аппаратное сжатие видео"
+
+# the keyboard shortcuts window
+msgctxt "shortcut window"
+msgid "General"
+msgstr "Общие"
+
+msgctxt "shortcut window"
+msgid "Show Shortcuts"
+msgstr "Показать клавиши"
+
+msgctxt "shortcut window"
+msgid "Main Menu"
+msgstr "Меню"
+
+msgctxt "Shortcut window description"
+msgid "Open Preferences"
+msgstr "Открыть настройки"
+
+msgctxt "shortcut window"
+msgid "Close Window"
+msgstr "Закрыть окно"
+
+msgctxt "shortcut window"
+msgid "Quit"
+msgstr "Выйти"
+
+msgctxt "shortcut window"
+msgid "Camera"
+msgstr "Камера"
+
+msgctxt "shortcut window"
+msgid "Picture Mode"
+msgstr "Фото"
+
+msgctxt "shortcut window"
+msgid "Recording Mode"
+msgstr "Видео"
+
+msgctxt "shortcut window"
+msgid "Take Picture or Start Recording"
+msgstr "Снять или начать запись"
+
+msgctxt "shortcut window"
+msgid "Show/Hide Composition Guidelines"
+msgstr "Показать или скрыть сетку"
+
+msgctxt "shortcut window"
+msgid "Gallery"
+msgstr "Снимки"
+
+msgctxt "shortcut window"
+msgid "Open/Close Gallery"
+msgstr "Открыть или закрыть снимки"
+
+msgctxt "shortcut window"
+msgid "Next"
+msgstr "Следующий"
+
+msgctxt "shortcut window"
+msgid "Previous"
+msgstr "Предыдущий"

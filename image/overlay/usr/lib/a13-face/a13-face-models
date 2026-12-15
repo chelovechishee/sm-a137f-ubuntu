@@ -1,0 +1,105 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Face unlock's two models (a13-faced): what is there, add, remove.
+
+  a13-face-models                      the state: ready, missing or broken
+  a13-face-models add FILE FILE        a face detection model and a face
+                                       recognition model (ONNX), in either
+                                       order: kept only if they load
+  a13-face-models remove               the added models go (face unlock
+                                       then waits for new ones)
+
+What is needed: an ONNX face detection model that OpenCV's FaceDetectorYN
+loads and an ONNX face recognition model that OpenCV's FaceRecognizerSF
+loads and that describes a face with 128 numbers (OpenCV's own model zoo
+has both). Adding and removing ask for the PIN (the same as adding a
+face). The files are read here and handed to the service; it keeps its
+own copies (/var/lib/a13-face/models), so the files may go afterwards.
+Settings > Face and Unlock does the same with buttons.
+"""
+import os
+import sys
+
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib  # noqa: E402
+
+NAME, PATH, IFACE = 'org.a13.Face', '/org/a13/Face', 'org.a13.Face1'
+TEST_BUS = os.environ.get('A13_FACE_TEST_BUS')     # tests: a private bus
+
+STATES = {
+    'ready': 'ready: face unlock has its models',
+    'missing': 'missing: face unlock needs a face detection and a face recognition model (a13-face-models add FILE FILE)',
+    'broken': 'broken: the models are there but do not load; add them again',
+}
+SOURCES = {'added': ' (added)', 'system': " (the system's)"}
+RESULTS = {
+    'done': 'done',
+    'invalid': 'not added: these two files are not a face detection and a face recognition model OpenCV loads '
+               '(the recognizer must give 128 numbers)',
+    'too-big': 'not added: a file is too big for a face model',
+    'busy': 'not now: face unlock is busy (an unlock or a new face); try again in a minute',
+    'denied': 'not done: the PIN was not given',
+}
+
+
+def bus():
+    if TEST_BUS:
+        return Gio.DBusConnection.new_for_address_sync(
+            TEST_BUS, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def call(b, method, args, out, fds=None, timeout=300000):
+    flags = Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
+    if fds is None:
+        return b.call_sync(NAME, PATH, IFACE, method, args, GLib.VariantType(out), flags, timeout,
+                           None).unpack()
+    r, _ = b.call_with_unix_fd_list_sync(NAME, PATH, IFACE, method, args, GLib.VariantType(out), flags,
+                                         timeout, fds, None)
+    return r.unpack()
+
+
+def main(argv):
+    if argv[:1] in ([], ['status']) and len(argv) <= 1:
+        cmd = 'status'
+    elif argv[:1] == ['add'] and len(argv) == 3:
+        cmd = 'add'
+    elif argv == ['remove']:
+        cmd = 'remove'
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+    try:
+        b = bus()
+        if cmd == 'status':
+            state, source = call(b, 'Models', None, '(ss)', timeout=180000)
+            print(STATES.get(state, state) + SOURCES.get(source, ''))
+            return 0 if state == 'ready' else 1
+        if cmd == 'remove':
+            result, = call(b, 'RemoveModels', None, '(s)')
+        else:
+            fds = Gio.UnixFDList.new()
+            for f in argv[1:]:
+                try:
+                    fd = os.open(f, os.O_RDONLY | os.O_CLOEXEC)
+                except OSError as e:
+                    print(f'not added: {f}: {e.strerror}', file=sys.stderr)
+                    return 1
+                if not os.path.isfile(f):
+                    print(f'not added: {f}: not a file', file=sys.stderr)
+                    return 1
+                fds.append(fd)
+                os.close(fd)
+            print('checking the models (this takes a few seconds)...', flush=True)
+            result, = call(b, 'AddModels', GLib.Variant('(hh)', (0, 1)), '(s)', fds)
+    except GLib.Error as e:
+        print(f'face unlock does not answer: {e.message}', file=sys.stderr)
+        return 1
+    print(RESULTS.get(result, result))
+    return 0 if result == 'done' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

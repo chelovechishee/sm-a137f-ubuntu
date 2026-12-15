@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:54:34 +0000
+Subject: [PATCH] wifi: mt76: mt7615: mt6768: sleepy notices given back
+ whatever their sequence number
+
+Asleep with Wi-Fi kept and power save on, the phone woke some 16 times
+an hour for "RX ring half full" (12-12, 14 h unplugged: ~20 sleeps an
+hour, 19 of them ended by Wi-Fi). The kernel log of each sleep said
+"0 firmware notices given back to the MCU ring, then stopped at 07":
+the recycling of the firmware's sleepy notices never gave back a single
+one. The firmware numbers them (a non-zero sequence number), and only
+unsolicited events, sequence 0, were taken as droppable. So the notices,
+~1.2 a second, waited in the ring until its half (256 slots) and woke
+the system after ~220 s, every time.
+
+Asleep no command waits for an answer, and the host drops the sleepy
+notices and TX done events awake too, whatever their number (mt76's
+response queue, unclaimed): they are now given back whatever their
+sequence number.
+
+The BSS absence notice (0x11, the AP's notice of absence, 24 sleeps of
+that boot stopped there) is given back too: only its last state matters,
+and that is kept and applied at the resume (mac80211's queues stopped or
+woken, as mt7615_mcu_bss_event() does awake).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../wireless/mediatek/mt76/mt7615/mt7615.h    |  2 +
+ .../mediatek/mt76/mt7615/sleep_legacy.c       | 43 ++++++++++++++++---
+ 2 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+index f6a05994e..936cdb6de 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+@@ -459,6 +459,8 @@ struct mt7615_sleep_rx {
+ 	/* MCU ring entries given back to the firmware; where that stopped */
+ 	u32 recycled;
+ 	u8 recycle_stop;
++	/* the last BSS absence notice given back: -1 none, 0 present, 1 absent */
++	s8 absent;
+ };
+ 
+ struct mt7615_soc {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+index a0e738e5e..6ab260bf7 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/sleep_legacy.c
+@@ -34,7 +34,8 @@
+  * ring, those filled half of it in under four minutes and woke the system.
+  * The host ignores them awake too, so asleep (MT7615_SOC_SLEEP_RECYCLE)
+  * they, and TX done events (0x0f, also ignored), are given back to the
+- * ring as they reach its tail: their buffers go to its empty slot.
++ * ring as they reach its tail: their buffers go to its empty slot. So are
++ * BSS absence notices (0x11), the last one's state applied at the resume.
+  */
+ #include <linux/dma-mapping.h>
+ #include <linux/etherdevice.h>
+@@ -393,9 +394,15 @@ static u8 mt7615_sleep_entry(struct mt7615_dev *dev, struct mt76_queue *q,
+ }
+ 
+ /*
+- * Whether the MCU event at the ring's tail is one the host would only
+- * drop: the firmware's sleepy notice or a TX done, unsolicited, whole.
+- * Its ID in *eid (0xff: not an event).
++ * Whether the MCU event at the ring's tail is one the host can do without
++ * until the resume: the firmware's sleepy notice or a TX done (the host
++ * drops both awake too), or a BSS absence notice (only its last state
++ * counts: it is kept and acted on at the resume). Its ID in *eid (0xff:
++ * not an event).
++ *
++ * The sequence number is not looked at: the firmware numbers its sleepy
++ * notices too (the phone, 12-12: every sleep's first notice stopped the
++ * recycling, "stopped at 07"), and asleep no command waits for an answer.
+  */
+ static bool mt7615_sleep_droppable(struct mt7615_dev *dev,
+ 				   struct mt76_queue *q, u8 *eid)
+@@ -418,8 +425,22 @@ static bool mt7615_sleep_droppable(struct mt7615_dev *dev,
+ 		return false;
+ 
+ 	*eid = rxd->eid;
+-	return !rxd->seq && (rxd->eid == MCU_EVENT_LP_INFO ||
+-			     rxd->eid == MCU_EVENT_TX_DONE);
++	switch (rxd->eid) {
++	case MCU_EVENT_LP_INFO:
++	case MCU_EVENT_TX_DONE:
++		return true;
++	case MCU_EVENT_BSS_ABSENCE: {
++		const struct mt76_connac_mcu_bss_event *ev = (const void *)(rxd + 1);
++
++		if (FIELD_GET(MT_DMA_CTL_SD_LEN0, ctrl) <
++		    sizeof(*rxd) + sizeof(*ev))
++			return false;
++		dev->soc->sleep.absent = ev->is_absent ? 1 : 0;
++		return true;
++	}
++	default:
++		return false;
++	}
+ }
+ 
+ /*
+@@ -617,6 +638,7 @@ void mt7615_sleep_start(struct mt7615_dev *dev)
+ 	u32 rfcr;
+ 
+ 	sl->start = ktime_get_boottime();
++	sl->absent = -1;
+ 	sl->next[MT_RXQ_MAIN] = dev->mt76.q_rx[MT_RXQ_MAIN].tail;
+ 	sl->next[MT_RXQ_MCU] = dev->mt76.q_rx[MT_RXQ_MCU].tail;
+ 
+@@ -807,4 +829,13 @@ void mt7615_sleep_end(struct mt7615_dev *dev)
+ 			 sl->irqs, n ? seen : " nothing");
+ 	mt7615_sleep_log_frame(dev);
+ 	mt7615_sleep_end_events(dev, rfcr_wake, ms);
++
++	/* the last BSS absence notice given back asleep, as awake */
++	if (sl->absent >= 0) {
++		if (sl->absent)
++			ieee80211_stop_queues(mt76_hw(dev));
++		else
++			ieee80211_wake_queues(mt76_hw(dev));
++		sl->absent = -1;
++	}
+ }
+-- 
+2.53.0
+

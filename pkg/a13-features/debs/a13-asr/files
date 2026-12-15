@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+image/overlay/usr/lib/a13-assistant/py
+image/overlay/etc/a13-assistant.conf
+image/overlay/usr/lib/a13-assistant/a13-assistant-settings

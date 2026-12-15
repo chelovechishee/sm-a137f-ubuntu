@@ -1,0 +1,136 @@
+Description: Soft ISP: parameters for the first frame, the gamma table index kept in range
+ +a13.8, on libcamera-a13-photo2.patch:
+ - DebayerParams: every member has a default (no black level, identity
+   matrix and gains, the IPA's default gamma and contrast, the autofocus
+   window off). The soft ISP hands the debayer the IPA's last parameters,
+   and the IPA's asynchronous computeParams() brings them back only after
+   the first frame has been queued: that frame used uninitialised heap
+   memory, and a black level of 1.0 or more read past the end of the
+   1024-entry gamma table (an abort with the C++ library's assertions,
+   about one camera start in 20). SoftwareIsp::configure() starts every
+   configuration from those defaults.
+ - DebayerCpu: the gamma table index from the black level and from the
+   gains (without the colour matrix) clamped to the table, NaN to 0; a
+   black level at the table's top no longer divides by zero.
+Author: chelovechishee
+Forwarded: not-needed
+---
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -17,23 +17,32 @@
+ 
+ namespace libcamera {
+ 
++/*
++ * A13 port: every member has a value from the start. The soft ISP hands
++ * the debayer the IPA's last parameters, which come back from the IPA's
++ * asynchronous computeParams() only after the first frame has gone to the
++ * debayer: that frame had uninitialised memory for them, and a black level
++ * of 1.0 or more read past the end of the gamma table. Until the IPA's
++ * own: no black level, identity matrix and gains, the IPA's default gamma
++ * (2.2) and contrast (1.0: tan(pi/4)), the autofocus window off.
++ */
+ struct DebayerParams {
+-	Matrix<float, 3, 3> combinedMatrix;
+-	RGB<float> blackLevel;
+-	float gamma;
+-	float contrastExp;
+-	RGB<float> gains;
++	Matrix<float, 3, 3> combinedMatrix = Matrix<float, 3, 3>::identity();
++	RGB<float> blackLevel = RGB<float>(0.0f);
++	float gamma = 1.0f / 2.2f;
++	float contrastExp = 1.0f;
++	RGB<float> gains = RGB<float>(1.0f);
+ 	/*
+ 	 * A13 port: the autofocus window (the middle of three: the
+ 	 * statistics add one half and one twice its size), in the sensor's
+ 	 * output (the capture buffer) pixels; an empty one turns the focus
+ 	 * statistics off.
+ 	 */
+-	uint32_t afX, afY, afWidth, afHeight;
++	uint32_t afX = 0, afY = 0, afWidth = 0, afHeight = 0;
+ 	/* A13 port: the autofocus' state (controls::AfStateEnum) */
+-	uint32_t afState;
++	uint32_t afState = 0;
+ 	/* A13 port: the last socket request the autofocus has taken */
+-	uint32_t afRequestSerial;
++	uint32_t afRequestSerial = 0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -1118,15 +1118,35 @@
+ 		helper.join();
+ }
+ 
++/*
++ * A13 port: an index into a table of size entries from a float: below 0 and
++ * NaN give 0, size - 1 or more gives size - 1.
++ */
++static unsigned int tableIndex(float value, unsigned int size)
++{
++	if (!(value > 0.0f))
++		return 0;
++	if (value >= static_cast<float>(size - 1))
++		return size - 1;
++	return static_cast<unsigned int>(value);
++}
++
+ void DebayerCpu::updateGammaTable(DebayerParams &params)
+ {
+ 	const RGB<float> blackLevel = params.blackLevel;
+-	/* Take let's say the green channel black level */
+-	const unsigned int blackIndex = blackLevel[1] * gammaTable_.size();
++	/*
++	 * Take let's say the green channel black level.
++	 * A13 port: kept in the table: a black level of 1.0 (255/255) or
++	 * more, or a NaN, indexed past its end (an abort with the C++
++	 * library's assertions on).
++	 */
++	const unsigned int blackIndex =
++		tableIndex(blackLevel[1] * gammaTable_.size(), gammaTable_.size());
+ 	const float gamma = params.gamma;
+ 	const float contrastExp = params.contrastExp;
+ 
+-	const float divisor = gammaTable_.size() - blackIndex - 1.0;
++	/* A13 port: at least 1, a black level at the table's top divided by 0 */
++	const float divisor = std::max(gammaTable_.size() - blackIndex - 1.0, 1.0);
+ 	for (unsigned int i = blackIndex; i < gammaTable_.size(); i++) {
+ 		float normalized = (i - blackIndex) / divisor;
+ 		/* Convert 0..2 to 0..infinity; avoid actual inifinity at tan(pi/2) */
+@@ -1213,12 +1233,12 @@
+ 			 * well above green's, and dark scenes turned purple.
+ 			 */
+ 			const RGB<float> black = params.blackLevel * static_cast<float>(gammaTableSize);
+-			const float top = gammaTableSize - 1;
+ 			for (unsigned int i = 0; i < kRGBLookupSize; i++) {
+ 				const float value = i / div;
+ 				auto lut = [&](unsigned int c) {
+ 					float v = black[c] + gains[c] * std::max(value - black[c], 0.0f);
+-					return gammaTable_[static_cast<unsigned int>(std::min(v, top))];
++					/* A13 port: NaN and negative gains kept in the table too */
++					return gammaTable_[tableIndex(v, gammaTableSize)];
+ 				};
+ 
+ 				/* Apply gamma after gain! */
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -298,6 +298,14 @@
+ {
+ 	ASSERT(ipa_ && debayer_);
+ 
++	/*
++	 * A13 port: the first frame of a configuration goes to the debayer
++	 * before the IPA's parameters for it are back: the defaults
++	 * (DebayerParams) for it, not the last session's (another mode's
++	 * autofocus window, say).
++	 */
++	debayerParams_ = DebayerParams();
++
+ 	int ret = ipa_->configure(configInfo);
+ 	if (ret < 0)
+ 		return ret;

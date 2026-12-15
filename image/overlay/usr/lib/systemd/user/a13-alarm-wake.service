@@ -1,0 +1,18 @@
+# GNOME Clocks' alarms ring though Clocks is closed (a13-alarm-wake): it
+# starts Clocks in the background shortly before each alarm and writes the
+# plan for a13-sleepd ($XDG_RUNTIME_DIR/a13-alarm-wake.json). Started with
+# the session (systemctl --global enable), not for system users (the GDM
+# greeter).
+[Unit]
+Description=Clocks' alarms ring with Clocks closed (a13-alarm-wake)
+PartOf=gnome-session.target
+After=gnome-session.target
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/bin/a13-alarm-wake
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=gnome-session.target

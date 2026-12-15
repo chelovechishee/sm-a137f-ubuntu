@@ -1,0 +1,3 @@
+# The Wi-Fi regulatory country (ISO 3166 alpha-2), for a13-wifi-country.
+# image/build-rootfs.sh writes WIFI_COUNTRY of the build here
+WIFI_COUNTRY=RU

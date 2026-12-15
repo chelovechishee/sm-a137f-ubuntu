@@ -1,0 +1,139 @@
+From bff586ffe5c7f2ed55c8852bef4277c96b337933 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 16:30:00 +0000
+Subject: [PATCH 109/131] clk: mediatek: mt6768-cam: open the gates the CAM
+ domain's power-off waits on
+
+The CAM power domain's bus protection is set in three steps before the
+power is cut, and the first one (INFRACFG PROTECTEN_1 bits 19 and 21)
+waits for the camera's masters to acknowledge. Bit 21 never does with
+CAMSYS's gates closed: on the phone the camera's DMA was left behind a
+set, unacknowledged protection even while streaming with the ISP's and
+larb 3's gates open.
+
+The vendor kernel (clk-mt6768-pg.c) treats CAMSYS's larb 3, DFP/VAD,
+ISP ("cam") and CCU gates, with MMSYS's SMI gate for the camera, as part
+of the domain: they are opened right after its power-on and closed only
+after the protection is set and the SRAM is off. Only the SMI gate can
+be one of the domain's clocks here: CAMSYS's gates are provided by a
+device inside the domain, whose runtime PM a clock enable would resume
+from within the domain's own power transition.
+
+So the clock driver now registers for the domain's power notifications
+and, just before a power-off (the domain still on), opens those four
+gates itself. The power-off resets them; if it fails, they stay open,
+which the clock framework's later enables and disables do not mind. The
+notifier is registered before the clocks, whose registration already
+powers the domain up and down once.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/clk/mediatek/clk-mt6768-pg.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/mediatek/clk-mt6768-cam.c | 71 ++++++++++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/mediatek/clk-mt6768-cam.c b/drivers/clk/mediatek/clk-mt6768-cam.c
+index 7103e58cf..8ebb3f292 100644
+--- a/drivers/clk/mediatek/clk-mt6768-cam.c
++++ b/drivers/clk/mediatek/clk-mt6768-cam.c
+@@ -8,11 +8,24 @@
+  * bits are the MT6765's. The registers sit inside the CAM power domain:
+  * read or written with the domain off, they stall the bus, so the driver
+  * keeps the domain on through runtime PM while it touches them.
++ *
++ * Before the domain powers off, its bus protection waits for the camera's
++ * masters to acknowledge, and one of them (bit 21 of the second bank)
++ * answers only with CAMSYS's gates open: the vendor kernel keeps those of
++ * larb 3, DFP/VAD, the ISP and the CCU open while the domain is on. They
++ * cannot be the domain's own clocks (enabling a clock here resumes this
++ * device, in the domain being switched), so the driver opens them itself
++ * when told the domain is about to power off. Powering off resets them;
++ * if the power-off fails, they stay open until the next one.
+  */
+ 
++#include <linux/bits.h>
+ #include <linux/clk-provider.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/regmap.h>
+ 
+ #include "clk-gate.h"
+ #include "clk-mtk.h"
+@@ -25,6 +38,9 @@ static const struct mtk_gate_regs cam_cg_regs = {
+ 	.sta_ofs = 0x0,
+ };
+ 
++#define CAM_CG_CLR		0x8
++#define CAM_CG_BUS_PROT		(BIT(0) | BIT(1) | BIT(6) | BIT(12))
++
+ #define GATE_CAM(_id, _name, _shift)					\
+ 	GATE_MTK(_id, _name, "cam_ck", &cam_cg_regs, _shift,		\
+ 		 &mtk_clk_gate_ops_setclr)
+@@ -53,9 +69,60 @@ static const struct of_device_id of_match_clk_mt6768_cam[] = {
+ };
+ MODULE_DEVICE_TABLE(of, of_match_clk_mt6768_cam);
+ 
++struct clk_mt6768_cam {
++	struct notifier_block nb;
++	struct regmap *regmap;
++};
++
++static int clk_mt6768_cam_genpd_event(struct notifier_block *nb,
++				      unsigned long action, void *data)
++{
++	struct clk_mt6768_cam *cam = container_of(nb, struct clk_mt6768_cam, nb);
++
++	/* Still powered: open the gates the bus protection waits on */
++	if (action == GENPD_NOTIFY_PRE_OFF)
++		regmap_write(cam->regmap, CAM_CG_CLR, CAM_CG_BUS_PROT);
++
++	return NOTIFY_OK;
++}
++
++static int clk_mt6768_cam_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct clk_mt6768_cam *cam;
++	int ret;
++
++	cam = devm_kzalloc(dev, sizeof(*cam), GFP_KERNEL);
++	if (!cam)
++		return -ENOMEM;
++
++	cam->regmap = device_node_to_regmap(dev->of_node);
++	if (IS_ERR(cam->regmap))
++		return PTR_ERR(cam->regmap);
++
++	/* Before the clocks: their registration powers the domain up and off */
++	cam->nb.notifier_call = clk_mt6768_cam_genpd_event;
++	ret = dev_pm_genpd_add_notifier(dev, &cam->nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "no notifier on the CAM power domain\n");
++
++	/* mtk_clk_simple_probe() keeps its own data as the driver data */
++	ret = mtk_clk_simple_probe(pdev);
++	if (ret)
++		dev_pm_genpd_remove_notifier(dev);
++
++	return ret;
++}
++
++static void clk_mt6768_cam_remove(struct platform_device *pdev)
++{
++	mtk_clk_simple_remove(pdev);
++	dev_pm_genpd_remove_notifier(&pdev->dev);
++}
++
+ static struct platform_driver clk_mt6768_cam_drv = {
+-	.probe = mtk_clk_simple_probe,
+-	.remove = mtk_clk_simple_remove,
++	.probe = clk_mt6768_cam_probe,
++	.remove = clk_mt6768_cam_remove,
+ 	.driver = {
+ 		.name = "clk-mt6768-cam",
+ 		.of_match_table = of_match_clk_mt6768_cam,
+-- 
+2.53.0
+

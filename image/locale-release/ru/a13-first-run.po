@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Russian for a13-first-run (the release image's first run).
+msgid ""
+msgstr ""
+"Project-Id-Version: a13-first-run\n"
+"PO-Revision-Date: 2026-12-12 00:00+0000\n"
+"Last-Translator: A13 phone\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "Welcome"
+msgstr "Добро пожаловать"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Next"
+msgstr "Далее"
+
+msgid "Text size"
+msgstr "Размер текста"
+
+msgid "Pick the size that is easy to read. The whole phone changes with it; the quick settings change it later."
+msgstr "Выберите размер, который удобно читать. Вместе с ним меняется весь телефон; потом его можно изменить в быстрых настройках."
+
+#, python-format
+msgid "Text size %d percent"
+msgstr "Размер текста %d процентов"
+
+msgid "Anna"
+msgstr "Анна"
+
+msgid "Running ten minutes late. See you at the station!"
+msgstr "Опаздываю на десять минут. Встретимся на вокзале!"
+
+msgid "The phone speaks your language once its language package is in: it comes from the internet, about 70 MB."
+msgstr "Телефон заговорит на вашем языке, когда будет установлен языковой пакет: он загружается из интернета, около 70 МБ."
+
+msgid "Language package"
+msgstr "Языковой пакет"
+
+msgid "Some apps show the language only after the phone is restarted."
+msgstr "Некоторые приложения переходят на этот язык только после перезагрузки телефона."
+
+msgid "Mobile network"
+msgstr "Мобильная сеть"
+
+msgid "The first time, the phone can take up to 15 minutes to find the mobile network. Until then it shows no signal: that is normal. Keep it switched on."
+msgstr "В первый раз телефон может искать мобильную сеть до 15 минут. До этого он показывает, что сигнала нет: это нормально. Не выключайте его."
+
+msgid "The SIM card asks for its PIN"
+msgstr "SIM-карта просит ПИН-код"
+
+msgid "This phone cannot unlock it yet. Turn the SIM PIN off in another phone, then put the card back."
+msgstr "Этот телефон пока не умеет её разблокировать. Отключите ПИН-код SIM-карты в другом телефоне и вставьте карту обратно."
+
+msgid "All set"
+msgstr "Всё готово"
+
+msgid "More is in Settings, when you want it:"
+msgstr "Остальное — в Настройках, когда понадобится:"
+
+msgid "Extras"
+msgstr "Дополнения"
+
+msgid "Office, Android apps, Maps, the assistant and more"
+msgstr "Офис, приложения Android, Карты, ассистент и другое"
+
+msgid "Face unlock"
+msgstr "Разблокировка лицом"
+
+msgid "Unlock by looking at the phone"
+msgstr "Разблокировка взглядом на телефон"
+
+msgid "Lock screen"
+msgstr "Экран блокировки"
+
+msgid "A picture or a moving background"
+msgstr "Картинка или движущийся фон"
+
+msgid "Find my phone"
+msgstr "Найти телефон"
+
+msgid "Make it ring or tell where it is, by SMS"
+msgstr "Позвонить на него или узнать, где он, по SMS"
+
+msgid "Installed"
+msgstr "Установлен"
+
+msgid "Downloading and installing…"
+msgstr "Загружается и устанавливается…"
+
+msgid "Comes as soon as the phone is on Wi-Fi"
+msgstr "Загрузится, как только телефон подключится к Wi-Fi"
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "Office"
+msgstr "Офис"
+
+msgid "Maps"
+msgstr "Карты"
+
+msgid "Weather"
+msgstr "Погода"
+
+msgid "Voice recorder"
+msgstr "Диктофон"
+
+msgid "Music and video"
+msgstr "Музыка и видео"
+
+msgid "Assistant"
+msgstr "Ассистент"
+
+msgid "Voice input"
+msgstr "Голосовой ввод"
+
+msgid "Screen reader"
+msgstr "Экранный диктор"
+
+msgid "Chinese, Japanese and Korean fonts"
+msgstr "Шрифты для китайского, японского и корейского"
+
+#, python-format
+msgid "%.1f GB"
+msgstr "%.1f ГБ"
+
+#, python-format
+msgid "%d MB"
+msgstr "%d МБ"
+
+msgid "The packages were not found. Try again later in Settings > Extras."
+msgstr "Пакеты не найдены. Попробуйте позже в Настройках > Дополнения."
+
+msgid "Get more apps"
+msgstr "Ещё приложения"
+
+msgid "Pick what you want: it comes from the internet. Settings > Extras adds or removes these later, and has more."
+msgstr "Выберите, что нужно: это загрузится из интернета. Потом их можно добавить или удалить в Настройках > Дополнения, там есть и другие."
+
+msgid "Install"
+msgstr "Установить"
+
+#, python-format
+msgid "%(download)s to download, %(disk)s on the phone"
+msgstr "загрузка %(download)s, на телефоне %(disk)s"
+
+#, python-format
+msgid "then %s more when first used"
+msgstr "и ещё %s при первом запуске"
+
+msgid "Already on the phone"
+msgstr "Уже на телефоне"
+
+msgid "Connect to Wi-Fi first: the apps come from the internet."
+msgstr "Сначала подключитесь к Wi-Fi: приложения загружаются из интернета."
+
+msgid "Getting the list of apps…"
+msgstr "Загружается список приложений…"
+
+msgid "The list of apps is not here yet. Settings > Extras has them once the phone has updated."
+msgstr "Списка приложений пока нет. Они появятся в Настройках > Дополнения, когда телефон обновится."
+
+msgid "Installing… The phone may ask for your PIN. It goes on if you finish here."
+msgstr "Устанавливается… Телефон может спросить PIN-код. Установка продолжится, даже если закрыть это окно."
+
+#, python-format
+msgid "Installing… %d %%"
+msgstr "Устанавливается… %d %%"
+
+msgid "Installed. The new apps are in the app grid."
+msgstr "Готово. Новые приложения — в списке приложений."
+
+#, python-format
+msgid "Not installed: %s"
+msgstr "Не установлено: %s"
+
+msgid "PackageKit gave no reason"
+msgstr "PackageKit не сообщил причину"
+
+msgid "the PIN was not given. Press Install again and enter it."
+msgstr "PIN-код не введён. Нажмите «Установить» ещё раз и введите его."
+
+msgid "another install is running. Try again in a few minutes."
+msgstr "идёт другая установка. Попробуйте через несколько минут."
+
+msgid "Settings > Extras can try again."
+msgstr "Можно попробовать ещё раз в Настройках > Дополнения."

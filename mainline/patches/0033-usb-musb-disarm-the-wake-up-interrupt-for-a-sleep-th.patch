@@ -1,0 +1,65 @@
+From 95c76c08e8b00079cf2b1a084270f191bde55fdd Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:34 +0000
+Subject: [PATCH 33/84] usb: musb: disarm the wake-up interrupt for a sleep
+ that may not use it
+
+musb_core arms its interrupt for wake-up at probe. Unless the controller
+may wake the system, disarm it over a system sleep and arm it again at
+resume: on the Galaxy A13 (device mode, the cable to a PC) the host's
+activity ended every suspend to idle at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/musb/musb_core.c | 15 +++++++++++++++
+ drivers/usb/musb/musb_core.h |  1 +
+ 2 files changed, 16 insertions(+)
+
+diff --git a/drivers/usb/musb/musb_core.c b/drivers/usb/musb/musb_core.c
+index 73ac25f53..d518a4291 100644
+--- a/drivers/usb/musb/musb_core.c
++++ b/drivers/usb/musb/musb_core.c
+@@ -2838,6 +2838,16 @@ static int musb_suspend(struct device *dev)
+ 	musb_save_context(musb);
+ 
+ 	spin_unlock_irqrestore(&musb->lock, flags);
++
++	/*
++	 * The IRQ was armed for wakeup at probe; unless the controller may
++	 * wake the system, disarm it for the sleep, or the activity of a
++	 * connected host ends every sleep at once
++	 */
++	if (musb->irq_wake && !device_may_wakeup(dev) &&
++	    !disable_irq_wake(musb->nIrq))
++		musb->irq_wake_held = 1;
++
+ 	return 0;
+ }
+ 
+@@ -2859,6 +2869,11 @@ static int musb_resume(struct device *dev)
+ 	 * unconditionally.
+ 	 */
+ 
++	if (musb->irq_wake_held) {
++		enable_irq_wake(musb->nIrq);
++		musb->irq_wake_held = 0;
++	}
++
+ 	musb_restore_context(musb);
+ 
+ 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
+diff --git a/drivers/usb/musb/musb_core.h b/drivers/usb/musb/musb_core.h
+index 91b5b6b66..087bf276f 100644
+--- a/drivers/usb/musb/musb_core.h
++++ b/drivers/usb/musb/musb_core.h
+@@ -343,6 +343,7 @@ struct musb {
+ 
+ 	int nIrq;
+ 	unsigned		irq_wake:1;
++	unsigned		irq_wake_held:1;	/* disarmed for a system sleep */
+ 
+ 	struct musb_hw_ep	 endpoints[MUSB_C_NUM_EPS];
+ #define control_ep		endpoints
+-- 
+2.53.0
+

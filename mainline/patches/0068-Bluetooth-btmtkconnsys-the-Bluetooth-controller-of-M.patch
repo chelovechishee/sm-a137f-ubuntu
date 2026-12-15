@@ -1,0 +1,901 @@
+From 6fecfb7fb9bf271113868d505418424fd54efbc4 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 68/84] Bluetooth: btmtkconnsys: the Bluetooth controller of
+ MediaTek's CONNSYS
+
+On SoCs such as the MT6768 the Bluetooth controller is a core of
+CONNSYS, its radio on the A-die. It has no bus of its own: its HCI
+packets pass over BTIF to the block's MCU, framed by MediaTek's STP on
+the Bluetooth channel. mtk-connsys powers the block, places the ROM
+patches and patches the MCU; one WMT command then turns the controller
+on, and it talks H4.
+
+Open turns the controller on, close turns it off and lets the block power
+down unless Wi-Fi holds it; each open meets a freshly started controller,
+so the setup runs every time. The setup gives the controller the phone's
+radio settings, as the vendor's Android library does: the phone's
+Bluetooth NVRAM record (radio, TX power offsets, sleep) and the vendor
+commands of its BT_FW.cfg, both read from the phone through the firmware
+loader (not in the tree). The controller's own address is MediaTek's
+default: it starts unconfigured until userspace sets the phone's address
+(mgmt's Set Public Address), which the core then gives it at every setup.
+
+bt_sleep and vendor_init are module parameters, for testing.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0), vendor/mediatek/kernel_modules/connectivity/bt/mt66xx/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/bluetooth/Kconfig        |  13 +
+ drivers/bluetooth/Makefile       |   1 +
+ drivers/bluetooth/btmtkconnsys.c | 822 +++++++++++++++++++++++++++++++
+ 3 files changed, 836 insertions(+)
+ create mode 100644 drivers/bluetooth/btmtkconnsys.c
+
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 4e8c24d75..fe0bf26b1 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -413,6 +413,19 @@ config BT_MTKUART
+ 	  Say Y here to compile support for MediaTek Bluetooth UART devices
+ 	  into the kernel or say M to compile it as module (btmtkuart).
+ 
++config BT_MTKCONNSYS
++	tristate "MediaTek CONNSYS Bluetooth"
++	depends on MTK_CONNSYS || COMPILE_TEST
++	depends on USB || !BT_HCIBTUSB_MTK
++	select BT_MTK
++	help
++	  The Bluetooth controller inside the CONNSYS block of MediaTek SoCs
++	  such as the MT6768, reached over BTIF through the block's own
++	  driver (MTK_CONNSYS).
++
++	  Say Y here to compile support for it into the kernel or say M to
++	  compile it as module (btmtkconnsys).
++
+ config BT_QCOMSMD
+ 	tristate "Qualcomm SMD based HCI support"
+ 	depends on RPMSG || (COMPILE_TEST && RPMSG=n)
+diff --git a/drivers/bluetooth/Makefile b/drivers/bluetooth/Makefile
+index e6b1c1180..c8f182159 100644
+--- a/drivers/bluetooth/Makefile
++++ b/drivers/bluetooth/Makefile
+@@ -20,6 +20,7 @@ obj-$(CONFIG_BT_MRVL)		+= btmrvl.o
+ obj-$(CONFIG_BT_MRVL_SDIO)	+= btmrvl_sdio.o
+ obj-$(CONFIG_BT_MTKSDIO)	+= btmtksdio.o
+ obj-$(CONFIG_BT_MTKUART)	+= btmtkuart.o
++obj-$(CONFIG_BT_MTKCONNSYS)	+= btmtkconnsys.o
+ obj-$(CONFIG_BT_QCOMSMD)	+= btqcomsmd.o
+ obj-$(CONFIG_BT_BCM)		+= btbcm.o
+ obj-$(CONFIG_BT_RTL)		+= btrtl.o
+diff --git a/drivers/bluetooth/btmtkconnsys.c b/drivers/bluetooth/btmtkconnsys.c
+new file mode 100644
+index 000000000..8bd2a5fbb
+--- /dev/null
++++ b/drivers/bluetooth/btmtkconnsys.c
+@@ -0,0 +1,822 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek CONNSYS Bluetooth: the controller inside the SoC's CONNSYS block
++ *
++ * On SoCs such as the MT6768 the Bluetooth controller is a core of CONNSYS,
++ * the block for Wi-Fi, Bluetooth, GPS and FM, with its radio on the A-die
++ * beside the SoC. It has no bus of its own: its HCI packets pass over BTIF,
++ * the AP's byte link to the block's MCU, framed by MediaTek's STP, on the
++ * Bluetooth channel. The block's driver (mtk-connsys) powers the block,
++ * places the ROM patches of the MCU and of the controller into the block's
++ * DRAM and patches the MCU over BTIF; the controller is then turned on by
++ * one WMT command and talks H4, the packet type first.
++ *
++ * This driver holds the block while the controller is open: open turns the
++ * controller on (mtk_connsys_get(), mtk_connsys_func_on()), close turns it
++ * off and lets the block power down unless Wi-Fi holds it. Each open meets
++ * a freshly started controller, so the setup runs every time.
++ *
++ * The setup gives the controller the phone's radio settings, as the
++ * vendor's Android library does: from the phone's Bluetooth NVRAM record
++ * (radio, TX power offsets, sleep) and the vendor commands of its
++ * BT_FW.cfg, both read from the phone through the firmware loader. The
++ * controller's own address is MediaTek's default, never the phone's: the
++ * controller starts unconfigured until userspace sets the phone's address
++ * (mgmt's Set Public Address, from the phone's factory data), which the
++ * core then gives it at every setup.
++ */
++
++#include <linux/ctype.h>
++#include <linux/firmware.h>
++#include <linux/kernel.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/skbuff.h>
++#include <linux/soc/mediatek/mtk-connsys.h>
++/* btmtk.h's struct btmtk_data names USB types */
++#include <linux/usb.h>
++#include <linux/workqueue.h>
++
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++
++#include "btmtk.h"
++
++#define VERSION "0.2"
++
++/*
++ * The phone's Bluetooth NVRAM record (Android: /nvdata/APCFG/APRDEB/BT_Addr,
++ * reached here through a link in the firmware search path) and the
++ * vendor's configuration (/vendor/firmware/BT_FW.cfg). Both stay in the
++ * phone; neither is required.
++ */
++#define BTMTKCONNSYS_NVRAM	"mediatek/mt6768/bt_nvram.bin"
++#define BTMTKCONNSYS_CFG	"BT_FW.cfg"
++
++/*
++ * The record's fields used here, as the vendor's library sends them for
++ * this generation of CONNSYS: the address (most significant byte first),
++ * the radio settings and their extension, the sleep settings and the TX
++ * power offsets and their extension.
++ */
++#define NV_ADDR			0x00
++#define NV_RADIO		0x0c
++#define NV_RADIO_LEN		6
++#define NV_SLEEP		0x12
++#define NV_SLEEP_LEN		7
++#define NV_TX_POWER		0x1b
++#define NV_TX_POWER_LEN		3
++#define NV_RADIO_EXT		0x24
++#define NV_RADIO_EXT_LEN	2
++#define NV_TX_POWER_EXT		0x26
++#define NV_TX_POWER_EXT_LEN	13
++#define NV_MIN_LEN		(NV_TX_POWER_EXT + NV_TX_POWER_EXT_LEN)
++
++/* MediaTek's vendor commands for them */
++#define MTK_OP_SET_RADIO	0xfc79
++#define MTK_OP_SET_SLEEP	0xfc7a
++#define MTK_OP_SET_TX_POWER	0xfc93
++
++/* BT_FW.cfg: "VENDOR_CMD: <opcode low> <opcode high> <length> <parameters>" */
++#define CFG_MAX_CMDS		8
++
++/*
++ * Over suspend to idle with CONNSYS kept powered (the Wi-Fi device stays
++ * connected), the controller may stay on as the core left it: no restart
++ * after the sleep. Its interrupt is not a wake source: what it sends
++ * meanwhile waits for the resume.
++ */
++static bool bt_sleep = true;
++module_param(bt_sleep, bool, 0644);
++MODULE_PARM_DESC(bt_sleep,
++		 "Over suspend to idle with CONNSYS powered (Wi-Fi kept), the controller stays on (default); off: turned off, restarted after the sleep");
++
++enum {
++	VENDOR_RADIO = BIT(0),
++	VENDOR_TX_POWER = BIT(1),
++	VENDOR_SLEEP = BIT(2),
++	VENDOR_CFG = BIT(3),
++};
++
++static uint vendor_init = VENDOR_RADIO | VENDOR_TX_POWER | VENDOR_SLEEP |
++			  VENDOR_CFG;
++module_param(vendor_init, uint, 0644);
++MODULE_PARM_DESC(vendor_init,
++		 "settings given at setup: 1 radio, 2 TX power, 4 sleep, 8 BT_FW.cfg's commands (default 15)");
++
++struct btmtkconnsys_cmd {
++	u16 opcode;
++	u8 len;
++	u8 param[U8_MAX];
++};
++
++struct btmtkconnsys_dev {
++	struct device *dev;
++	struct hci_dev *hdev;
++
++	/*
++	 * lock protects conn: the block while the controller is on, NULL
++	 * while it is closed or released for a system sleep.
++	 */
++	struct mutex lock;
++	struct mtk_connsys *conn;
++	/*
++	 * A system sleep turned the open controller off (released): it is
++	 * turned on again by the first packet or by reset_work, which then
++	 * has the core start it afresh (need_reset).
++	 */
++	bool released;
++	bool need_reset;
++	bool suspended;		/* between suspend and resume: nothing turns on */
++	struct work_struct reset_work;
++
++	/* H4 packets to the controller, sent from a work item: STP waits */
++	struct sk_buff_head txq;
++	struct work_struct tx_work;
++
++	/*
++	 * The H4 stream from the controller, from the BTIF interrupt's
++	 * thread: a packet may span STP packets.
++	 */
++	struct sk_buff *rx_skb;
++	size_t rx_want;		/* the bytes still missing of the header or body */
++	bool rx_body;		/* the header is in, rx_want counts the body */
++	u32 rx_dropped;
++
++	/*
++	 * The phone's settings, read at the first setup that finds them
++	 * and kept: later setups (after a system sleep, too) need no files.
++	 * Only the setup touches them, under the core's request lock.
++	 */
++	u8 *nvram;		/* the NVRAM record, NV_MIN_LEN bytes or more */
++	struct btmtkconnsys_cmd *cfg;	/* BT_FW.cfg's commands */
++	unsigned int cfg_cmds;
++	bool cfg_read;		/* BT_FW.cfg read (it may have no commands) */
++};
++
++static int btmtkconnsys_hdr_len(u8 type)
++{
++	switch (type) {
++	case HCI_EVENT_PKT:
++		return HCI_EVENT_HDR_SIZE;
++	case HCI_ACLDATA_PKT:
++		return HCI_ACL_HDR_SIZE;
++	case HCI_SCODATA_PKT:
++		return HCI_SCO_HDR_SIZE;
++	case HCI_ISODATA_PKT:
++		return HCI_ISO_HDR_SIZE;
++	default:
++		return -EILSEQ;
++	}
++}
++
++static size_t btmtkconnsys_body_len(struct sk_buff *skb)
++{
++	switch (hci_skb_pkt_type(skb)) {
++	case HCI_EVENT_PKT:
++		return hci_event_hdr(skb)->plen;
++	case HCI_ACLDATA_PKT:
++		return __le16_to_cpu(hci_acl_hdr(skb)->dlen);
++	case HCI_SCODATA_PKT:
++		return hci_sco_hdr(skb)->dlen;
++	default:
++		return hci_iso_data_len(__le16_to_cpu(hci_iso_hdr(skb)->dlen));
++	}
++}
++
++static void btmtkconnsys_rx_drop(struct btmtkconnsys_dev *bdev)
++{
++	kfree_skb(bdev->rx_skb);
++	bdev->rx_skb = NULL;
++	bdev->hdev->stat.err_rx++;
++}
++
++/* mtk-connsys's callback: a piece of the H4 stream, in thread context */
++static void btmtkconnsys_rx(void *priv, const u8 *data, size_t len)
++{
++	struct btmtkconnsys_dev *bdev = priv;
++	struct hci_dev *hdev = bdev->hdev;
++	struct sk_buff *skb;
++	size_t n;
++	int hlen;
++
++	hdev->stat.byte_rx += len;
++
++	while (len) {
++		if (!bdev->rx_skb) {
++			hlen = btmtkconnsys_hdr_len(*data);
++			if (hlen < 0) {
++				/* lost sync: the rest of this packet goes */
++				if (!bdev->rx_dropped++)
++					bt_dev_warn(hdev, "unknown packet type %02x",
++						    *data);
++				hdev->stat.err_rx++;
++				return;
++			}
++
++			skb = bt_skb_alloc(HCI_MAX_FRAME_SIZE, GFP_KERNEL);
++			if (!skb) {
++				hdev->stat.err_rx++;
++				return;
++			}
++			hci_skb_pkt_type(skb) = *data;
++			bdev->rx_skb = skb;
++			bdev->rx_want = hlen;
++			bdev->rx_body = false;
++			data++;
++			len--;
++			continue;
++		}
++
++		skb = bdev->rx_skb;
++		n = min(len, bdev->rx_want);
++		skb_put_data(skb, data, n);
++		data += n;
++		len -= n;
++		bdev->rx_want -= n;
++		if (bdev->rx_want)
++			continue;
++
++		if (!bdev->rx_body) {
++			bdev->rx_body = true;
++			bdev->rx_want = btmtkconnsys_body_len(skb);
++			if (bdev->rx_want > skb_tailroom(skb)) {
++				bt_dev_err(hdev, "packet type %u of %zu bytes",
++					   hci_skb_pkt_type(skb), bdev->rx_want);
++				btmtkconnsys_rx_drop(bdev);
++				return;
++			}
++			if (bdev->rx_want)
++				continue;
++		}
++
++		switch (hci_skb_pkt_type(skb)) {
++		case HCI_EVENT_PKT:
++			hdev->stat.evt_rx++;
++			break;
++		case HCI_ACLDATA_PKT:
++			hdev->stat.acl_rx++;
++			break;
++		case HCI_SCODATA_PKT:
++			hdev->stat.sco_rx++;
++			break;
++		}
++		bdev->rx_skb = NULL;
++		hci_recv_frame(hdev, skb);
++	}
++}
++
++static int btmtkconnsys_power_on(struct btmtkconnsys_dev *bdev);
++
++/*
++ * Under bdev->lock: after a system sleep, the controller on again before
++ * anything is sent to it (the core's resume sends commands at once).
++ */
++static void btmtkconnsys_wake(struct btmtkconnsys_dev *bdev)
++{
++	if (!bdev->released || bdev->suspended)
++		return;
++	bdev->released = false;
++	btmtkconnsys_power_on(bdev);
++}
++
++static void btmtkconnsys_tx_work(struct work_struct *work)
++{
++	struct btmtkconnsys_dev *bdev = container_of(work, struct btmtkconnsys_dev,
++						     tx_work);
++	struct hci_dev *hdev = bdev->hdev;
++	struct sk_buff *skb;
++	int err;
++
++	mutex_lock(&bdev->lock);
++	btmtkconnsys_wake(bdev);
++	while ((skb = skb_dequeue(&bdev->txq))) {
++		err = bdev->conn ? mtk_connsys_send(bdev->conn, MTK_CONNSYS_FUNC_BT,
++						    skb->data, skb->len) : -ENODEV;
++		if (err) {
++			bt_dev_err_ratelimited(hdev, "packet not sent: %d", err);
++			hdev->stat.err_tx++;
++			kfree_skb(skb);
++			continue;
++		}
++
++		switch (hci_skb_pkt_type(skb)) {
++		case HCI_COMMAND_PKT:
++			hdev->stat.cmd_tx++;
++			break;
++		case HCI_ACLDATA_PKT:
++			hdev->stat.acl_tx++;
++			break;
++		case HCI_SCODATA_PKT:
++			hdev->stat.sco_tx++;
++			break;
++		}
++		hdev->stat.byte_tx += skb->len;
++		kfree_skb(skb);
++	}
++	mutex_unlock(&bdev->lock);
++}
++
++static int btmtkconnsys_send(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btmtkconnsys_dev *bdev = hci_get_drvdata(hdev);
++
++	switch (hci_skb_pkt_type(skb)) {
++	case HCI_COMMAND_PKT:
++	case HCI_ACLDATA_PKT:
++	case HCI_SCODATA_PKT:
++	case HCI_ISODATA_PKT:
++		break;
++	default:
++		return -EILSEQ;
++	}
++
++	/* H4: the packet type first */
++	memcpy(skb_push(skb, 1), &hci_skb_pkt_type(skb), 1);
++	skb_queue_tail(&bdev->txq, skb);
++	schedule_work(&bdev->tx_work);
++
++	return 0;
++}
++
++/* Under bdev->lock: the block up, the controller on */
++static int btmtkconnsys_power_on(struct btmtkconnsys_dev *bdev)
++{
++	struct mtk_connsys *conn;
++	int err;
++
++	conn = mtk_connsys_get(bdev->dev);
++	if (IS_ERR(conn)) {
++		dev_err(bdev->dev, "CONNSYS not started: %ld\n", PTR_ERR(conn));
++		return PTR_ERR(conn);
++	}
++
++	kfree_skb(bdev->rx_skb);
++	bdev->rx_skb = NULL;
++	bdev->rx_dropped = 0;
++	err = mtk_connsys_func_on(conn, MTK_CONNSYS_FUNC_BT, btmtkconnsys_rx,
++				  bdev);
++	if (err) {
++		dev_err(bdev->dev, "controller not turned on: %d\n", err);
++		mtk_connsys_put(conn);
++		return err;
++	}
++	bdev->conn = conn;
++
++	return 0;
++}
++
++/* Under bdev->lock: the controller off, the block released */
++static void btmtkconnsys_power_off(struct btmtkconnsys_dev *bdev)
++{
++	if (!bdev->conn)
++		return;
++
++	mtk_connsys_func_off(bdev->conn, MTK_CONNSYS_FUNC_BT);
++	mtk_connsys_put(bdev->conn);
++	bdev->conn = NULL;
++	/* the callback is not running: func_off synchronized with it */
++	kfree_skb(bdev->rx_skb);
++	bdev->rx_skb = NULL;
++	if (bdev->rx_dropped)
++		dev_warn(bdev->dev, "%u packets of unknown type\n", bdev->rx_dropped);
++}
++
++static int btmtkconnsys_open(struct hci_dev *hdev)
++{
++	struct btmtkconnsys_dev *bdev = hci_get_drvdata(hdev);
++	int err;
++
++	mutex_lock(&bdev->lock);
++	bdev->released = false;
++	bdev->need_reset = false;
++	err = btmtkconnsys_power_on(bdev);
++	mutex_unlock(&bdev->lock);
++
++	return err;
++}
++
++static int btmtkconnsys_close(struct hci_dev *hdev)
++{
++	struct btmtkconnsys_dev *bdev = hci_get_drvdata(hdev);
++
++	cancel_work_sync(&bdev->tx_work);
++	skb_queue_purge(&bdev->txq);
++
++	mutex_lock(&bdev->lock);
++	btmtkconnsys_power_off(bdev);
++	bdev->released = false;
++	bdev->need_reset = false;
++	mutex_unlock(&bdev->lock);
++
++	return 0;
++}
++
++static int btmtkconnsys_flush(struct hci_dev *hdev)
++{
++	struct btmtkconnsys_dev *bdev = hci_get_drvdata(hdev);
++
++	skb_queue_purge(&bdev->txq);
++	return 0;
++}
++
++/*
++ * BT_FW.cfg, the vendor's text file: "name: value" lines and '#'
++ * comments. Its "VENDOR_CMD:" lines are HCI commands, as bytes: the
++ * opcode (low byte first), the parameters' length, the parameters. Its
++ * coexistence values are not used: the vendor sends them only on later
++ * generations of CONNSYS.
++ */
++static void btmtkconnsys_parse_cfg(struct btmtkconnsys_dev *bdev,
++				   const u8 *data, size_t size)
++{
++	static const char key[] = "VENDOR_CMD:";
++	struct btmtkconnsys_cmd *cmds, *cmd;
++	unsigned int bad = 0, n = 0;
++	char line[256], *s, *tok;
++	u8 buf[3 + U8_MAX];
++	size_t len, i;
++
++	cmds = devm_kcalloc(bdev->dev, CFG_MAX_CMDS, sizeof(*cmds), GFP_KERNEL);
++	if (!cmds)
++		return;
++
++	while (size) {
++		len = strnlen((const char *)data, size);
++		s = memchr(data, '\n', len);
++		if (s)
++			len = (const u8 *)s - data;
++		if (len < sizeof(line)) {
++			memcpy(line, data, len);
++			line[len] = '\0';
++		} else {
++			line[0] = '\0';
++			bad++;
++		}
++		data += min(len + 1, size);
++		size -= min(len + 1, size);
++
++		s = strim(line);
++		if (!str_has_prefix(s, key))
++			continue;
++		s += strlen(key);
++
++		i = 0;
++		while ((tok = strsep(&s, " \t"))) {
++			if (!*tok)
++				continue;
++			if (i == sizeof(buf) || kstrtou8(tok, 0, &buf[i])) {
++				i = 0;
++				break;
++			}
++			i++;
++		}
++		if (i < 3 || i != 3 + buf[2] || n == CFG_MAX_CMDS) {
++			bad++;
++			continue;
++		}
++
++		cmd = &cmds[n++];
++		cmd->opcode = buf[0] | buf[1] << 8;
++		cmd->len = buf[2];
++		memcpy(cmd->param, buf + 3, cmd->len);
++	}
++
++	if (bad)
++		dev_warn(bdev->dev, "%s: %u lines not understood\n",
++			 BTMTKCONNSYS_CFG, bad);
++	bdev->cfg = cmds;
++	bdev->cfg_cmds = n;
++	bdev->cfg_read = true;
++}
++
++/* The phone's files, until both are found: missing ones are not an error */
++static void btmtkconnsys_load(struct btmtkconnsys_dev *bdev)
++{
++	const struct firmware *fw;
++
++	if (!bdev->nvram &&
++	    !firmware_request_nowarn(&fw, BTMTKCONNSYS_NVRAM, bdev->dev)) {
++		if (fw->size < NV_MIN_LEN)
++			dev_warn(bdev->dev, "%s: %zu bytes, too short\n",
++				 BTMTKCONNSYS_NVRAM, fw->size);
++		else if (!memchr_inv(fw->data, 0, NV_MIN_LEN))
++			dev_warn(bdev->dev, "%s: empty\n", BTMTKCONNSYS_NVRAM);
++		else
++			bdev->nvram = devm_kmemdup(bdev->dev, fw->data,
++						   NV_MIN_LEN, GFP_KERNEL);
++		release_firmware(fw);
++	}
++
++	if (!bdev->cfg_read &&
++	    !firmware_request_nowarn(&fw, BTMTKCONNSYS_CFG, bdev->dev)) {
++		btmtkconnsys_parse_cfg(bdev, fw->data, fw->size);
++		release_firmware(fw);
++	}
++}
++
++/* A vendor command answered by Command Complete: its status, or an error */
++static int btmtkconnsys_vendor_cmd(struct hci_dev *hdev, u16 opcode, u32 len,
++				   const void *param, const char *what)
++{
++	int ret;
++
++	ret = __hci_cmd_sync_status(hdev, opcode, len, param, HCI_INIT_TIMEOUT);
++	if (ret)
++		bt_dev_warn(hdev, "%s (%04x): %s %d", what, opcode,
++			    ret < 0 ? "error" : "status", ret);
++	return ret;
++}
++
++/*
++ * The phone's settings, in the vendor's order: radio, TX power, sleep,
++ * a reset, then BT_FW.cfg's commands. A setting the controller refuses is
++ * left at its default; one it does not answer ends the list.
++ */
++static void btmtkconnsys_vendor_init(struct hci_dev *hdev)
++{
++	struct btmtkconnsys_dev *bdev = hci_get_drvdata(hdev);
++	const u8 *nv = bdev->nvram;
++	unsigned int i, done = 0;
++	u8 p[NV_TX_POWER_LEN + NV_TX_POWER_EXT_LEN];
++	int ret;
++
++	if (nv && (vendor_init & VENDOR_RADIO)) {
++		memcpy(p, nv + NV_RADIO, NV_RADIO_LEN);
++		memcpy(p + NV_RADIO_LEN, nv + NV_RADIO_EXT, NV_RADIO_EXT_LEN);
++		ret = btmtkconnsys_vendor_cmd(hdev, MTK_OP_SET_RADIO,
++					      NV_RADIO_LEN + NV_RADIO_EXT_LEN,
++					      p, "radio settings");
++		if (ret < 0)
++			return;
++		if (!ret)
++			done |= VENDOR_RADIO;
++	}
++
++	if (nv && (vendor_init & VENDOR_TX_POWER)) {
++		memcpy(p, nv + NV_TX_POWER, NV_TX_POWER_LEN);
++		memcpy(p + NV_TX_POWER_LEN, nv + NV_TX_POWER_EXT,
++		       NV_TX_POWER_EXT_LEN);
++		ret = btmtkconnsys_vendor_cmd(hdev, MTK_OP_SET_TX_POWER,
++					      sizeof(p), p, "TX power offsets");
++		if (ret < 0)
++			return;
++		if (!ret)
++			done |= VENDOR_TX_POWER;
++	}
++
++	if (nv && (vendor_init & VENDOR_SLEEP)) {
++		ret = btmtkconnsys_vendor_cmd(hdev, MTK_OP_SET_SLEEP, NV_SLEEP_LEN,
++					      nv + NV_SLEEP, "sleep settings");
++		if (ret < 0)
++			return;
++		if (!ret)
++			done |= VENDOR_SLEEP;
++	}
++
++	if (done && btmtkconnsys_vendor_cmd(hdev, HCI_OP_RESET, 0, NULL,
++					    "reset") < 0)
++		return;
++
++	for (i = 0; (vendor_init & VENDOR_CFG) && i < bdev->cfg_cmds; i++) {
++		ret = btmtkconnsys_vendor_cmd(hdev, bdev->cfg[i].opcode,
++					      bdev->cfg[i].len, bdev->cfg[i].param,
++					      BTMTKCONNSYS_CFG);
++		if (ret < 0)
++			break;
++	}
++
++	bt_dev_info(hdev, "settings: radio %s, TX power %s, sleep %s; %s: %u of %u commands",
++		    done & VENDOR_RADIO ? "set" : "-",
++		    done & VENDOR_TX_POWER ? "set" : "-",
++		    done & VENDOR_SLEEP ? "set" : "-",
++		    bdev->cfg_read ? BTMTKCONNSYS_CFG : "no " BTMTKCONNSYS_CFG,
++		    i, bdev->cfg_cmds);
++}
++
++/*
++ * Run at every open (the controller is new each time): what it is, what
++ * its own address is (only whether it is the NVRAM record's: addresses
++ * are never logged), then the phone's settings. The phone's address is
++ * given by the core after this, from mgmt's Set Public Address.
++ */
++static int btmtkconnsys_setup(struct hci_dev *hdev)
++{
++	struct btmtkconnsys_dev *bdev = hci_get_drvdata(hdev);
++	struct hci_rp_read_local_version *ver;
++	struct hci_rp_read_bd_addr *ba;
++	struct sk_buff *skb;
++	bdaddr_t nv_addr;
++	int err = 0;
++
++	btmtkconnsys_load(bdev);
++
++	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		err = PTR_ERR(skb);
++		bt_dev_err(hdev, "no local version: %d", err);
++		return err;
++	}
++	if (skb->len < sizeof(*ver) ||
++	    ((struct hci_rp_read_local_version *)skb->data)->status) {
++		bt_dev_err(hdev, "local version: %*ph", skb->len, skb->data);
++		kfree_skb(skb);
++		return -EIO;
++	}
++	ver = (struct hci_rp_read_local_version *)skb->data;
++	bt_dev_info(hdev, "HCI %u rev %04x, LMP %u subversion %04x, manufacturer %u",
++		    ver->hci_ver, le16_to_cpu(ver->hci_rev), ver->lmp_ver,
++		    le16_to_cpu(ver->lmp_subver), le16_to_cpu(ver->manufacturer));
++	kfree_skb(skb);
++
++	skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		err = PTR_ERR(skb);
++		bt_dev_err(hdev, "no address: %d", err);
++		return err;
++	}
++	if (skb->len < sizeof(*ba) ||
++	    ((struct hci_rp_read_bd_addr *)skb->data)->status) {
++		bt_dev_err(hdev, "address read failed");
++		kfree_skb(skb);
++		return -EIO;
++	}
++	ba = (struct hci_rp_read_bd_addr *)skb->data;
++	if (bdev->nvram)
++		baswap(&nv_addr, (const bdaddr_t *)(bdev->nvram + NV_ADDR));
++	if (!bacmp(&ba->bdaddr, BDADDR_ANY))
++		bt_dev_info(hdev, "no address of its own");
++	else if (bdev->nvram && !bacmp(&ba->bdaddr, &nv_addr))
++		bt_dev_info(hdev, "its own address is the NVRAM record's");
++	else
++		bt_dev_info(hdev, "its own address is not the NVRAM record's");
++	kfree_skb(skb);
++
++	btmtkconnsys_vendor_init(hdev);
++
++	return 0;
++}
++
++/*
++ * After a system sleep: the controller, turned off with the block, is on
++ * again (here, or already by the first packet the core sent on resume)
++ * but knows nothing of its earlier state. The core is told of a hardware
++ * error, which closes and opens it: setup and init run again.
++ */
++static void btmtkconnsys_reset_work(struct work_struct *work)
++{
++	struct btmtkconnsys_dev *bdev = container_of(work, struct btmtkconnsys_dev,
++						     reset_work);
++	bool reset;
++
++	mutex_lock(&bdev->lock);
++	btmtkconnsys_wake(bdev);
++	reset = bdev->need_reset;
++	bdev->need_reset = false;
++	mutex_unlock(&bdev->lock);
++
++	if (reset) {
++		bt_dev_info(bdev->hdev, "restarting after the system sleep");
++		hci_reset_dev(bdev->hdev);
++	}
++}
++
++/*
++ * The core has quietened the controller (its suspend notifier ran before
++ * this). CONNSYS goes off over the sleep, and refuses while it is held:
++ * the controller is turned off, unless the block stays powered anyway
++ * (bt_sleep).
++ */
++static int btmtkconnsys_suspend(struct device *dev)
++{
++	struct btmtkconnsys_dev *bdev = dev_get_drvdata(dev);
++
++	cancel_work_sync(&bdev->reset_work);
++	cancel_work_sync(&bdev->tx_work);
++
++	mutex_lock(&bdev->lock);
++	bdev->suspended = true;
++	if (bdev->conn && READ_ONCE(bt_sleep) &&
++	    mtk_connsys_powered_asleep(bdev->conn)) {
++		bt_dev_dbg(bdev->hdev, "stays on over the sleep (CONNSYS powered)");
++	} else if (bdev->conn) {
++		btmtkconnsys_power_off(bdev);
++		bdev->released = true;
++		bdev->need_reset = true;
++	}
++	mutex_unlock(&bdev->lock);
++
++	return 0;
++}
++
++/* Not here: powering CONNSYS up loads firmware and takes a second */
++static int btmtkconnsys_resume(struct device *dev)
++{
++	struct btmtkconnsys_dev *bdev = dev_get_drvdata(dev);
++	bool reset;
++
++	mutex_lock(&bdev->lock);
++	bdev->suspended = false;
++	reset = bdev->need_reset;
++	mutex_unlock(&bdev->lock);
++
++	if (reset)
++		schedule_work(&bdev->reset_work);
++	else if (!skb_queue_empty(&bdev->txq))
++		schedule_work(&bdev->tx_work);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(btmtkconnsys_pm_ops, btmtkconnsys_suspend,
++				btmtkconnsys_resume);
++
++static int btmtkconnsys_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct btmtkconnsys_dev *bdev;
++	struct hci_dev *hdev;
++	int err;
++
++	bdev = devm_kzalloc(dev, sizeof(*bdev), GFP_KERNEL);
++	if (!bdev)
++		return -ENOMEM;
++
++	bdev->dev = dev;
++	err = devm_mutex_init(dev, &bdev->lock);
++	if (err)
++		return err;
++	skb_queue_head_init(&bdev->txq);
++	INIT_WORK(&bdev->tx_work, btmtkconnsys_tx_work);
++	INIT_WORK(&bdev->reset_work, btmtkconnsys_reset_work);
++
++	hdev = hci_alloc_dev();
++	if (!hdev)
++		return -ENOMEM;
++
++	bdev->hdev = hdev;
++	hdev->bus = HCI_UART;
++	hci_set_drvdata(hdev, bdev);
++	SET_HCIDEV_DEV(hdev, dev);
++
++	hdev->open = btmtkconnsys_open;
++	hdev->close = btmtkconnsys_close;
++	hdev->flush = btmtkconnsys_flush;
++	hdev->setup = btmtkconnsys_setup;
++	hdev->send = btmtkconnsys_send;
++	hdev->set_bdaddr = btmtk_set_bdaddr;
++
++	/* the controller is powered down whenever it is closed */
++	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++	/*
++	 * Its own address is not the phone's: unconfigured until a
++	 * "local-bd-address" (none yet: the bootloader sets none) or
++	 * userspace (mgmt's Set Public Address) gives it the phone's.
++	 */
++	hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
++
++	platform_set_drvdata(pdev, bdev);
++
++	err = hci_register_dev(hdev);
++	if (err < 0) {
++		dev_err(dev, "HCI device not registered: %d\n", err);
++		hci_free_dev(hdev);
++		return err;
++	}
++
++	return 0;
++}
++
++static void btmtkconnsys_remove(struct platform_device *pdev)
++{
++	struct btmtkconnsys_dev *bdev = platform_get_drvdata(pdev);
++
++	cancel_work_sync(&bdev->reset_work);
++	hci_unregister_dev(bdev->hdev);
++	hci_free_dev(bdev->hdev);
++}
++
++static const struct of_device_id btmtkconnsys_of_match[] = {
++	{ .compatible = "mediatek,mt6768-bluetooth" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, btmtkconnsys_of_match);
++
++static struct platform_driver btmtkconnsys_driver = {
++	.probe = btmtkconnsys_probe,
++	.remove = btmtkconnsys_remove,
++	.driver = {
++		.name = "btmtkconnsys",
++		.of_match_table = btmtkconnsys_of_match,
++		.pm = pm_sleep_ptr(&btmtkconnsys_pm_ops),
++	},
++};
++module_platform_driver(btmtkconnsys_driver);
++
++MODULE_DESCRIPTION("MediaTek CONNSYS Bluetooth driver ver " VERSION);
++MODULE_VERSION(VERSION);
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

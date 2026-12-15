@@ -1,0 +1,13 @@
+# GNOME Maps' toast «Включите службы определения местоположения» has a
+# button that opens gnome-location-panel.desktop, which Settings 50 no longer
+# ships (the page is a part of «Конфиденциальность» now): without this file
+# the button did nothing. Hidden from the grid and the search.
+[Desktop Entry]
+Type=Application
+Name=Location
+Name[ru]=Местоположение
+Exec=gnome-control-center privacy location
+Icon=org.gnome.Settings
+Terminal=false
+NoDisplay=true
+OnlyShowIn=GNOME;

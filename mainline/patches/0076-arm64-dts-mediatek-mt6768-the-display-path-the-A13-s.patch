@@ -1,0 +1,283 @@
+From c789cefe59762571798514d738d9788177acb2f1 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:38 +0000
+Subject: [PATCH 76/84] arm64: dts: mediatek: mt6768: the display path; the
+ A13's panel
+
+MMSYS (clocks and routes), the display mutex, OVL0, RDMA0, COLOR0,
+CCORR0, AAL0, GAMMA0, DITHER0, DSI0, the MIPI D-PHY, and the SPM's DIS
+domain with the SMI gates. The engines read memory through SMI larb 0
+by physical address, with no IOMMU described.
+
+On the A13 the BOE panel on DSI0, its supplies (VDDI and the KTZ8864's
++5.5 V / -5.5 V, switched by GPIOs and left on, always-on while the
+display driver may be a module that never loads), and the touchscreen
+told about the panel it shares the chip with.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/mt6768.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     |  79 ++++++++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 122 ++++++++++++++++++
+ 2 files changed, 201 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index bf4913a18..aa715ab0c 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -97,6 +97,47 @@ memory@40000000 {
+ 		      <0x0 0xc0000000 0x0 0x7fff6000>;
+ 	};
+ 
++	/*
++	 * The panel's supplies, switched by GPIOs: VDDI (1.8 V), and the
++	 * KTZ8864's bias outputs, +5.5 V and -5.5 V, which follow their
++	 * enable pins. LK leaves them on. They stay on (always-on) while the
++	 * display driver is a module that may never load: nothing would use
++	 * them, and the kernel would switch off the panel LK lit.
++	 */
++	lcd_vddi: regulator-lcd-vddi {
++		compatible = "regulator-fixed";
++		regulator-name = "lcd_vddi";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpio = <&pio 25 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		regulator-always-on;
++	};
++
++	lcd_vsp: regulator-lcd-vsp {
++		compatible = "regulator-fixed";
++		regulator-name = "lcd_vsp";
++		regulator-min-microvolt = <5500000>;
++		regulator-max-microvolt = <5500000>;
++		gpio = <&pio 160 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		regulator-always-on;
++	};
++
++	/* -5.5 V */
++	lcd_vsn: regulator-lcd-vsn {
++		compatible = "regulator-fixed";
++		regulator-name = "lcd_vsn";
++		regulator-min-microvolt = <5500000>;
++		regulator-max-microvolt = <5500000>;
++		gpio = <&pio 152 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		regulator-always-on;
++	};
++
+ 	/* the eMMC's supply: the PMIC's VEMC LDO, on since the boot ROM */
+ 	vemc: regulator-vemc {
+ 		compatible = "regulator-fixed";
+@@ -161,6 +202,33 @@ reserved@bfff0000 {
+ 
+ /* Volume Up: a key of the SoC's keypad (row 0, column 1) */
+ /* the GPU on VGPU, its SRAM on VSRAM_GPU */
++/* the panel: BOE, on the Himax HX83112F, video mode on four lanes */
++&dsi0 {
++	status = "okay";
++
++	panel: panel@0 {
++		compatible = "samsung,a13ve-boe-hx83112f";
++		reg = <0>;
++		reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
++		backlight = <&backlight>;
++		vddi-supply = <&lcd_vddi>;
++		vsp-supply = <&lcd_vsp>;
++		vsn-supply = <&lcd_vsn>;
++
++		port {
++			panel_in: endpoint {
++				remote-endpoint = <&dsi0_out>;
++			};
++		};
++	};
++
++	port {
++		dsi0_out: endpoint {
++			remote-endpoint = <&panel_in>;
++		};
++	};
++};
++
+ &gpu {
+ 	mali-supply = <&mt6358_vgpu_reg>;
+ 	status = "okay";
+@@ -329,6 +397,10 @@ &mfg_async {
+ 	domain-supply = <&mt6358_vsram_gpu_reg>;
+ };
+ 
++&mipi_tx0 {
++	status = "okay";
++};
++
+ &mmc0 {
+ 	/* the pins as LK set them up: no pin controller yet */
+ 	pinctrl-names = "default", "state_uhs";
+@@ -414,6 +486,13 @@ touchscreen@0 {
+ 		firmware-name = "tsp_himax/hx83112f_boe_a13ve.bin";
+ 		touchscreen-size-x = <1080>;
+ 		touchscreen-size-y = <2408>;
++		/*
++		 * The same chip: its firmware goes when the panel is reset.
++		 * The touchscreen runs without the panel's driver too, so
++		 * that is no supplier to wait for at probe.
++		 */
++		panel = <&panel>;
++		post-init-providers = <&panel>;
+ 	};
+ };
+ 
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index ba489d1af..a04d69e5a 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -282,6 +282,20 @@ spm: power-controller {
+ 				#power-domain-cells = <1>;
+ 				access-controllers = <&infracfg_ao>;
+ 
++				/* the multimedia subsystem: display, MDP, SMI */
++				power-domain@MT6768_POWER_DOMAIN_DIS {
++					reg = <MT6768_POWER_DOMAIN_DIS>;
++					clocks = <&topckgen CLK_TOP_MM_SEL>,
++						 <&mmsys CLK_MM_SMI_COMMON>,
++						 <&mmsys CLK_MM_SMI_COMM0>,
++						 <&mmsys CLK_MM_SMI_COMM1>,
++						 <&mmsys CLK_MM_SMI_LARB0>,
++						 <&mmsys CLK_MM_CAM_MDP>;
++					clock-names = "mm", "mm-0", "mm-1", "mm-2",
++						      "mm-3", "mm-4";
++					#power-domain-cells = <0>;
++				};
++
+ 				/* the GPU: its bus bridge, the GPU, its two cores */
+ 				mfg_async: power-domain@MT6768_POWER_DOMAIN_MFG_ASYNC {
+ 					reg = <MT6768_POWER_DOMAIN_MFG_ASYNC>;
+@@ -519,6 +533,17 @@ mmc0: mmc@11230000 {
+ 			status = "disabled";
+ 		};
+ 
++		mipi_tx0: dsi-phy@11c80000 {
++			compatible = "mediatek,mt6768-mipi-tx",
++				     "mediatek,mt8183-mipi-tx";
++			reg = <0 0x11c80000 0 0x1000>;
++			clocks = <&apmixedsys CLK_APMIXED_MIPID0_26M>;
++			clock-output-names = "mipi_tx0_pll";
++			#clock-cells = <0>;
++			#phy-cells = <0>;
++			status = "disabled";
++		};
++
+ 		u2phy: t-phy@11cc0000 {
+ 			compatible = "mediatek,mt6768-tphy", "mediatek,generic-tphy-v1";
+ 			reg = <0 0x11cc0000 0 0x800>;
+@@ -567,5 +592,102 @@ gpu: gpu@13040000 {
+ 			#cooling-cells = <2>;
+ 			status = "disabled";
+ 		};
++
++		/* the multimedia subsystem's configuration: clocks and routes */
++		mmsys: syscon@14000000 {
++			compatible = "mediatek,mt6768-mmsys", "syscon";
++			reg = <0 0x14000000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		mutex: mutex@14001000 {
++			compatible = "mediatek,mt6768-disp-mutex";
++			reg = <0 0x14001000 0 0x1000>;
++			interrupts = <GIC_SPI 223 IRQ_TYPE_LEVEL_LOW>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		/*
++		 * The display path: OVL0, RDMA0, COLOR0, CCORR0, AAL0,
++		 * GAMMA0, DITHER0 and DSI0. The engines read memory through
++		 * SMI larb 0 by physical address, with no IOMMU described.
++		 */
++		ovl0: ovl@1400b000 {
++			compatible = "mediatek,mt6768-disp-ovl",
++				     "mediatek,mt8183-disp-ovl";
++			reg = <0 0x1400b000 0 0x1000>;
++			interrupts = <GIC_SPI 230 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_OVL0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		rdma0: rdma@1400d000 {
++			compatible = "mediatek,mt6768-disp-rdma",
++				     "mediatek,mt8183-disp-rdma";
++			reg = <0 0x1400d000 0 0x1000>;
++			interrupts = <GIC_SPI 231 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_RDMA0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		color0: color@1400f000 {
++			compatible = "mediatek,mt6768-disp-color",
++				     "mediatek,mt8173-disp-color";
++			reg = <0 0x1400f000 0 0x1000>;
++			interrupts = <GIC_SPI 233 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_COLOR0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		ccorr0: ccorr@14010000 {
++			compatible = "mediatek,mt6768-disp-ccorr",
++				     "mediatek,mt8183-disp-ccorr";
++			reg = <0 0x14010000 0 0x1000>;
++			interrupts = <GIC_SPI 234 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_CCORR0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		aal0: aal@14011000 {
++			compatible = "mediatek,mt6768-disp-aal",
++				     "mediatek,mt8183-disp-aal";
++			reg = <0 0x14011000 0 0x1000>;
++			interrupts = <GIC_SPI 235 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_AAL0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		gamma0: gamma@14012000 {
++			compatible = "mediatek,mt6768-disp-gamma",
++				     "mediatek,mt8183-disp-gamma";
++			reg = <0 0x14012000 0 0x1000>;
++			interrupts = <GIC_SPI 236 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_GAMMA0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		dither0: dither@14013000 {
++			compatible = "mediatek,mt6768-disp-dither",
++				     "mediatek,mt8183-disp-dither";
++			reg = <0 0x14013000 0 0x1000>;
++			interrupts = <GIC_SPI 237 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DISP_DITHER0>;
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++		};
++
++		dsi0: dsi@14014000 {
++			compatible = "mediatek,mt6768-dsi", "mediatek,mt8183-dsi";
++			reg = <0 0x14014000 0 0x1000>;
++			interrupts = <GIC_SPI 238 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&mmsys CLK_MM_DSI0>, <&mmsys CLK_MM_DIG_DSI>,
++				 <&mipi_tx0>;
++			clock-names = "engine", "digital", "hs";
++			phys = <&mipi_tx0>;
++			phy-names = "dphy";
++			power-domains = <&spm MT6768_POWER_DOMAIN_DIS>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
+ 	};
+ };
+-- 
+2.53.0
+

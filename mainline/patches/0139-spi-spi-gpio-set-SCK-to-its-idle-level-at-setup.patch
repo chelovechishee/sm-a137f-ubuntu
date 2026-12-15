@@ -1,0 +1,46 @@
+From 29080d3cd56ae1d7e748c93ba63dff6cea2ae5c3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 16:46:24 +0000
+Subject: [PATCH 139/151] spi: spi-gpio: set SCK to its idle level at setup
+
+SCK is requested low. With GPIO chip selects the core drives CS
+active first and only then calls spi_gpio_chipselect(), which moves
+SCK to the mode's idle level. For a CPOL=1 device the very first
+transfer therefore starts with CS low and an extra rising SCK edge,
+and the device shifts in one bit too many.
+
+On the A13 the LIS2DS12 (mode 3) took the first read, WHO_AM_I (0x8f),
+as a write of 0x80 to register 0x47 and left MISO undriven, so the
+driver logged "WhoAmI mismatch (0xff)" at every boot; every later
+transfer, starting with SCK already high, was fine.
+
+Set SCK to the idle level in setup, before the device is first
+selected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/spi/spi-gpio.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/spi/spi-gpio.c b/drivers/spi/spi-gpio.c
+index c32c33b27..446731f3a 100644
+--- a/drivers/spi/spi-gpio.c
++++ b/drivers/spi/spi-gpio.c
+@@ -234,6 +234,14 @@ static int spi_gpio_setup(struct spi_device *spi)
+ 		}
+ 	}
+ 
++	/*
++	 * Put SCK at the mode's idle level before the first transfer. SCK
++	 * is requested low, and with GPIO chip selects the core asserts CS
++	 * before spi_gpio_chipselect() moves SCK to its idle level, so a
++	 * CPOL=1 device saw an extra rising edge in its first transfer.
++	 */
++	gpiod_set_value_cansleep(spi_gpio->sck, !!(spi->mode & SPI_CPOL));
++
+ 	return spi_bitbang_setup(spi);
+ }
+ 
+-- 
+2.53.0
+

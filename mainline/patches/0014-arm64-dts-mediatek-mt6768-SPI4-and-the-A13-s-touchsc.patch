@@ -1,0 +1,116 @@
+From f2a2268622d5068b4b7725de1ad65b22fb4cdf5b Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:04:10 +0000
+Subject: [PATCH 14/14] arm64: dts: mediatek: mt6768: SPI4 and the A13's
+ touchscreen
+
+The SoC's SPI4 controller (as the MT6765's). On the A13 its pins and the
+touchscreen on it: the Himax HX83112F with its interrupt on GPIO 10 and
+its reset on GPIO 4, the firmware named after Samsung's file.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/a13ve/a13ve_eur_open_w00_r00.dts
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 49 ++++++++++++++++++-
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 14 ++++++
+ 2 files changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index c8482c8eb..d794f894b 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -15,11 +15,12 @@
+  *
+  * Stage 0: the cores, the memory, the framebuffer. Stage 1: the clocks,
+  * the eMMC (at High Speed for now), the USB device port. Stage 2: the
+- * pins, the PMIC (MT6358) and the keys.
++ * pins, the PMIC (MT6358) and the keys, the touchscreen.
+  */
+ 
+ /dts-v1/;
+ #include "mt6768.dtsi"
++#include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/input.h>
+ 
+ / {
+@@ -186,6 +187,52 @@ &mmc0 {
+ 	status = "okay";
+ };
+ 
++&pio {
++	spi4_pins: spi4-pins {
++		pins-spi {
++			pinmux = <PINMUX_GPIO17__FUNC_SPI4_MI>,
++				 <PINMUX_GPIO18__FUNC_SPI4_CSB>,
++				 <PINMUX_GPIO19__FUNC_SPI4_MO>,
++				 <PINMUX_GPIO20__FUNC_SPI4_CLK>;
++			bias-disable;
++		};
++	};
++
++	touch_pins: touch-pins {
++		pins-int {
++			pinmux = <PINMUX_GPIO10__FUNC_GPIO10>;
++			input-enable;
++			bias-disable;
++		};
++
++		pins-reset {
++			pinmux = <PINMUX_GPIO4__FUNC_GPIO4>;
++			output-high;
++		};
++	};
++};
++
++/* the touchscreen: the panel's own driver (Himax HX83112F) */
++&spi4 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi4_pins>;
++	status = "okay";
++
++	touchscreen@0 {
++		compatible = "himax,hx83112f";
++		reg = <0>;
++		spi-max-frequency = <10000000>;
++		interrupts-extended = <&pio 10 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&pio 4 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&touch_pins>;
++		/* Samsung's (firmware/ of their kernel source): not in this repository */
++		firmware-name = "tsp_himax/hx83112f_boe_a13ve.bin";
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2408>;
++	};
++};
++
+ &u2phy {
+ 	status = "okay";
+ };
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index a272ba9f7..041bb98fd 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -239,6 +239,20 @@ usb: usb@11200000 {
+ 			status = "disabled";
+ 		};
+ 
++		spi4: spi@11014000 {
++			compatible = "mediatek,mt6768-spi", "mediatek,mt6765-spi";
++			reg = <0 0x11014000 0 0x1000>;
++			interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&topckgen CLK_TOP_SYSPLL3_D2>,
++				 <&topckgen CLK_TOP_SPI_SEL>,
++				 <&infracfg_ao CLK_IFR_SPI4>;
++			clock-names = "parent-clk", "sel-clk", "spi-clk";
++			mediatek,pad-select = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		mmc0: mmc@11230000 {
+ 			compatible = "mediatek,mt6768-mmc", "mediatek,mt8183-mmc";
+ 			reg = <0 0x11230000 0 0x10000>,
+-- 
+2.53.0
+

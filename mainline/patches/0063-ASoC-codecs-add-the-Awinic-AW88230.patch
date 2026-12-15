@@ -1,0 +1,868 @@
+From fd36338dab4f01468b2831da168222363afda18c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 63/84] ASoC: codecs: add the Awinic AW88230
+
+The AW88230 is an I2S-input class-D speaker amplifier with a boost
+converter, controlled over I2C (chip ID 0x2055; its "B" revision here),
+the loudspeaker's on the Samsung Galaxy A13.
+
+Awinic's own driver programs the chip from a register profile tuned for
+each phone, in an "ACF" firmware file. This one sets up what it must from
+the stream (the I2S format and rate) and keeps its own volume, which
+starts well below full scale. If the device tree names the phone's ACF
+file, the registers of its first profile are written before every start,
+except those the driver owns; without one the chip runs on its defaults.
+
+The amplifier's PLL locks onto the bit clock, so it is started from a
+work item once the stream runs, and tried again for a while if the PLL
+has not locked yet; it stops when the stream is muted. Every start resets
+the chip first; a failed start leaves the amplifier off and the stream
+running.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), sound/soc/codecs/aw882xx/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/codecs/Kconfig   |  12 +
+ sound/soc/codecs/Makefile  |   2 +
+ sound/soc/codecs/aw88230.c | 778 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 792 insertions(+)
+ create mode 100644 sound/soc/codecs/aw88230.c
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index 8e251e1d8..adbdf6662 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -58,6 +58,7 @@ config SND_SOC_ALL_CODECS
+ 	imply SND_SOC_AW88395
+ 	imply SND_SOC_AW88081
+ 	imply SND_SOC_AW88166
++	imply SND_SOC_AW88230
+ 	imply SND_SOC_AW88261
+ 	imply SND_SOC_AW88399
+ 	imply SND_SOC_BT_SCO
+@@ -693,6 +694,17 @@ config SND_SOC_AW88166
+ 	  digital Smart K audio amplifier with sound quality
+ 	  enhancement algorithms and speaker protection.
+ 
++config SND_SOC_AW88230
++	tristate "Soc Audio for Awinic AW88230"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  This option enables support for the Awinic AW88230, an I2S
++	  input class-D speaker amplifier with a boost converter, used
++	  in phones such as the Samsung Galaxy A13 (SM-A137F). The driver
++	  sets the chip up from the stream's parameters and needs no
++	  firmware file.
++
+ config SND_SOC_AW88261
+ 	tristate "Soc Audio for awinic aw88261"
+ 	depends on I2C
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3d122ace7..c07075b4a 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -53,6 +53,7 @@ snd-soc-aw88395-lib-y := aw88395/aw88395_lib.o \
+ 			aw88395/aw88395_device.o
+ snd-soc-aw88395-y := aw88395/aw88395.o
+ snd-soc-aw88166-y := aw88166.o
++snd-soc-aw88230-y := aw88230.o
+ snd-soc-aw88261-y := aw88261.o
+ snd-soc-aw88399-y := aw88399.o
+ snd-soc-aw88399-lib-y := aw88399-lib.o
+@@ -497,6 +498,7 @@ obj-$(CONFIG_SND_SOC_AW88081)	+= snd-soc-aw88081.o
+ obj-$(CONFIG_SND_SOC_AW88395_LIB) += snd-soc-aw88395-lib.o
+ obj-$(CONFIG_SND_SOC_AW88395)	+=snd-soc-aw88395.o
+ obj-$(CONFIG_SND_SOC_AW88166)	+=snd-soc-aw88166.o
++obj-$(CONFIG_SND_SOC_AW88230)	+= snd-soc-aw88230.o
+ obj-$(CONFIG_SND_SOC_AW88261)	+=snd-soc-aw88261.o
+ obj-$(CONFIG_SND_SOC_AW88399)	+= snd-soc-aw88399.o
+ obj-$(CONFIG_SND_SOC_AW88399_LIB) += snd-soc-aw88399-lib.o
+diff --git a/sound/soc/codecs/aw88230.c b/sound/soc/codecs/aw88230.c
+new file mode 100644
+index 000000000..d2d326006
+--- /dev/null
++++ b/sound/soc/codecs/aw88230.c
+@@ -0,0 +1,778 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Awinic AW88230: an I2S-input class-D speaker amplifier with a boost
++ * converter, controlled over I2C (chip ID 0x2055; this driver knows its
++ * "B" revision).
++ *
++ * Awinic's own driver programs the chip from a register profile, tuned
++ * for each phone, in a firmware file (an "ACF" container). This one sets
++ * up what it must from the stream's parameters (the I2S format and rate)
++ * and keeps its own volume, which starts well below full scale. If the
++ * device tree names the phone's ACF file ("firmware-name"), the registers
++ * of its first profile are written before every start, except those this
++ * driver owns; without one the chip runs on its defaults after a reset.
++ *
++ * The amplifier's PLL locks onto the bit clock, so it is started from a
++ * work item once the stream runs, and tried again for a while if the PLL
++ * does not lock yet; it is stopped when the stream is muted. Every start
++ * resets the chip first. A failed start leaves the amplifier off and the
++ * stream running.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/tlv.h>
++
++#define AW88230_ID			0x00	/* a write of 0x55aa resets */
++#define AW88230_SOFT_RESET		0x55aa
++#define AW88230_CHIP_ID			0x2055
++
++#define AW88230_SYSST			0x01
++#define AW88230_SYSST_UVLS		BIT(14)	/* supply under voltage */
++#define AW88230_SYSST_BSTOCS		BIT(11)	/* boost over current */
++#define AW88230_SYSST_BSTS		BIT(9)	/* boost started */
++#define AW88230_SYSST_CLKS		BIT(4)	/* clocks stable */
++#define AW88230_SYSST_OCDS		BIT(3)	/* output over current */
++#define AW88230_SYSST_OTHS		BIT(1)	/* over temperature */
++#define AW88230_SYSST_PLLS		BIT(0)	/* PLL locked */
++#define AW88230_SYSST_FAULTS		(AW88230_SYSST_UVLS | \
++					 AW88230_SYSST_BSTOCS | \
++					 AW88230_SYSST_OCDS | \
++					 AW88230_SYSST_OTHS)
++
++#define AW88230_SYSINT			0x02	/* cleared by reading */
++#define AW88230_SYSINTM			0x03
++
++#define AW88230_SYSCTRL			0x04
++#define AW88230_SYSCTRL_HMUTE		BIT(8)
++#define AW88230_SYSCTRL_AMPPD		BIT(1)	/* amplifier powered down */
++#define AW88230_SYSCTRL_PWDN		BIT(0)	/* chip powered down */
++
++#define AW88230_SYSCTRL2		0x05
++/* attenuation: 6 dB steps in bits 9:6, 1/8 dB steps (0-47) in bits 5:0 */
++#define AW88230_VOL			GENMASK(9, 0)
++
++#define AW88230_I2SCTRL1		0x06
++#define AW88230_I2SCTRL1_RXEN		BIT(15)
++#define AW88230_I2SCTRL1_TXEN		BIT(14)
++#define AW88230_I2SCTRL1_EN		BIT(13)
++#define AW88230_I2SCTRL1_CHSEL		GENMASK(11, 10)
++#define AW88230_CHSEL_LEFT		1
++#define AW88230_CHSEL_RIGHT		2
++#define AW88230_CHSEL_MONO		3	/* (left + right) / 2 */
++#define AW88230_I2SCTRL1_MD		GENMASK(9, 8)
++#define AW88230_MD_I2S			0
++#define AW88230_MD_LEFT_J		1
++#define AW88230_I2SCTRL1_FS		GENMASK(7, 6)	/* sample width */
++#define AW88230_I2SCTRL1_BCK		GENMASK(5, 4)	/* bit clock / rate */
++#define AW88230_I2SCTRL1_SR		GENMASK(3, 0)	/* sample rate */
++
++#define AW88230_I2SCTRL3		0x08
++#define AW88230_I2SCTRL3_BCKINV		BIT(7)
++
++#define AW88230_VERSION			0x23	/* tells the revisions apart */
++#define AW88230_VERSION_B		0x02a0
++
++#define AW88230_MAX_REG			0x7f
++
++/* the volume control: 0.5 dB steps from -90 dB (muted) to 0 dB */
++#define AW88230_VOL_STEPS		180
++/* the volume after probe: -24 dB */
++#define AW88230_VOL_DEFAULT		(AW88230_VOL_STEPS - 48)
++
++/* starting: tries, and the time between them (Awinic's driver tries 5) */
++#define AW88230_START_TRIES		5
++#define AW88230_START_RETRY_MS		20
++
++/*
++ * The ACF container: a header, a table of entries (one per device,
++ * profile and kind of data), then the data; all little endian.
++ */
++#define ACF_HDR_DDT_SIZE		0x34
++#define ACF_HDR_DDT_NUM			0x38
++#define ACF_HDR_DDT_OFFSET		0x3c
++#define ACF_HDR_VERSION			0x40
++#define ACF_HDR_VERSION_1		1
++#define ACF_HDR_SIZE			0x50
++
++#define ACF_DDE_SIZE			0x40
++#define ACF_DDE_TYPE			0x00	/* 0: a device's data */
++#define ACF_DDE_ADDR			0x18	/* its I2C address */
++#define ACF_DDE_PROFILE			0x1a
++#define ACF_DDE_DATA_TYPE		0x1c
++#define ACF_DATA_REG_WITH_HDR		4
++#define ACF_DDE_DATA_SIZE		0x20
++#define ACF_DDE_DATA_OFFSET		0x24
++
++/* a register section: its own header, a count, (register, value) pairs */
++#define ACF_BIN_DATA_TYPE		0x08	/* 0: registers */
++#define ACF_BIN_DATA_LEN		0x10
++#define ACF_BIN_REG_BYTES		0x20
++#define ACF_BIN_VAL_BYTES		0x24
++#define ACF_BIN_HDR_SIZE		0x3c
++
++struct aw88230 {
++	struct regmap *regmap;
++	struct device *dev;
++	unsigned int volume;	/* in 0.5 dB steps above -90 dB */
++	unsigned int fmt;
++	/* the stream's I2S format, as in I2SCTRL1 and I2SCTRL3 */
++	unsigned int i2sctrl1;
++	unsigned int i2sctrl3;
++
++	struct mutex lock;	/* the power state, the profile */
++	struct delayed_work start_work;
++	int start_tries;
++	bool powered;
++
++	const char *fw_name;
++	bool fw_tried;
++	u16 *profile;		/* (register, value) pairs */
++	unsigned int profile_regs;
++};
++
++static int aw88230_write_volume(struct aw88230 *aw)
++{
++	/* the attenuation in 1/8 dB */
++	unsigned int att = (AW88230_VOL_STEPS - aw->volume) * 4;
++	unsigned int val = (att / 48) << 6 | (att % 48);
++
++	return regmap_update_bits(aw->regmap, AW88230_SYSCTRL2,
++				  AW88230_VOL, val);
++}
++
++static int aw88230_volume_get(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component =
++		snd_kcontrol_chip(kcontrol);
++	struct aw88230 *aw = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] = aw->volume;
++	return 0;
++}
++
++static int aw88230_volume_put(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component =
++		snd_kcontrol_chip(kcontrol);
++	struct aw88230 *aw = snd_soc_component_get_drvdata(component);
++	long val = ucontrol->value.integer.value[0];
++	int ret;
++
++	if (val < 0 || val > AW88230_VOL_STEPS)
++		return -EINVAL;
++	if (val == aw->volume)
++		return 0;
++
++	aw->volume = val;
++	ret = aw88230_write_volume(aw);
++	return ret ? ret : 1;
++}
++
++static const DECLARE_TLV_DB_SCALE(aw88230_vol_tlv, -9000, 50, 1);
++
++static const struct snd_kcontrol_new aw88230_controls[] = {
++	SOC_SINGLE_EXT_TLV("Volume", SND_SOC_NOPM, 0, AW88230_VOL_STEPS, 0,
++			   aw88230_volume_get, aw88230_volume_put,
++			   aw88230_vol_tlv),
++};
++
++static const struct snd_soc_dapm_widget aw88230_widgets[] = {
++	SND_SOC_DAPM_AIF_IN("AIF_RX", "Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("OUT"),
++};
++
++static const struct snd_soc_dapm_route aw88230_routes[] = {
++	{ "OUT", NULL, "AIF_RX" },
++};
++
++static int aw88230_wait_status(struct aw88230 *aw, unsigned int bits,
++			       unsigned int *sysst)
++{
++	int i, ret;
++
++	for (i = 0; i < 10; i++) {
++		ret = regmap_read(aw->regmap, AW88230_SYSST, sysst);
++		if (ret)
++			return ret;
++		if ((*sysst & bits) == bits)
++			return 0;
++		usleep_range(2000, 2500);
++	}
++
++	return -ETIMEDOUT;
++}
++
++/* the first profile's registers for this chip, out of an ACF container */
++static int aw88230_parse_acf(struct aw88230 *aw, const u8 *d, size_t len)
++{
++	struct i2c_client *i2c = to_i2c_client(aw->dev);
++	u32 num, dde_size, ddt, off, size, count, i;
++	const u8 *dde, *sec;
++
++	if (len < ACF_HDR_SIZE ||
++	    get_unaligned_le32(d + ACF_HDR_VERSION) != ACF_HDR_VERSION_1)
++		return -EINVAL;
++
++	num = get_unaligned_le32(d + ACF_HDR_DDT_NUM);
++	dde_size = get_unaligned_le32(d + ACF_HDR_DDT_SIZE);
++	ddt = get_unaligned_le32(d + ACF_HDR_DDT_OFFSET);
++	if (dde_size != num * ACF_DDE_SIZE || ddt > len || dde_size > len - ddt)
++		return -EINVAL;
++
++	for (i = 0; i < num; i++) {
++		dde = d + ddt + i * ACF_DDE_SIZE;
++		if (get_unaligned_le32(dde + ACF_DDE_TYPE) == 0 &&
++		    get_unaligned_le16(dde + ACF_DDE_ADDR) == i2c->addr &&
++		    get_unaligned_le16(dde + ACF_DDE_PROFILE) == 0 &&
++		    get_unaligned_le32(dde + ACF_DDE_DATA_TYPE) ==
++		    ACF_DATA_REG_WITH_HDR)
++			break;
++	}
++	if (i == num)
++		return -ENOENT;
++
++	off = get_unaligned_le32(dde + ACF_DDE_DATA_OFFSET);
++	size = get_unaligned_le32(dde + ACF_DDE_DATA_SIZE);
++	if (off > len || size > len - off || size < ACF_BIN_HDR_SIZE + 4)
++		return -EINVAL;
++
++	sec = d + off;
++	if (get_unaligned_le32(sec + ACF_BIN_DATA_TYPE) != 0 ||
++	    get_unaligned_le32(sec + ACF_BIN_REG_BYTES) != 2 ||
++	    get_unaligned_le32(sec + ACF_BIN_VAL_BYTES) != 2)
++		return -EINVAL;
++
++	count = get_unaligned_le32(sec + ACF_BIN_HDR_SIZE);
++	if (count > AW88230_MAX_REG + 1 ||
++	    get_unaligned_le32(sec + ACF_BIN_DATA_LEN) != 4 + count * 4 ||
++	    ACF_BIN_HDR_SIZE + 4 + count * 4 > size)
++		return -EINVAL;
++
++	aw->profile = devm_kcalloc(aw->dev, count * 2, sizeof(u16), GFP_KERNEL);
++	if (!aw->profile)
++		return -ENOMEM;
++
++	for (i = 0; i < count * 2; i++)
++		aw->profile[i] = get_unaligned_le16(sec + ACF_BIN_HDR_SIZE + 4 +
++						    i * 2);
++	aw->profile_regs = count;
++	return 0;
++}
++
++/* once, when the root file system is there: the ACF file, if one is named */
++static void aw88230_load_profile(struct aw88230 *aw)
++{
++	const struct firmware *fw;
++	int ret;
++
++	if (aw->fw_tried || !aw->fw_name)
++		return;
++	aw->fw_tried = true;
++
++	ret = request_firmware(&fw, aw->fw_name, aw->dev);
++	if (ret) {
++		dev_warn(aw->dev, "no %s (%d): the chip's defaults\n",
++			 aw->fw_name, ret);
++		return;
++	}
++
++	ret = aw88230_parse_acf(aw, fw->data, fw->size);
++	if (ret)
++		dev_warn(aw->dev, "%s: no register profile (%d)\n",
++			 aw->fw_name, ret);
++	else
++		dev_info(aw->dev, "%s: %u registers\n", aw->fw_name,
++			 aw->profile_regs);
++	release_firmware(fw);
++}
++
++/*
++ * The profile's registers, but not what this driver owns: the interrupt
++ * mask, the power and mute bits, the volume, the I2S format of the stream;
++ * the feedback output (TX) stays off.
++ */
++static int aw88230_write_profile(struct aw88230 *aw)
++{
++	static const struct {
++		unsigned int reg, keep;
++	} owned[] = {
++		{ AW88230_SYSCTRL, AW88230_SYSCTRL_HMUTE | AW88230_SYSCTRL_AMPPD |
++				   AW88230_SYSCTRL_PWDN },
++		{ AW88230_SYSCTRL2, AW88230_VOL },
++		{ AW88230_I2SCTRL1, AW88230_I2SCTRL1_TXEN |
++				    AW88230_I2SCTRL1_CHSEL |
++				    AW88230_I2SCTRL1_MD | AW88230_I2SCTRL1_FS |
++				    AW88230_I2SCTRL1_BCK | AW88230_I2SCTRL1_SR },
++		{ AW88230_I2SCTRL3, AW88230_I2SCTRL3_BCKINV },
++	};
++	unsigned int i, j, reg, val, cur;
++	int ret;
++
++	for (i = 0; i < aw->profile_regs; i++) {
++		reg = aw->profile[2 * i];
++		val = aw->profile[2 * i + 1];
++
++		if (reg == AW88230_ID || reg == AW88230_SYSST ||
++		    reg == AW88230_SYSINT || reg == AW88230_SYSINTM ||
++		    reg > AW88230_MAX_REG)
++			continue;
++
++		for (j = 0; j < ARRAY_SIZE(owned); j++)
++			if (owned[j].reg == reg)
++				break;
++		if (j < ARRAY_SIZE(owned)) {
++			ret = regmap_read(aw->regmap, reg, &cur);
++			if (ret)
++				return ret;
++			val = (val & ~owned[j].keep) | (cur & owned[j].keep);
++		}
++
++		ret = regmap_write(aw->regmap, reg, val);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static void aw88230_power_down(struct aw88230 *aw)
++{
++	unsigned int dummy;
++
++	regmap_update_bits(aw->regmap, AW88230_SYSCTRL, AW88230_SYSCTRL_HMUTE,
++			   AW88230_SYSCTRL_HMUTE);
++	usleep_range(1000, 1500);
++	regmap_update_bits(aw->regmap, AW88230_SYSCTRL, AW88230_SYSCTRL_AMPPD,
++			   AW88230_SYSCTRL_AMPPD);
++	regmap_update_bits(aw->regmap, AW88230_SYSCTRL, AW88230_SYSCTRL_PWDN,
++			   AW88230_SYSCTRL_PWDN);
++	regmap_update_bits(aw->regmap, AW88230_I2SCTRL1, AW88230_I2SCTRL1_EN,
++			   0);
++	regmap_read(aw->regmap, AW88230_SYSINT, &dummy);
++	aw->powered = false;
++}
++
++/*
++ * With the bit clock running: a reset, the profile, the stream's format and
++ * the volume; then the chip on, its PLL locked onto the bit clock, then the
++ * output.
++ */
++static int aw88230_power_up(struct aw88230 *aw)
++{
++	unsigned int sysst = 0, dummy;
++	int ret;
++
++	ret = regmap_write(aw->regmap, AW88230_ID, AW88230_SOFT_RESET);
++	if (ret)
++		return ret;
++	usleep_range(2000, 2500);
++
++	ret = aw88230_write_profile(aw);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(aw->regmap, AW88230_I2SCTRL1,
++				 AW88230_I2SCTRL1_TXEN | AW88230_I2SCTRL1_CHSEL |
++				 AW88230_I2SCTRL1_MD | AW88230_I2SCTRL1_FS |
++				 AW88230_I2SCTRL1_BCK | AW88230_I2SCTRL1_SR |
++				 AW88230_I2SCTRL1_EN | AW88230_I2SCTRL1_RXEN,
++				 aw->i2sctrl1 | AW88230_I2SCTRL1_EN |
++				 AW88230_I2SCTRL1_RXEN);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(aw->regmap, AW88230_I2SCTRL3,
++				 AW88230_I2SCTRL3_BCKINV, aw->i2sctrl3);
++	if (ret)
++		return ret;
++
++	ret = aw88230_write_volume(aw);
++	if (ret)
++		return ret;
++
++	regmap_read(aw->regmap, AW88230_SYSINT, &dummy);
++
++	ret = regmap_update_bits(aw->regmap, AW88230_SYSCTRL,
++				 AW88230_SYSCTRL_PWDN, 0);
++	if (ret)
++		return ret;
++	usleep_range(2000, 2500);
++
++	ret = aw88230_wait_status(aw, AW88230_SYSST_PLLS | AW88230_SYSST_CLKS,
++				  &sysst);
++	if (ret)
++		goto err;
++
++	ret = regmap_update_bits(aw->regmap, AW88230_SYSCTRL,
++				 AW88230_SYSCTRL_AMPPD, 0);
++	if (ret)
++		goto err;
++	usleep_range(1000, 1500);
++
++	ret = aw88230_wait_status(aw, AW88230_SYSST_PLLS | AW88230_SYSST_CLKS |
++				  AW88230_SYSST_BSTS, &sysst);
++	if (ret && ret != -ETIMEDOUT)
++		goto err;
++	if (sysst & AW88230_SYSST_FAULTS) {
++		dev_err(aw->dev, "fault after power up: SYSST %#06x\n", sysst);
++		ret = -EIO;
++		goto err;
++	}
++	if (ret)
++		dev_warn(aw->dev, "boost not started yet: SYSST %#06x\n", sysst);
++
++	ret = regmap_update_bits(aw->regmap, AW88230_SYSCTRL,
++				 AW88230_SYSCTRL_HMUTE, 0);
++	if (ret)
++		goto err;
++
++	aw->powered = true;
++	dev_dbg(aw->dev, "on, SYSST %#06x\n", sysst);
++	return 0;
++
++err:
++	aw88230_power_down(aw);
++	return ret;
++}
++
++static void aw88230_start_work(struct work_struct *work)
++{
++	struct aw88230 *aw = container_of(work, struct aw88230,
++					  start_work.work);
++	unsigned int sysst = 0, sysctrl = 0, i2sctrl1 = 0;
++	int ret;
++
++	mutex_lock(&aw->lock);
++	aw88230_load_profile(aw);
++
++	if (aw->powered)
++		goto out;
++
++	ret = aw88230_power_up(aw);
++	if (!ret)
++		goto out;
++
++	if (ret == -ETIMEDOUT && ++aw->start_tries < AW88230_START_TRIES) {
++		schedule_delayed_work(&aw->start_work,
++				      msecs_to_jiffies(AW88230_START_RETRY_MS));
++		goto out;
++	}
++
++	regmap_read(aw->regmap, AW88230_SYSST, &sysst);
++	regmap_read(aw->regmap, AW88230_SYSCTRL, &sysctrl);
++	regmap_read(aw->regmap, AW88230_I2SCTRL1, &i2sctrl1);
++	dev_err(aw->dev,
++		"not started (%d) after %d tries: SYSST %#06x SYSCTRL %#06x I2SCTRL1 %#06x\n",
++		ret, aw->start_tries, sysst, sysctrl, i2sctrl1);
++out:
++	mutex_unlock(&aw->lock);
++}
++
++static int aw88230_mute(struct snd_soc_dai *dai, int mute, int stream)
++{
++	struct aw88230 *aw = snd_soc_component_get_drvdata(dai->component);
++
++	if (!mute) {
++		/* after the trigger: the bit clock runs then */
++		aw->start_tries = 0;
++		schedule_delayed_work(&aw->start_work,
++				      msecs_to_jiffies(AW88230_START_RETRY_MS));
++		return 0;
++	}
++
++	cancel_delayed_work_sync(&aw->start_work);
++	mutex_lock(&aw->lock);
++	if (aw->powered)
++		aw88230_power_down(aw);
++	mutex_unlock(&aw->lock);
++	return 0;
++}
++
++static int aw88230_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct aw88230 *aw = snd_soc_component_get_drvdata(dai->component);
++
++	/* the bit and word clocks come from the SoC */
++	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBC_CFC)
++		return -EINVAL;
++
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++	case SND_SOC_DAIFMT_LEFT_J:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
++	case SND_SOC_DAIFMT_NB_NF:
++	case SND_SOC_DAIFMT_IB_NF:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	aw->fmt = fmt;
++	return 0;
++}
++
++static int aw88230_hw_params(struct snd_pcm_substream *substream,
++			     struct snd_pcm_hw_params *params,
++			     struct snd_soc_dai *dai)
++{
++	struct aw88230 *aw = snd_soc_component_get_drvdata(dai->component);
++	unsigned int sr, fs, bck, val, mask;
++
++	switch (params_rate(params)) {
++	case 8000:
++		sr = 0;
++		break;
++	case 11025:
++		sr = 1;
++		break;
++	case 12000:
++		sr = 2;
++		break;
++	case 16000:
++		sr = 3;
++		break;
++	case 22050:
++		sr = 4;
++		break;
++	case 24000:
++		sr = 5;
++		break;
++	case 32000:
++		sr = 6;
++		break;
++	case 44100:
++		sr = 7;
++		break;
++	case 48000:
++		sr = 8;
++		break;
++	case 96000:
++		sr = 9;
++		break;
++	default:
++		dev_err(aw->dev, "rate %u not supported\n", params_rate(params));
++		return -EINVAL;
++	}
++
++	switch (params_width(params)) {
++	case 16:
++		fs = 0;
++		break;
++	case 24:
++		fs = 2;
++		break;
++	case 32:
++		fs = 3;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/* bit clocks per frame of two slots */
++	switch (params_physical_width(params)) {
++	case 16:
++		bck = 0;	/* 32 fs */
++		break;
++	case 24:
++		bck = 1;	/* 48 fs */
++		break;
++	case 32:
++		bck = 2;	/* 64 fs */
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	val = FIELD_PREP(AW88230_I2SCTRL1_SR, sr) |
++	      FIELD_PREP(AW88230_I2SCTRL1_FS, fs) |
++	      FIELD_PREP(AW88230_I2SCTRL1_BCK, bck) |
++	      FIELD_PREP(AW88230_I2SCTRL1_CHSEL, AW88230_CHSEL_MONO);
++	if ((aw->fmt & SND_SOC_DAIFMT_FORMAT_MASK) == SND_SOC_DAIFMT_LEFT_J)
++		val |= FIELD_PREP(AW88230_I2SCTRL1_MD, AW88230_MD_LEFT_J);
++	mask = AW88230_I2SCTRL1_SR | AW88230_I2SCTRL1_FS |
++	       AW88230_I2SCTRL1_BCK | AW88230_I2SCTRL1_CHSEL |
++	       AW88230_I2SCTRL1_MD;
++
++	/* written at the start: every start resets the chip first */
++	aw->i2sctrl1 = val & mask;
++	aw->i2sctrl3 = (aw->fmt & SND_SOC_DAIFMT_INV_MASK) ==
++		       SND_SOC_DAIFMT_IB_NF ? AW88230_I2SCTRL3_BCKINV : 0;
++	return 0;
++}
++
++static const struct snd_soc_dai_ops aw88230_dai_ops = {
++	.set_fmt = aw88230_set_fmt,
++	.hw_params = aw88230_hw_params,
++	.mute_stream = aw88230_mute,
++	.no_capture_mute = 1,
++};
++
++static struct snd_soc_dai_driver aw88230_dai = {
++	.name = "aw88230-aif",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_8000_48000 | SNDRV_PCM_RATE_96000 |
++			 SNDRV_PCM_RATE_12000 | SNDRV_PCM_RATE_24000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++			   SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.ops = &aw88230_dai_ops,
++};
++
++static const struct snd_soc_component_driver aw88230_component = {
++	.controls = aw88230_controls,
++	.num_controls = ARRAY_SIZE(aw88230_controls),
++	.dapm_widgets = aw88230_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(aw88230_widgets),
++	.dapm_routes = aw88230_routes,
++	.num_dapm_routes = ARRAY_SIZE(aw88230_routes),
++	.endianness = 1,
++};
++
++static bool aw88230_precious_reg(struct device *dev, unsigned int reg)
++{
++	return reg == AW88230_SYSINT;
++}
++
++static const struct regmap_config aw88230_regmap = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.val_format_endian = REGMAP_ENDIAN_BIG,
++	.max_register = AW88230_MAX_REG,
++	.precious_reg = aw88230_precious_reg,
++	/* no cache: the chip is reset before every start */
++	.cache_type = REGCACHE_NONE,
++};
++
++static int aw88230_reset(struct aw88230 *aw)
++{
++	unsigned int id, version;
++	int ret;
++
++	ret = regmap_read(aw->regmap, AW88230_ID, &id);
++	if (ret)
++		return dev_err_probe(aw->dev, ret, "no answer on I2C\n");
++	if (id != AW88230_CHIP_ID)
++		return dev_err_probe(aw->dev, -ENODEV,
++				     "chip ID %#06x, not an AW88230\n", id);
++
++	/* the reset leaves the chip powered down, its output muted */
++	ret = regmap_write(aw->regmap, AW88230_ID, AW88230_SOFT_RESET);
++	if (ret)
++		return ret;
++	usleep_range(1000, 1500);
++
++	ret = regmap_read(aw->regmap, AW88230_VERSION, &version);
++	if (ret)
++		return ret;
++	if (version != AW88230_VERSION_B)
++		return dev_err_probe(aw->dev, -ENODEV,
++				     "revision %#06x, only B (%#06x) is known\n",
++				     version, AW88230_VERSION_B);
++
++	return 0;
++}
++
++static void aw88230_cancel_start(void *data)
++{
++	struct aw88230 *aw = data;
++
++	cancel_delayed_work_sync(&aw->start_work);
++}
++
++static int aw88230_i2c_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct aw88230 *aw;
++	int ret;
++
++	aw = devm_kzalloc(dev, sizeof(*aw), GFP_KERNEL);
++	if (!aw)
++		return -ENOMEM;
++
++	aw->dev = dev;
++	aw->volume = AW88230_VOL_DEFAULT;
++	aw->fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
++		  SND_SOC_DAIFMT_CBC_CFC;
++	i2c_set_clientdata(i2c, aw);
++
++	ret = devm_mutex_init(dev, &aw->lock);
++	if (ret)
++		return ret;
++	INIT_DELAYED_WORK(&aw->start_work, aw88230_start_work);
++	ret = devm_add_action(dev, aw88230_cancel_start, aw);
++	if (ret)
++		return ret;
++
++	/* the phone's tuning, if it is there: loaded at the first start */
++	device_property_read_string(dev, "firmware-name", &aw->fw_name);
++
++	aw->regmap = devm_regmap_init_i2c(i2c, &aw88230_regmap);
++	if (IS_ERR(aw->regmap))
++		return dev_err_probe(dev, PTR_ERR(aw->regmap),
++				     "regmap init failed\n");
++
++	ret = aw88230_reset(aw);
++	if (ret)
++		return ret;
++
++	return devm_snd_soc_register_component(dev, &aw88230_component,
++					       &aw88230_dai, 1);
++}
++
++static void aw88230_i2c_shutdown(struct i2c_client *i2c)
++{
++	struct aw88230 *aw = i2c_get_clientdata(i2c);
++
++	cancel_delayed_work_sync(&aw->start_work);
++	mutex_lock(&aw->lock);
++	if (aw->powered)
++		aw88230_power_down(aw);
++	mutex_unlock(&aw->lock);
++}
++
++static const struct of_device_id aw88230_of_match[] = {
++	{ .compatible = "awinic,aw88230" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw88230_of_match);
++
++static const struct i2c_device_id aw88230_i2c_id[] = {
++	{ "aw88230" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, aw88230_i2c_id);
++
++static struct i2c_driver aw88230_i2c_driver = {
++	.driver = {
++		.name = "aw88230",
++		.of_match_table = aw88230_of_match,
++	},
++	.probe = aw88230_i2c_probe,
++	.shutdown = aw88230_i2c_shutdown,
++	.id_table = aw88230_i2c_id,
++};
++module_i2c_driver(aw88230_i2c_driver);
++
++MODULE_DESCRIPTION("Awinic AW88230 speaker amplifier driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

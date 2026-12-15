@@ -1,0 +1,8 @@
+# The accelerometer (LIS2DS12 on bit-banged SPI) is read one sample at a
+# time: st_sensors powers it on, waits two of its periods, reads, powers it
+# off. At the driver's default 10 Hz that wait is 200 ms, and with
+# iio-sensor-proxy, the rotate button and «Компас» reading too, a read took
+# ~0.7 s (the compass's calibration starved). At 200 Hz a read is ~40 ms
+# (the bit-banged transfer is the rest; 400 Hz is no faster). The chip is
+# off between reads, so the rate costs no idle power.
+ACTION=="add", SUBSYSTEM=="iio", ATTR{name}=="lis2ds12", ATTR{sampling_frequency}="200"

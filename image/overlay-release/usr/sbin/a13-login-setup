@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# One person uses this phone. Once the account that the first setup
+# (gnome-initial-setup) makes has its password (the PIN), it gets, once:
+# - GNOME's session (Session=gnome), the one the phone is made for: GDM
+#   would start Ubuntu's, whose dock, desktop icons and tray icons do not
+#   belong on a phone (90-a13.gschema.override turns them off there too);
+# - the automatic login: from the next start on the phone opens the
+#   session by itself, and the session locks itself before its first frame
+#   (a13-phone@a13): the lock screen asks for the PIN at every start, and
+#   the first unlock opens the login keyring;
+# - the group video: the camera's devices are the person's from the first
+#   moment of the session. The seat's access (logind's ACL) comes a moment
+#   after the user's services start, and WirePlumber's camera monitor,
+#   refused then, never looks again: the Camera app had no picture.
+# Each is done once per account (/var/lib/a13-login-setup/UID.*): a session
+# chosen later, or the automatic login turned off in Settings (Users),
+# stays so. With more than one account it does nothing.
+# Run by a13-login-setup.path when an account or a password changes, and
+# by a13-login-setup.service before GDM at every start.
+set -eu
+STATE=/var/lib/a13-login-setup
+
+users=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }')
+[ "$(printf '%s\n' "$users" | grep -c .)" = 1 ] || exit 0
+u=$users
+uid=$(id -u "$u")
+[ -e "$STATE/$uid.session" ] && [ -e "$STATE/$uid.autologin" ] && [ -e "$STATE/$uid.video" ] && exit 0
+# not before the password: a locked account that logged in by itself would
+# stop at a lock screen nobody can open
+[ "$(passwd -S "$u" | awk '{ print $2 }')" = P ] || exit 0
+
+A=org.freedesktop.Accounts
+obj=$(busctl --timeout=30 call $A /org/freedesktop/Accounts $A FindUserByName s "$u" | awk '{ print $2 }' | tr -d '"')
+[ -n "$obj" ] || { echo "no AccountsService user for $u" >&2; exit 1; }
+mkdir -p "$STATE"
+if [ ! -e "$STATE/$uid.session" ]; then
+	busctl --timeout=30 call $A "$obj" $A.User SetSession s gnome
+	: > "$STATE/$uid.session"
+	echo "session of $u: gnome"
+fi
+if [ ! -e "$STATE/$uid.autologin" ]; then
+	busctl --timeout=30 call $A "$obj" $A.User SetAutomaticLogin b true
+	: > "$STATE/$uid.autologin"
+	echo "automatic login: $u (the lock screen asks for the PIN)"
+fi
+if [ ! -e "$STATE/$uid.video" ]; then
+	usermod -a -G video "$u"
+	: > "$STATE/$uid.video"
+	echo "$u in the group video (the camera)"
+fi

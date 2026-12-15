@@ -1,0 +1,17 @@
+[Unit]
+Description=binderfs for Android apps, visible to the whole system
+# waydroid-container.service runs in its own mount namespace (a13.conf:
+# TemporaryFileSystem=/vendor): a binderfs it mounted itself stayed inside it,
+# and the waydroid commands of the person (app launch, app install) waited for
+# the binder service manager for ever. Mounted here first, it is shared.
+Before=waydroid-container.service
+DefaultDependencies=no
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/a13-binderfs
+
+[Install]
+WantedBy=waydroid-container.service

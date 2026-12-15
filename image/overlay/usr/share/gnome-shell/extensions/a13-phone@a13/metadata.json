@@ -1,0 +1,14 @@
+{
+  "uuid": "a13-phone@a13",
+  "name": "A13 phone",
+  "description": "The Galaxy A13's screen and keys: the clock away from the camera notch, the top bar clear of the rounded corners, menus and windows for a narrow touch screen, swipes and a lock screen as on a phone, the power key as on a phone, the dark style from sunset to sunrise",
+  "shell-version": [
+    "50"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog",
+    "gdm"
+  ],
+  "gettext-domain": "a13-phone"
+}

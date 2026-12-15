@@ -1,0 +1,145 @@
+Description: the camera's thumbnail opens the newest picture in Shotwell
+ The phone's gallery is Shotwell; Snapshot's own viewer was a second one
+ (only its own folder, no albums, no sharing). A tap on the thumbnail now
+ starts `shotwell --a13-show FILE` (our Shotwell, +a13.3: its library opens
+ on that photo, importing it first if its folder watcher has not yet). A
+ video (Shotwell's library plays none itself), or Shotwell missing or not
+ starting, opens Snapshot's own viewer as before: it plays the video and
+ swipes to the older shots. The viewer's "open" button also sends a picture
+ to Shotwell.
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+diff --git a/data/resources/ui/camera_controls.ui b/data/resources/ui/camera_controls.ui
+index 36a05f9..e193810 100644
+--- a/data/resources/ui/camera_controls.ui
++++ b/data/resources/ui/camera_controls.ui
+@@ -13,7 +13,7 @@
+           <object class="GalleryButton" id="gallery_button">
+             <property name="valign">center</property>
+             <property name="halign">center</property>
+-            <property name="action-name">win.toggle-gallery</property>
++            <property name="action-name">win.open-latest</property>
+             <property name="tooltip-text" translatable="yes">Open Gallery</property>
+           </object>
+         </child>
+diff --git a/src/utils.rs b/src/utils.rs
+index 300bfa2..15c6138 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -153,3 +153,44 @@ pub fn gallery_item_menu(is_picture: bool) -> gio::Menu {
+     menu
+ }
+ 
++// a13: the phone's gallery is Shotwell (its library, with the Trash and
++// sharing): show a picture there. Our Shotwell (+a13.3, X-A13-Show=true in
++// its desktop file) opens its library on the photo given with --a13-show
++// (it imports it first if its library watcher has not yet); Err when
++// Shotwell is not installed, is not ours or cannot be started.
++pub fn show_in_shotwell(file: &gio::File, display: &gtk::gdk::Display) -> anyhow::Result<()> {
++    let desktop = glib::KeyFile::new();
++    desktop
++        .load_from_data_dirs(
++            "applications/org.gnome.Shotwell.desktop",
++            glib::KeyFileFlags::NONE,
++        )
++        .context("Shotwell is not installed")?;
++    // only ours knows --a13-show (Ubuntu's would stop at the unknown option)
++    if !desktop
++        .boolean("Desktop Entry", "X-A13-Show")
++        .unwrap_or(false)
++    {
++        anyhow::bail!("this Shotwell cannot open a given photo in its library");
++    }
++    let executable =
++        glib::find_program_in_path("shotwell").context("no shotwell in PATH")?;
++    let name = desktop
++        .locale_string("Desktop Entry", "Name", None)
++        .map(|name| name.to_string())
++        .unwrap_or_else(|_| "Shotwell".to_string());
++    // GLib appends %f: "shotwell --a13-show /path/IMG_....jpg"
++    let commandline = format!(
++        "{} --a13-show",
++        glib::shell_quote(&executable).to_string_lossy()
++    );
++    let app = gio::AppInfo::create_from_commandline(
++        commandline,
++        Some(&name),
++        gio::AppInfoCreateFlags::SUPPORTS_STARTUP_NOTIFICATION,
++    )?;
++    let context = display.app_launch_context();
++    app.launch(&[file.clone()], Some(&context))?;
++
++    Ok(())
++}
+diff --git a/src/widgets/gallery.rs b/src/widgets/gallery.rs
+index befd3bb..c0d3c79 100644
+--- a/src/widgets/gallery.rs
++++ b/src/widgets/gallery.rs
+@@ -292,6 +292,13 @@ impl Gallery {
+             anyhow::bail!("SlidingView does not have current page");
+         };
+         let file = item.file();
++        // a13: a picture to Shotwell, the phone's gallery, as from the camera
++        if item.is_picture() {
++            match crate::utils::show_in_shotwell(&file, &self.display()) {
++                Ok(()) => return Ok(()),
++                Err(err) => log::warn!("Could not open Shotwell: {err}"),
++            }
++        }
+         let launcher = gtk::FileLauncher::new(Some(&file));
+         let root = self.root();
+         let window = root.and_downcast_ref::<gtk::Window>();
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index c8824b5..eb0345e 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -131,6 +131,25 @@ mod imp {
+                     imp.navigation_view.pop();
+                 }
+             });
++            // a13: the camera's thumbnail. The newest picture opens in
++            // Shotwell, the phone's gallery; a video (Shotwell's library
++            // plays none itself) or a failed start opens Snapshot's own
++            // viewer, which plays videos and swipes to the older shots.
++            klass.install_action("win.open-latest", None, |window, _, _| {
++                let imp = window.imp();
++                let newest = imp.gallery.items().first().cloned();
++                // while a video records, Shotwell would cover it: stay in Snapshot
++                if let Some(item) = newest
++                    && item.is_picture()
++                    && !imp.camera.is_recording_active()
++                {
++                    match utils::show_in_shotwell(&item.file(), &WidgetExt::display(window)) {
++                        Ok(()) => return,
++                        Err(err) => log::warn!("Could not open Shotwell: {err}"),
++                    }
++                }
++                let _ = WidgetExt::activate_action(window, "win.toggle-gallery", None);
++            });
+             klass.install_action("win.toggle-guidelines", None, |window, _, _| {
+                 let imp = window.imp();
+ 
+@@ -158,11 +177,13 @@ mod imp {
+             }
+ 
+             obj.action_set_enabled("win.toggle-gallery", false);
++            obj.action_set_enabled("win.open-latest", false);
+             self.gallery.connect_item_added(glib::clone!(
+                 #[weak]
+                 obj,
+                 move |_, _| {
+                     obj.action_set_enabled("win.toggle-gallery", true);
++                    obj.action_set_enabled("win.open-latest", true);
+                 }
+             ));
+             self.gallery.connect_item_removed(glib::clone!(
+@@ -173,6 +194,7 @@ mod imp {
+                         let imp = obj.imp();
+ 
+                         obj.action_set_enabled("win.toggle-gallery", false);
++                        obj.action_set_enabled("win.open-latest", false);
+                         imp.navigation_view.pop();
+                     }
+                 }

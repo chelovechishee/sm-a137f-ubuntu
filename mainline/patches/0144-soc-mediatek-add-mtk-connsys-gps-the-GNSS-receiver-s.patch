@@ -1,0 +1,551 @@
+From a35b5f15d3639e6b757cc768317c1c129830160e Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 15:31:29 +0000
+Subject: [PATCH 144/151] soc: mediatek: add mtk-connsys-gps, the GNSS
+ receiver's stream
+
+The GNSS receiver of the MT6768's CONNSYS is a baseband DSP; its code and
+the navigation engine run on the AP (MediaTek's MNL, in its Android
+daemon), over the receiver's raw byte stream on STP channel 2. This
+driver gives that stream to userspace as /dev/stpgps, under the name and
+with the ioctls MediaTek's Android driver offers its daemon: hardware and
+firmware versions, the RTC and co-clock flags, the status after a reset,
+the wakelock, waiting for a reset, the boot time.
+
+Opening it holds the block, drives the board's LNA (GPIO) high and turns
+the function on, with a wakeup source held; closing it turns all off. One
+opener at a time. A system sleep or the device's removal ends an open
+session: reads fail with -EIO once the stream is drained, the status
+ioctl reports a reset.
+
+Data-Source: Samsung SM-A137F platform source (GPL-2.0), vendor/mediatek/kernel_modules/connectivity/gps/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/Kconfig           |  10 +
+ drivers/soc/mediatek/Makefile          |   1 +
+ drivers/soc/mediatek/mtk-connsys-gps.c | 480 +++++++++++++++++++++++++
+ 3 files changed, 491 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mtk-connsys-gps.c
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 944f91124..6863d19c6 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -32,6 +32,16 @@ config MTK_CONNSYS
+ 	  firmware files, then patches and configures the MCU over BTIF with
+ 	  MediaTek's WMT commands. The Wi-Fi and Bluetooth drivers build on it.
+ 
++config MTK_CONNSYS_GPS
++	tristate "MediaTek CONNSYS GPS stream"
++	depends on MTK_CONNSYS
++	help
++	  Say yes here for the GNSS receiver core of MediaTek's CONNSYS
++	  (MT6768): /dev/stpgps, the raw stream to and from the core, as
++	  MediaTek's Android driver offers it to the host navigation engine
++	  that boots the core's DSP and computes the positions. Opening the
++	  device turns the receiver on; nothing is on until then.
++
+ config MTK_CCCI_MT6768
+ 	tristate "MediaTek MT6768 modem (CCCI)"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index f52be7138..248a70f4d 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -2,6 +2,7 @@
+ obj-$(CONFIG_MTK_CCCI_MT6768) += ccci/
+ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
+ obj-$(CONFIG_MTK_CONNSYS) += mtk-connsys.o
++obj-$(CONFIG_MTK_CONNSYS_GPS) += mtk-connsys-gps.o
+ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
+ obj-$(CONFIG_MTK_DVFSRC) += mtk-dvfsrc.o
+ obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
+diff --git a/drivers/soc/mediatek/mtk-connsys-gps.c b/drivers/soc/mediatek/mtk-connsys-gps.c
+new file mode 100644
+index 000000000..ed669a769
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-connsys-gps.c
+@@ -0,0 +1,480 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek CONNSYS GPS: the GNSS receiver's stream, for its host engine
++ *
++ * The GNSS receiver of SoCs such as the MT6768 is a core of CONNSYS with
++ * its radio on the A-die (the MT6631), and only half a receiver: the core
++ * is a baseband DSP whose code, and the navigation engine that turns its
++ * measurements into positions, run on the AP (MediaTek's "MNL" library,
++ * in its Android daemon, which boots the DSP with the code it carries).
++ * The core has no bus of its own: its byte stream passes over BTIF,
++ * framed by STP, on channel 2, once WMT has turned the function on.
++ *
++ * This driver gives that stream to userspace as a character device,
++ * /dev/stpgps, as MediaTek's Android driver does: the same name, the same
++ * raw stream both ways and the ioctls its daemon asks of it. Opening it
++ * holds the block (mtk_connsys_get()), drives the board's LNA on and turns
++ * the function on (mtk-connsys gives the A-die's GPS part its VCN28 then);
++ * closing it turns them off again and lets the block go. One opener at a
++ * time; a wakeup source is held while it is on, as Android's driver holds
++ * a wakelock, and can be given back and taken again by ioctl.
++ *
++ * Over a system sleep, or when the block is restarted (this device is
++ * removed), an open session ends: the function goes off and the block is
++ * let go, reads fail with -EIO once what came is read, and the status
++ * ioctl reports a reset; the user closes the device and opens it anew.
++ */
++
++#include <linux/device.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/kfifo.h>
++#include <linux/kref.h>
++#include <linux/miscdevice.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/soc/mediatek/mtk-connsys.h>
++#include <linux/timekeeping.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#ifdef CONFIG_ARM_ARCH_TIMER
++#include <clocksource/arm_arch_timer.h>
++#endif
++
++/* what came from the receiver, until read: a few seconds of its stream */
++#define MTK_GPS_RX_FIFO		SZ_32K
++/* the most sent in one STP packet */
++#define MTK_GPS_TX_MAX		2048
++
++/*
++ * The ioctls of MediaTek's driver that its daemon uses, by their plain
++ * numbers (not _IO() codes), with the same meanings.
++ */
++#define STPGPS_IOC_HW_VERSION		7	/* u32: the MCU's hw version */
++#define STPGPS_IOC_FW_VERSION		8	/* u32: its ROM's version */
++#define STPGPS_IOC_RTC_FLAG		10	/* the RTC lost power: no */
++#define STPGPS_IOC_CO_CLOCK_FLAG	11	/* 0, as Android's build */
++#define STPGPS_IOC_STATUS		13	/* 0, or a reset (below) */
++#define STPGPS_IOC_TAKE_WAKELOCK	14
++#define STPGPS_IOC_GIVE_WAKELOCK	15
++#define STPGPS_IOC_LISTEN_RESET		20	/* waits for a session's end */
++#define STPGPS_IOC_BOOT_TIME		28	/* struct mtk_gps_boot_time */
++
++/* the status ioctl's answer once a session ended under its user */
++#define STPGPS_STATUS_RESET		889
++
++struct mtk_gps_boot_time {
++	s64 boottime_ns;
++	s64 arch_counter;
++};
++
++struct mtk_gps {
++	struct kref ref;	/* the device's and the open file's */
++	struct device *dev;
++	struct miscdevice misc;
++	struct gpio_desc *lna;
++	struct wakeup_source *ws;
++
++	/*
++	 * lock protects conn (the block, held while the function is on),
++	 * open, lost and gone, and is held across a write: the session
++	 * cannot end under a packet in flight.
++	 */
++	struct mutex lock;
++	struct mtk_connsys *conn;
++	bool open;
++	bool lost;		/* the session ended under its user */
++	bool gone;		/* the device removed, the file still open */
++	u8 tx_buf[MTK_GPS_TX_MAX];
++
++	/* filled by the BTIF interrupt's thread, emptied by read() */
++	struct kfifo rx;
++	struct mutex read_lock;	/* one reader of rx at a time */
++	wait_queue_head_t wq;
++	u64 rx_bytes, tx_bytes;
++	u32 rx_packets, rx_dropped;
++	bool rx_seen;
++};
++
++static void mtk_gps_free(struct kref *ref)
++{
++	struct mtk_gps *gps = container_of(ref, struct mtk_gps, ref);
++
++	kfifo_free(&gps->rx);
++	kfree(gps);
++}
++
++/* from the BTIF interrupt's thread, while the function is on */
++static void mtk_gps_rx(void *priv, const u8 *data, size_t len)
++{
++	struct mtk_gps *gps = priv;
++	unsigned int n;
++
++	if (!gps->rx_seen) {
++		gps->rx_seen = true;
++		dev_info(gps->dev, "the receiver speaks: %zu bytes first: %*ph\n",
++			 len, (int)min_t(size_t, len, 16), data);
++	}
++
++	n = kfifo_in(&gps->rx, data, len);
++	gps->rx_packets++;
++	gps->rx_bytes += n;
++	gps->rx_dropped += len - n;
++	wake_up_interruptible(&gps->wq);
++}
++
++/* under lock, the session off */
++static int mtk_gps_start(struct mtk_gps *gps)
++{
++	struct mtk_connsys *conn;
++	int ret;
++
++	conn = mtk_connsys_get(gps->dev);
++	if (IS_ERR(conn))
++		return PTR_ERR(conn);
++
++	/* nothing fills it while the function is off */
++	kfifo_reset(&gps->rx);
++	gps->rx_bytes = 0;
++	gps->tx_bytes = 0;
++	gps->rx_packets = 0;
++	gps->rx_dropped = 0;
++	gps->rx_seen = false;
++	gps->lost = false;
++
++	gpiod_set_value_cansleep(gps->lna, 1);
++	ret = mtk_connsys_func_on(conn, MTK_CONNSYS_FUNC_GPS, mtk_gps_rx, gps);
++	if (ret) {
++		gpiod_set_value_cansleep(gps->lna, 0);
++		mtk_connsys_put(conn);
++		dev_err(gps->dev, "not turned on: %d\n", ret);
++		return ret;
++	}
++
++	gps->conn = conn;
++	__pm_stay_awake(gps->ws);
++	dev_info(gps->dev, "on%s\n", gps->lna ? ", LNA on" : "");
++
++	return 0;
++}
++
++/* under lock, the session on; @why: why it ends under its user, or NULL */
++static void mtk_gps_stop(struct mtk_gps *gps, const char *why)
++{
++	gpiod_set_value_cansleep(gps->lna, 0);
++	mtk_connsys_func_off(gps->conn, MTK_CONNSYS_FUNC_GPS);
++	mtk_connsys_put(gps->conn);
++	gps->conn = NULL;
++	__pm_relax(gps->ws);
++
++	dev_info(gps->dev, "off%s%s: %llu bytes in %u packets from the receiver, %u dropped; %llu bytes to it\n",
++		 why ? ", " : "", why ?: "", gps->rx_bytes, gps->rx_packets,
++		 gps->rx_dropped, gps->tx_bytes);
++
++	if (why) {
++		gps->lost = true;
++		wake_up_interruptible(&gps->wq);
++	}
++}
++
++static int mtk_gps_open(struct inode *inode, struct file *file)
++{
++	struct mtk_gps *gps = container_of(file->private_data, struct mtk_gps,
++					   misc);
++	int ret;
++
++	mutex_lock(&gps->lock);
++	if (gps->gone)
++		ret = -ENODEV;
++	else if (gps->open)
++		ret = -EBUSY;
++	else
++		ret = mtk_gps_start(gps);
++	if (!ret) {
++		gps->open = true;
++		kref_get(&gps->ref);
++		file->private_data = gps;
++	}
++	mutex_unlock(&gps->lock);
++
++	return ret ?: stream_open(inode, file);
++}
++
++static int mtk_gps_release(struct inode *inode, struct file *file)
++{
++	struct mtk_gps *gps = file->private_data;
++
++	mutex_lock(&gps->lock);
++	if (gps->conn)
++		mtk_gps_stop(gps, NULL);
++	gps->open = false;
++	mutex_unlock(&gps->lock);
++
++	kref_put(&gps->ref, mtk_gps_free);
++
++	return 0;
++}
++
++static ssize_t mtk_gps_read(struct file *file, char __user *buf, size_t count,
++			    loff_t *ppos)
++{
++	struct mtk_gps *gps = file->private_data;
++	unsigned int copied;
++	int ret;
++
++	if (!count)
++		return 0;
++
++	while (kfifo_is_empty(&gps->rx)) {
++		/* what came before the end is read first */
++		if (READ_ONCE(gps->lost) || READ_ONCE(gps->gone))
++			return -EIO;
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(gps->wq,
++					       !kfifo_is_empty(&gps->rx) ||
++					       READ_ONCE(gps->lost) ||
++					       READ_ONCE(gps->gone));
++		if (ret)
++			return ret;
++	}
++
++	mutex_lock(&gps->read_lock);
++	ret = kfifo_to_user(&gps->rx, buf, count, &copied);
++	mutex_unlock(&gps->read_lock);
++
++	return ret ?: copied;
++}
++
++static ssize_t mtk_gps_write(struct file *file, const char __user *buf,
++			     size_t count, loff_t *ppos)
++{
++	struct mtk_gps *gps = file->private_data;
++	size_t done = 0, n;
++	int ret = 0;
++
++	mutex_lock(&gps->lock);
++	if (!gps->conn)
++		ret = -EIO;
++	while (!ret && done < count) {
++		n = min_t(size_t, count - done, MTK_GPS_TX_MAX);
++		if (copy_from_user(gps->tx_buf, buf + done, n)) {
++			ret = -EFAULT;
++			break;
++		}
++		ret = mtk_connsys_send(gps->conn, MTK_CONNSYS_FUNC_GPS,
++				       gps->tx_buf, n);
++		if (!ret) {
++			done += n;
++			gps->tx_bytes += n;
++		}
++	}
++	mutex_unlock(&gps->lock);
++
++	return done ?: ret;
++}
++
++static __poll_t mtk_gps_poll(struct file *file, poll_table *wait)
++{
++	struct mtk_gps *gps = file->private_data;
++	__poll_t mask = 0;
++
++	poll_wait(file, &gps->wq, wait);
++
++	if (!kfifo_is_empty(&gps->rx))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (READ_ONCE(gps->lost) || READ_ONCE(gps->gone))
++		mask |= EPOLLERR;
++	else
++		mask |= EPOLLOUT | EPOLLWRNORM;
++
++	return mask;
++}
++
++static long mtk_gps_ioctl(struct file *file, unsigned int cmd,
++			  unsigned long arg)
++{
++	struct mtk_gps *gps = file->private_data;
++	void __user *uarg = (void __user *)arg;
++	struct mtk_gps_boot_time bt = { };
++	long ret = 0;
++	u32 hw, fw;
++
++	switch (cmd) {
++	case STPGPS_IOC_HW_VERSION:
++	case STPGPS_IOC_FW_VERSION:
++		mutex_lock(&gps->lock);
++		if (gps->conn)
++			mtk_connsys_versions(gps->conn, &hw, &fw);
++		else
++			ret = -EIO;
++		mutex_unlock(&gps->lock);
++		if (!ret && put_user(cmd == STPGPS_IOC_HW_VERSION ? hw : fw,
++				     (u32 __user *)uarg))
++			ret = -EFAULT;
++		break;
++	case STPGPS_IOC_RTC_FLAG:
++	case STPGPS_IOC_CO_CLOCK_FLAG:
++		break;
++	case STPGPS_IOC_STATUS:
++		if (READ_ONCE(gps->lost) || READ_ONCE(gps->gone))
++			ret = -STPGPS_STATUS_RESET;
++		break;
++	case STPGPS_IOC_TAKE_WAKELOCK:
++	case STPGPS_IOC_GIVE_WAKELOCK:
++		mutex_lock(&gps->lock);
++		if (!gps->conn)
++			ret = -EIO;
++		else if (cmd == STPGPS_IOC_TAKE_WAKELOCK)
++			__pm_stay_awake(gps->ws);
++		else
++			__pm_relax(gps->ws);
++		mutex_unlock(&gps->lock);
++		break;
++	case STPGPS_IOC_LISTEN_RESET:
++		ret = wait_event_interruptible(gps->wq, READ_ONCE(gps->lost) ||
++					       READ_ONCE(gps->gone));
++		break;
++	case STPGPS_IOC_BOOT_TIME:
++		bt.boottime_ns = ktime_get_boottime_ns();
++#ifdef CONFIG_ARM_ARCH_TIMER
++		bt.arch_counter = arch_timer_read_counter();
++#endif
++		if (copy_to_user(uarg, &bt, sizeof(bt)))
++			ret = -EFAULT;
++		break;
++	default:
++		ret = -ENOTTY;
++		break;
++	}
++
++	return ret;
++}
++
++static const struct file_operations mtk_gps_fops = {
++	.owner = THIS_MODULE,
++	.open = mtk_gps_open,
++	.release = mtk_gps_release,
++	.read = mtk_gps_read,
++	.write = mtk_gps_write,
++	.poll = mtk_gps_poll,
++	.unlocked_ioctl = mtk_gps_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static int mtk_gps_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mtk_gps *gps;
++	int ret;
++
++	gps = kzalloc_obj(*gps);
++	if (!gps)
++		return -ENOMEM;
++	kref_init(&gps->ref);
++	gps->dev = dev;
++	mutex_init(&gps->lock);
++	mutex_init(&gps->read_lock);
++	init_waitqueue_head(&gps->wq);
++
++	ret = kfifo_alloc(&gps->rx, MTK_GPS_RX_FIFO, GFP_KERNEL);
++	if (ret)
++		goto err_free;
++
++	gps->lna = devm_gpiod_get_optional(dev, "lna-enable", GPIOD_OUT_LOW);
++	if (IS_ERR(gps->lna)) {
++		ret = dev_err_probe(dev, PTR_ERR(gps->lna), "no LNA enable\n");
++		goto err_fifo;
++	}
++
++	gps->ws = wakeup_source_register(dev, "stpgps");
++	if (!gps->ws) {
++		ret = -ENOMEM;
++		goto err_fifo;
++	}
++
++	platform_set_drvdata(pdev, gps);
++	gps->misc.minor = MISC_DYNAMIC_MINOR;
++	gps->misc.name = "stpgps";
++	gps->misc.fops = &mtk_gps_fops;
++	gps->misc.parent = dev;
++	gps->misc.mode = 0600;
++	ret = misc_register(&gps->misc);
++	if (ret)
++		goto err_ws;
++
++	dev_info(dev, "/dev/stpgps ready%s\n",
++		 gps->lna ? ", with the board's LNA" : "");
++	return 0;
++
++err_ws:
++	wakeup_source_unregister(gps->ws);
++err_fifo:
++	kfifo_free(&gps->rx);
++err_free:
++	kfree(gps);
++	return ret;
++}
++
++static void mtk_gps_remove(struct platform_device *pdev)
++{
++	struct mtk_gps *gps = platform_get_drvdata(pdev);
++
++	/* no new opens; one open still sees its session end */
++	misc_deregister(&gps->misc);
++
++	mutex_lock(&gps->lock);
++	if (gps->conn)
++		mtk_gps_stop(gps, "the device removed");
++	gps->gone = true;
++	mutex_unlock(&gps->lock);
++	wake_up_interruptible(&gps->wq);
++
++	wakeup_source_unregister(gps->ws);
++	kref_put(&gps->ref, mtk_gps_free);
++}
++
++/*
++ * The block goes off over a system sleep: an open session ends with it.
++ * The wakeup source keeps an automatic sleep away while it is on; a sleep
++ * asked for all the same ends it here.
++ */
++static int mtk_gps_suspend(struct device *dev)
++{
++	struct mtk_gps *gps = dev_get_drvdata(dev);
++
++	mutex_lock(&gps->lock);
++	if (gps->conn)
++		mtk_gps_stop(gps, "ended by the system sleep");
++	mutex_unlock(&gps->lock);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mtk_gps_pm_ops, mtk_gps_suspend, NULL);
++
++static const struct of_device_id mtk_gps_of_match[] = {
++	{ .compatible = "mediatek,mt6768-gnss" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mtk_gps_of_match);
++
++static struct platform_driver mtk_gps_driver = {
++	.probe = mtk_gps_probe,
++	.remove = mtk_gps_remove,
++	.driver = {
++		.name = "mtk-connsys-gps",
++		.of_match_table = mtk_gps_of_match,
++		.pm = pm_sleep_ptr(&mtk_gps_pm_ops),
++	},
++};
++module_platform_driver(mtk_gps_driver);
++
++MODULE_DESCRIPTION("MediaTek CONNSYS GPS: the GNSS receiver's stream");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

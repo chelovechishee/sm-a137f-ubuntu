@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "A13 phone identity",
+  "version": "2.0",
+  "description": "One identity everywhere: Chrome on an Android phone. Client hints match the user agent; Android app links fall back to the web.",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "hints",
+        "enabled": true,
+        "path": "hints.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "uadata.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "intent.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

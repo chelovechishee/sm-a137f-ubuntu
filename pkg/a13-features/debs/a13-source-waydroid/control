@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-source-waydroid
+Architecture: all
+Description: Waydroid's apt repository
+ Adds Waydroid's official repository (repo.waydro.id) and its signing
+ key, pinned so that only Waydroid and its own libraries come from there.

@@ -1,0 +1,545 @@
+From d47f921a10b90c75b9aa9b07663d219a8789b28c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 21:43:30 +0000
+Subject: [PATCH 153/174] iio: accel: st_accel: the LIS2DS12's wake-up and tilt
+ events
+
+The LIS2DS12 has a wake-up function (the slope of any axis, half the
+change between two samples, above a threshold of n/64 of the full
+scale) and a tilt function (gravity turned by more than 35 degrees from
+where it was when the function started or last fired; the first event
+needs the turn held for 2 s). Both can be routed to INT1, tilt through
+INT2_ON_INT1, and latch until their source register is read.
+
+When the device has an interrupt, offer them as IIO events instead of a
+data-ready trigger on that line:
+- in_accel_roc_either_en and in_accel_roc_either_value (1-63, the
+  register's units) for wake-up; the event carries the axes that fired;
+- in_accel_mag_referenced_rising_en for tilt, pushed as
+  IIO_MOD_X_OR_Y_OR_Z.
+While either is on, the sensor runs in low-power mode at 25 Hz (5.5 uA
+typical by ST's AN4748; high resolution is 150 uA at any rate; the tilt
+function runs at 25 Hz), and the wake-up must last over one sample.
+
+With wakeup-source, the line is armed as a system wakeup over suspend
+while an event is on, and each event is reported as a wakeup event, so
+that a sleep about to start gives way to the reader.
+
+Buffers take another trigger (hrtimer, sysfs). Sensors without event
+settings keep the data-ready trigger on their interrupt as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/accel/st_accel.h      |   2 +
+ drivers/iio/accel/st_accel_core.c | 421 +++++++++++++++++++++++++++++-
+ drivers/iio/accel/st_accel_i2c.c  |   1 +
+ drivers/iio/accel/st_accel_spi.c  |   1 +
+ 4 files changed, 423 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/iio/accel/st_accel.h b/drivers/iio/accel/st_accel.h
+index 2659f536c..f48ac4c18 100644
+--- a/drivers/iio/accel/st_accel.h
++++ b/drivers/iio/accel/st_accel.h
+@@ -43,6 +43,8 @@
+ #define IIS328DQ_ACCEL_DEV_NAME		"iis328dq"
+ 
+ 
++extern const struct dev_pm_ops st_accel_pm_ops;
++
+ #ifdef CONFIG_IIO_BUFFER
+ int st_accel_allocate_ring(struct iio_dev *indio_dev);
+ int st_accel_trig_set_state(struct iio_trigger *trig, bool state);
+diff --git a/drivers/iio/accel/st_accel_core.c b/drivers/iio/accel/st_accel_core.c
+index c4b2634e9..b5a6e7d7d 100644
+--- a/drivers/iio/accel/st_accel_core.c
++++ b/drivers/iio/accel/st_accel_core.c
+@@ -13,6 +13,12 @@
+ #include <linux/sysfs.h>
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/pm_wakeup.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/iio/events.h>
+ #include <linux/iio/iio.h>
+ #include <linux/iio/sysfs.h>
+ #include <linux/iio/trigger.h>
+@@ -108,6 +114,83 @@ static const struct iio_chan_spec st_accel_16bit_channels[] = {
+ 	IIO_CHAN_SOFT_TIMESTAMP(3)
+ };
+ 
++/* the event functions (struct st_sensor_data @ev_enabled) */
++#define ST_ACCEL_EV_WAKE			BIT(0)
++#define ST_ACCEL_EV_TILT			BIT(1)
++
++/*
++ * Wake-up: the slope of any axis, half the change between two samples,
++ * above a threshold (in_accel_roc_either_value, in the register's units
++ * of a 64th of the full scale) for more than a sample. Tilt: the
++ * direction of gravity turned by more than the chip's fixed 35 degrees
++ * from where it was when the function started or last fired
++ * (in_accel_mag_referenced_rising_en).
++ */
++static const struct iio_event_spec st_accel_wake_tilt_events[] = {
++	{
++		.type = IIO_EV_TYPE_ROC,
++		.dir = IIO_EV_DIR_EITHER,
++		.mask_shared_by_type = BIT(IIO_EV_INFO_VALUE) |
++				       BIT(IIO_EV_INFO_ENABLE),
++	},
++	{
++		.type = IIO_EV_TYPE_MAG_REFERENCED,
++		.dir = IIO_EV_DIR_RISING,
++		.mask_shared_by_type = BIT(IIO_EV_INFO_ENABLE),
++	},
++};
++
++#define ST_ACCEL_EV_CHANNEL(index, mod, addr) {				\
++	.type = IIO_ACCEL,						\
++	.modified = 1,							\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |			\
++			      BIT(IIO_CHAN_INFO_SCALE),			\
++	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
++	.scan_index = index,						\
++	.channel2 = mod,						\
++	.address = addr,						\
++	.scan_type = {							\
++		.sign = 's',						\
++		.realbits = 16,						\
++		.storagebits = 16,					\
++		.endianness = IIO_LE,					\
++	},								\
++	.ext_info = st_accel_mount_matrix_ext_info,			\
++	.event_spec = st_accel_wake_tilt_events,			\
++	.num_event_specs = ARRAY_SIZE(st_accel_wake_tilt_events),	\
++}
++
++static const struct iio_chan_spec st_accel_16bit_event_channels[] = {
++	ST_ACCEL_EV_CHANNEL(ST_SENSORS_SCAN_X, IIO_MOD_X,
++			    ST_ACCEL_DEFAULT_OUT_X_L_ADDR),
++	ST_ACCEL_EV_CHANNEL(ST_SENSORS_SCAN_Y, IIO_MOD_Y,
++			    ST_ACCEL_DEFAULT_OUT_Y_L_ADDR),
++	ST_ACCEL_EV_CHANNEL(ST_SENSORS_SCAN_Z, IIO_MOD_Z,
++			    ST_ACCEL_DEFAULT_OUT_Z_L_ADDR),
++	IIO_CHAN_SOFT_TIMESTAMP(3)
++};
++
++/*
++ * The LIS2DS12's wake-up and tilt functions, while they are on: low-power
++ * mode at 25 Hz (5.5 uA typical; high resolution takes 150 uA at any
++ * rate; the tilt function runs at 25 Hz), latched events.
++ */
++static const struct st_sensor_events st_accel_lis2ds12_events = {
++	.pw_value = 0x0a,
++	.latch = { .addr = 0x22, .mask = 0x04, },		/* CTRL3.LIR */
++	.wake_ths = { .addr = 0x33, .mask = 0x3f, },		/* WU_THS */
++	.wake_dur = { .addr = 0x34, .mask = 0x60, },		/* WU_DUR */
++	.wake_dur_value = 1,
++	.wake_int = { .addr = 0x23, .mask = 0x20, },		/* INT1_WU */
++	.wake_src = 0x37,					/* WAKE_UP_SRC */
++	.wake_ia = 0x08,
++	.wake_axis = { 0x04, 0x02, 0x01, },
++	.tilt_on = { .addr = 0x3f, .mask = 0x10, },		/* TILT_ON */
++	/* INT2_ON_INT1 | INT2_TILT: the tilt event on INT1 too */
++	.tilt_int = { .addr = 0x24, .mask = 0x30, },
++	.tilt_src = { .addr = 0x3d, .mask = 0x80, },		/* TILT_INT */
++};
++
+ static const struct st_sensor_settings st_accel_sensors_settings[] = {
+ 	{
+ 		.wai = 0x33,
+@@ -1001,7 +1084,7 @@ static const struct st_sensor_settings st_accel_sensors_settings[] = {
+ 		.sensors_supported = {
+ 			[0] = LIS2DS12_ACCEL_DEV_NAME,
+ 		},
+-		.ch = (struct iio_chan_spec *)st_accel_16bit_channels,
++		.ch = (struct iio_chan_spec *)st_accel_16bit_event_channels,
+ 		.odr = {
+ 			.addr = 0x20,
+ 			.mask = 0xf0,
+@@ -1083,6 +1166,7 @@ static const struct st_sensor_settings st_accel_sensors_settings[] = {
+ 		 */
+ 		.multi_read_bit = false,
+ 		.bootime = 2,
++		.events = &st_accel_lis2ds12_events,
+ 	},
+ 	{
+ 		.wai = 0x41,
+@@ -1409,6 +1493,335 @@ static const struct iio_info accel_info = {
+ 	.debugfs_reg_access = &st_sensors_debugfs_reg_access,
+ };
+ 
++static int st_accel_write_field(struct iio_dev *indio_dev, u8 addr, u8 mask,
++				u8 value)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++
++	return regmap_update_bits(adata->regmap, addr, mask,
++				  value << __ffs(mask));
++}
++
++static int st_accel_ev_bit(enum iio_event_type type)
++{
++	switch (type) {
++	case IIO_EV_TYPE_ROC:
++		return ST_ACCEL_EV_WAKE;
++	case IIO_EV_TYPE_MAG_REFERENCED:
++		return ST_ACCEL_EV_TILT;
++	default:
++		return 0;
++	}
++}
++
++static int st_accel_read_event_config(struct iio_dev *indio_dev,
++				      const struct iio_chan_spec *chan,
++				      enum iio_event_type type,
++				      enum iio_event_direction dir)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++
++	return !!(READ_ONCE(adata->ev_enabled) & st_accel_ev_bit(type));
++}
++
++/* reading the source registers clears the latched events */
++static int st_accel_read_ev_sources(struct st_sensor_data *adata,
++				    unsigned int *wake, unsigned int *tilt)
++{
++	const struct st_sensor_events *ev = adata->sensor_settings->events;
++	int err;
++
++	err = regmap_read(adata->regmap, ev->wake_src, wake);
++	if (err)
++		return err;
++
++	return regmap_read(adata->regmap, ev->tilt_src.addr, tilt);
++}
++
++static int st_accel_write_ev_field(struct iio_dev *indio_dev,
++				   const struct st_sensor_reg *reg, bool on)
++{
++	return st_accel_write_field(indio_dev, reg->addr, reg->mask,
++				    on ? reg->mask >> __ffs(reg->mask) : 0);
++}
++
++static int st_accel_events_start(struct iio_dev *indio_dev)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++	const struct st_sensor_events *ev = adata->sensor_settings->events;
++	unsigned int wake, tilt;
++	int err;
++
++	err = st_accel_write_ev_field(indio_dev, &ev->latch, true);
++	if (err < 0)
++		return err;
++
++	err = st_accel_write_field(indio_dev, ev->wake_dur.addr,
++				   ev->wake_dur.mask, ev->wake_dur_value);
++	if (err < 0)
++		return err;
++
++	err = st_accel_write_field(indio_dev, ev->wake_ths.addr,
++				   ev->wake_ths.mask, adata->ev_wake_ths);
++	if (err < 0)
++		return err;
++
++	/* nothing left latched from before: the line must be low to rise */
++	err = st_accel_read_ev_sources(adata, &wake, &tilt);
++	if (err < 0)
++		return err;
++
++	return st_sensors_set_events(indio_dev, true);
++}
++
++static int st_accel_write_event_config(struct iio_dev *indio_dev,
++				       const struct iio_chan_spec *chan,
++				       enum iio_event_type type,
++				       enum iio_event_direction dir,
++				       bool state)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++	const struct st_sensor_events *ev = adata->sensor_settings->events;
++	int bit = st_accel_ev_bit(type);
++	u8 now;
++	int err;
++
++	if (!bit)
++		return -EINVAL;
++
++	guard(mutex)(&adata->odr_lock);
++
++	now = state ? adata->ev_enabled | bit : adata->ev_enabled & ~bit;
++	if (now == adata->ev_enabled)
++		return 0;
++
++	if (!adata->ev_enabled) {
++		err = st_accel_events_start(indio_dev);
++		if (err < 0)
++			return err;
++	}
++
++	/*
++	 * The tilt function takes its reference direction when it starts:
++	 * it starts with the sensor already sampling.
++	 */
++	if (bit == ST_ACCEL_EV_WAKE) {
++		err = st_accel_write_ev_field(indio_dev, &ev->wake_int, state);
++	} else {
++		err = st_accel_write_ev_field(indio_dev, &ev->tilt_on, state);
++		if (err >= 0)
++			err = st_accel_write_ev_field(indio_dev, &ev->tilt_int,
++						      state);
++	}
++	if (err >= 0)
++		WRITE_ONCE(adata->ev_enabled, now);
++
++	if (!adata->ev_enabled)
++		st_sensors_set_events(indio_dev, false);
++
++	return err < 0 ? err : 0;
++}
++
++static int st_accel_read_event_value(struct iio_dev *indio_dev,
++				     const struct iio_chan_spec *chan,
++				     enum iio_event_type type,
++				     enum iio_event_direction dir,
++				     enum iio_event_info info,
++				     int *val, int *val2)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++
++	if (type != IIO_EV_TYPE_ROC || info != IIO_EV_INFO_VALUE)
++		return -EINVAL;
++
++	*val = READ_ONCE(adata->ev_wake_ths);
++
++	return IIO_VAL_INT;
++}
++
++static int st_accel_write_event_value(struct iio_dev *indio_dev,
++				      const struct iio_chan_spec *chan,
++				      enum iio_event_type type,
++				      enum iio_event_direction dir,
++				      enum iio_event_info info,
++				      int val, int val2)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++	const struct st_sensor_events *ev = adata->sensor_settings->events;
++	int err;
++
++	if (type != IIO_EV_TYPE_ROC || info != IIO_EV_INFO_VALUE)
++		return -EINVAL;
++	if (val2 || val < 1 ||
++	    val > ev->wake_ths.mask >> __ffs(ev->wake_ths.mask))
++		return -EINVAL;
++
++	guard(mutex)(&adata->odr_lock);
++
++	if (adata->ev_enabled) {
++		err = st_accel_write_field(indio_dev, ev->wake_ths.addr,
++					   ev->wake_ths.mask, val);
++		if (err < 0)
++			return err;
++	}
++	WRITE_ONCE(adata->ev_wake_ths, val);
++
++	return 0;
++}
++
++static const struct iio_info accel_event_info = {
++	.attrs = &st_accel_attribute_group,
++	.read_raw = &st_accel_read_raw,
++	.write_raw = &st_accel_write_raw,
++	.read_event_config = st_accel_read_event_config,
++	.write_event_config = st_accel_write_event_config,
++	.read_event_value = st_accel_read_event_value,
++	.write_event_value = st_accel_write_event_value,
++	.debugfs_reg_access = &st_sensors_debugfs_reg_access,
++};
++
++static void st_accel_push_wake(struct iio_dev *indio_dev, unsigned int wake,
++			       s64 ts)
++{
++	static const int mods[] = { IIO_MOD_X, IIO_MOD_Y, IIO_MOD_Z };
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++	const struct st_sensor_events *ev = adata->sensor_settings->events;
++	bool axis = false;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mods); i++) {
++		if (!(wake & ev->wake_axis[i]))
++			continue;
++		iio_push_event(indio_dev,
++			       IIO_MOD_EVENT_CODE(IIO_ACCEL, 0, mods[i],
++						  IIO_EV_TYPE_ROC,
++						  IIO_EV_DIR_EITHER), ts);
++		axis = true;
++	}
++	if (!axis)
++		iio_push_event(indio_dev,
++			       IIO_MOD_EVENT_CODE(IIO_ACCEL, 0,
++						  IIO_MOD_X_OR_Y_OR_Z,
++						  IIO_EV_TYPE_ROC,
++						  IIO_EV_DIR_EITHER), ts);
++}
++
++static irqreturn_t st_accel_event_thread(int irq, void *private)
++{
++	struct iio_dev *indio_dev = private;
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++	const struct st_sensor_events *ev = adata->sensor_settings->events;
++	s64 ts = iio_get_time_ns(indio_dev);
++	u8 enabled = READ_ONCE(adata->ev_enabled);
++	unsigned int wake, tilt;
++	bool any = false;
++
++	if (st_accel_read_ev_sources(adata, &wake, &tilt))
++		return IRQ_NONE;
++
++	if ((enabled & ST_ACCEL_EV_WAKE) && (wake & ev->wake_ia)) {
++		st_accel_push_wake(indio_dev, wake, ts);
++		any = true;
++	}
++
++	if ((enabled & ST_ACCEL_EV_TILT) && (tilt & ev->tilt_src.mask)) {
++		iio_push_event(indio_dev,
++			       IIO_MOD_EVENT_CODE(IIO_ACCEL, 0,
++						  IIO_MOD_X_OR_Y_OR_Z,
++						  IIO_EV_TYPE_MAG_REFERENCED,
++						  IIO_EV_DIR_RISING), ts);
++		any = true;
++	}
++
++	if (!any)
++		return IRQ_NONE;
++
++	/* a sleep about to start gives way to the event's reader */
++	pm_wakeup_event(indio_dev->dev.parent, 0);
++
++	return IRQ_HANDLED;
++}
++
++/*
++ * The interrupt line carries the event functions (INT1, with INT2 routed
++ * to it), not data-ready: a buffer takes another trigger.
++ */
++static int st_accel_events_probe(struct iio_dev *indio_dev)
++{
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++	const struct st_sensor_settings *settings = adata->sensor_settings;
++	struct device *parent = indio_dev->dev.parent;
++	unsigned long flags = irq_get_trigger_type(adata->irq);
++	const char *name;
++	int err;
++
++	switch (flags) {
++	case IRQF_TRIGGER_FALLING:
++	case IRQF_TRIGGER_LOW:
++		err = st_accel_write_field(indio_dev,
++					   settings->drdy_irq.addr_ihl,
++					   settings->drdy_irq.mask_ihl, 1);
++		if (err < 0)
++			return err;
++		break;
++	case IRQF_TRIGGER_RISING:
++	case IRQF_TRIGGER_HIGH:
++		break;
++	default:
++		flags = IRQF_TRIGGER_RISING;
++	}
++
++	/* until set: 2/64 of the full scale */
++	adata->ev_wake_ths = 2;
++	indio_dev->info = &accel_event_info;
++
++	name = devm_kasprintf(parent, GFP_KERNEL, "%s-events", indio_dev->name);
++	if (!name)
++		return -ENOMEM;
++
++	err = devm_request_threaded_irq(parent, adata->irq, NULL,
++					st_accel_event_thread,
++					flags | IRQF_ONESHOT, name, indio_dev);
++	if (err)
++		return dev_err_probe(parent, err, "no event interrupt\n");
++
++	if (device_property_read_bool(parent, "wakeup-source")) {
++		err = devm_device_init_wakeup(parent);
++		if (err)
++			return err;
++	}
++
++	return 0;
++}
++
++static int st_accel_suspend(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++
++	if (adata->sensor_settings->events && adata->irq > 0 &&
++	    READ_ONCE(adata->ev_enabled) && device_may_wakeup(dev))
++		adata->irq_wake = !enable_irq_wake(adata->irq);
++
++	return 0;
++}
++
++static int st_accel_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct st_sensor_data *adata = iio_priv(indio_dev);
++
++	if (adata->irq_wake) {
++		disable_irq_wake(adata->irq);
++		adata->irq_wake = false;
++	}
++
++	return 0;
++}
++
++EXPORT_NS_GPL_SIMPLE_DEV_PM_OPS(st_accel_pm_ops, st_accel_suspend,
++				st_accel_resume, "IIO_ST_SENSORS");
++
+ #ifdef CONFIG_IIO_TRIGGER
+ static const struct iio_trigger_ops st_accel_trigger_ops = {
+ 	.set_trigger_state = ST_ACCEL_TRIGGER_SET_STATE,
+@@ -1613,7 +2026,11 @@ int st_accel_common_probe(struct iio_dev *indio_dev)
+ 	if (err < 0)
+ 		return err;
+ 
+-	if (adata->irq > 0) {
++	if (adata->irq > 0 && adata->sensor_settings->events) {
++		err = st_accel_events_probe(indio_dev);
++		if (err < 0)
++			return err;
++	} else if (adata->irq > 0) {
+ 		err = st_sensors_allocate_trigger(indio_dev,
+ 						 ST_ACCEL_TRIGGER_OPS);
+ 		if (err < 0)
+diff --git a/drivers/iio/accel/st_accel_i2c.c b/drivers/iio/accel/st_accel_i2c.c
+index 99522a885..2862c5ea3 100644
+--- a/drivers/iio/accel/st_accel_i2c.c
++++ b/drivers/iio/accel/st_accel_i2c.c
+@@ -206,6 +206,7 @@ static struct i2c_driver st_accel_driver = {
+ 		.name = "st-accel-i2c",
+ 		.of_match_table = st_accel_of_match,
+ 		.acpi_match_table = st_accel_acpi_match,
++		.pm = pm_sleep_ptr(&st_accel_pm_ops),
+ 	},
+ 	.probe = st_accel_i2c_probe,
+ 	.id_table = st_accel_id_table,
+diff --git a/drivers/iio/accel/st_accel_spi.c b/drivers/iio/accel/st_accel_spi.c
+index 171f241c0..6adc5fba4 100644
+--- a/drivers/iio/accel/st_accel_spi.c
++++ b/drivers/iio/accel/st_accel_spi.c
+@@ -174,6 +174,7 @@ static struct spi_driver st_accel_driver = {
+ 	.driver = {
+ 		.name = "st-accel-spi",
+ 		.of_match_table = st_accel_of_match,
++		.pm = pm_sleep_ptr(&st_accel_pm_ops),
+ 	},
+ 	.probe = st_accel_spi_probe,
+ 	.id_table = st_accel_id_table,
+-- 
+2.53.0
+

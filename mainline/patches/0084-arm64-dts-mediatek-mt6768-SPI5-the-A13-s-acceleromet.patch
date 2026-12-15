@@ -1,0 +1,102 @@
+From 3cb202de6094ecd4609cf7c3aab9fefef023407c Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:39 +0000
+Subject: [PATCH 84/84] arm64: dts: mediatek: mt6768: SPI5; the A13's
+ accelerometer
+
+SPI5, and on the A13 ST's LIS2DLC12 on it (LIS2DS12's registers, as
+Samsung's sensor hub firmware checks it), for screen rotation. Samsung's
+sensor hub runs it on the SCP's SPI0, the same pins (GPIO13-16); the SCP
+does not run here, so the AP takes them. No interrupt: the readings are
+polled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 38 +++++++++++++++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 14 +++++++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 128fc9cf4..fd0d144c1 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -848,6 +848,21 @@ pins-spi {
+ 		};
+ 	};
+ 
++	/*
++	 * The accelerometer's SPI: GPIO13-16 can be the SCP's SPI0 (LK leaves
++	 * them so, for the sensor hub's firmware) or the AP's SPI5. The SCP
++	 * does not run here, so the AP takes them.
++	 */
++	spi5_pins: spi5-pins {
++		pins-spi {
++			pinmux = <PINMUX_GPIO13__FUNC_SPI5_MI>,
++				 <PINMUX_GPIO14__FUNC_SPI5_CSB>,
++				 <PINMUX_GPIO15__FUNC_SPI5_MO>,
++				 <PINMUX_GPIO16__FUNC_SPI5_CLK>;
++			bias-disable;
++		};
++	};
++
+ 	/*
+ 	 * GPIO75 is the grip (SAR) sensor's interrupt on this board (LK's DT,
+ 	 * isg6320 "grip-int"), an input under Samsung's kernel, whose grip
+@@ -927,6 +942,29 @@ touchscreen@0 {
+ 	};
+ };
+ 
++/*
++ * The accelerometer: ST's LIS2DLC12 (Samsung's name; vendor STM in
++ * Android's sensor list), LIS2DS12's registers: Samsung's sensor hub
++ * firmware checks WHO_AM_I 0x0f for 0x43 and resets it through CTRL2 0x21.
++ * That firmware runs it on the SCP's SPI0 (GPIO13-16) in mode 3 at 8 MHz;
++ * here the AP reads it on SPI5, the same pins. No interrupt: the readings
++ * are polled. Its supply is always on (neither Samsung's DT nor the SCP
++ * switches one).
++ */
++&spi5 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi5_pins>;
++	status = "okay";
++
++	accelerometer@0 {
++		compatible = "st,lis2ds12";
++		reg = <0>;
++		spi-max-frequency = <1000000>;
++		spi-cpol;
++		spi-cpha;
++	};
++};
++
+ &u2phy {
+ 	status = "okay";
+ };
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 783e808cf..caee2fc73 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -858,6 +858,20 @@ spi4: spi@11014000 {
+ 			status = "disabled";
+ 		};
+ 
++		spi5: spi@11015000 {
++			compatible = "mediatek,mt6768-spi", "mediatek,mt6765-spi";
++			reg = <0 0x11015000 0 0x1000>;
++			interrupts = <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&topckgen CLK_TOP_SYSPLL3_D2>,
++				 <&topckgen CLK_TOP_SPI_SEL>,
++				 <&infracfg_ao CLK_IFR_SPI5>;
++			clock-names = "parent-clk", "sel-clk", "spi-clk";
++			mediatek,pad-select = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		/*
+ 		 * The audio subsystem: its clock gates in the first registers,
+ 		 * the audio front end (the MT8183's kind) in the same block.
+-- 
+2.53.0
+

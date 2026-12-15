@@ -1,0 +1,289 @@
+From d17b5f992df7ed43de8b55d351fb8984ad26f624 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:23:27 +0000
+Subject: [PATCH 01/14] arm64: dts: mediatek: add MT6768 and the Samsung Galaxy
+ A13 (SM-A137F)
+
+Stage 0: the cores (6x Cortex-A55, 2x Cortex-A75), GICv3, the generic
+timer, PSCI and the TOPRGU watchdog that LK leaves running; the memory
+of Samsung's kernel on this phone less every region it found reserved;
+LK's framebuffer as a simple-framebuffer.
+
+Data-Source: this phone's stock boot log (Samsung's kernel)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/Makefile         |   1 +
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 106 ++++++++++++++
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi      | 135 ++++++++++++++++++
+ 3 files changed, 242 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6768.dtsi
+
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index a86fb313b..cc5b1d6c0 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt2712-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6768-samsung-a13ve.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+new file mode 100644
+index 000000000..76dda589f
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: (GPL-2.0 OR MIT)
++/*
++ * Samsung Galaxy A13 (SM-A137F, "a13ve"), MT6768, 4 GB.
++ *
++ * Stage 0: what MediaTek's LK leaves set up. The memory is the System RAM
++ * of Samsung's kernel on this phone, less every region that kernel found
++ * reserved (the modem's, the TEE's, the bootloader's: kept away whole,
++ * without knowing yet which can be given back). The screen is LK's
++ * framebuffer, still shown by the display engine LK started. The console
++ * also goes to ramoops where Samsung's kernel keeps its own, with the same
++ * layout, so that kernel shows a log of this one after a restart.
++ */
++
++/dts-v1/;
++#include "mt6768.dtsi"
++
++/ {
++	model = "Samsung Galaxy A13 (SM-A137F)";
++	compatible = "samsung,a13ve", "mediatek,mt6768";
++
++	aliases {
++		display0 = &framebuffer0;
++	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++		stdout-path = "display0";
++
++		framebuffer0: framebuffer@78ac0000 {
++			compatible = "simple-framebuffer";
++			reg = <0 0x78ac0000 0 (4352 * 2408)>;
++			width = <1080>;
++			height = <2408>;
++			stride = <4352>;
++			format = "a8b8g8r8";
++		};
++	};
++
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0x0 0x40000000 0x0 0x0c400000>,
++		      <0x0 0x4cd00000 0x0 0x00100000>,
++		      <0x0 0x4ce60000 0x0 0x001a0000>,
++		      <0x0 0x4d100000 0x0 0x2a9b0000>,
++		      <0x0 0x77ac0000 0x0 0x01000000>,
++		      <0x0 0x7f241000 0x0 0x000bf000>,
++		      <0x0 0x80000000 0x0 0x0f000000>,
++		      <0x0 0x8fd00000 0x0 0x0f6f0000>,
++		      <0x0 0x9ff00000 0x0 0x000f0000>,
++		      <0x0 0xa0000000 0x0 0x1e000000>,
++		      <0x0 0xbe300000 0x0 0x00d00000>,
++		      <0x0 0xbf440000 0x0 0x00ac0000>,
++		      <0x0 0xbff40000 0x0 0x00030000>,
++		      <0x0 0xbfff0000 0x0 0x0000f000>,
++		      <0x0 0xc0000000 0x0 0x7fff6000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		reserved@46c00000 {
++			reg = <0x0 0x46c00000 0x0 0x00c00000>;
++			no-map;
++		};
++
++		reserved@4ae3e000 {
++			reg = <0x0 0x4ae3e000 0x0 0x001c2000>;
++			no-map;
++		};
++
++		reserved@4c080000 {
++			reg = <0x0 0x4c080000 0x0 0x00200000>;
++			no-map;
++		};
++
++		/* the modem's shared memory */
++		reserved@62000000 {
++			reg = <0x0 0x62000000 0x0 0x00910000>;
++			no-map;
++		};
++
++		reserved@66000000 {
++			reg = <0x0 0x66000000 0x0 0x11600000>;
++			no-map;
++		};
++
++		reserved@bfff0000 {
++			reg = <0x0 0xbfff0000 0x0 0x00001000>;
++			no-map;
++		};
++
++		reserved@feff6000 {
++			reg = <0x0 0xfeff6000 0x0 0x0100a000>;
++			no-map;
++		};
++
++		reserved@113000000 {
++			reg = <0x1 0x13000000 0x0 0x2c000000>;
++			no-map;
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+new file mode 100644
+index 000000000..32c53840b
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: (GPL-2.0 OR MIT)
++/*
++ * MediaTek MT6768 (Helio G80/G85, MT6769V): the core only, as far as the
++ * bootloader leaves it running. 6x Cortex-A55 + 2x Cortex-A75, GICv3, the
++ * Arm generic timer at 13 MHz, PSCI 1.0 through the secure monitor.
++ */
++
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++
++/ {
++	compatible = "mediatek,mt6768";
++	interrupt-parent = <&gic>;
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu-map {
++			cluster0 {
++				core0 { cpu = <&cpu0>; };
++				core1 { cpu = <&cpu1>; };
++				core2 { cpu = <&cpu2>; };
++				core3 { cpu = <&cpu3>; };
++				core4 { cpu = <&cpu4>; };
++				core5 { cpu = <&cpu5>; };
++				core6 { cpu = <&cpu6>; };
++				core7 { cpu = <&cpu7>; };
++			};
++		};
++
++		cpu0: cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x000>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <495>;
++		};
++
++		cpu1: cpu@100 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x100>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <495>;
++		};
++
++		cpu2: cpu@200 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x200>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <495>;
++		};
++
++		cpu3: cpu@300 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x300>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <495>;
++		};
++
++		cpu4: cpu@400 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x400>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <495>;
++		};
++
++		cpu5: cpu@500 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x500>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <495>;
++		};
++
++		cpu6: cpu@600 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a75";
++			reg = <0x600>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <1024>;
++		};
++
++		cpu7: cpu@700 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a75";
++			reg = <0x700>;
++			enable-method = "psci";
++			capacity-dmips-mhz = <1024>;
++		};
++	};
++
++	psci {
++		compatible = "arm,psci-1.0";
++		method = "smc";
++	};
++
++	timer {
++		compatible = "arm,armv8-timer";
++		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
++			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
++			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
++			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
++		clock-frequency = <13000000>;
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* LK leaves it running: the kernel keeps it fed until userspace does */
++		watchdog: watchdog@10007000 {
++			compatible = "mediatek,mt6768-wdt", "mediatek,mt6589-wdt";
++			reg = <0 0x10007000 0 0x1000>;
++		};
++
++		gic: interrupt-controller@c000000 {
++			compatible = "arm,gic-v3";
++			#interrupt-cells = <3>;
++			interrupt-controller;
++			#redistributor-regions = <1>;
++			reg = <0 0x0c000000 0 0x40000>,	/* distributor */
++			      <0 0x0c040000 0 0x200000>;	/* redistributors */
++			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
++		};
++	};
++};
+-- 
+2.53.0
+

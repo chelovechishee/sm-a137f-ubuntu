@@ -1,0 +1,358 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Refuses a file that would carry this PC away with it: the PC's home path,
+# a development worktree path (.claude/worktrees), or a match of the
+# maintainer's private pattern file; a file of ours that names an AI
+# model (tools/a13-model-names.sh: a model, its hub, its quantisation; the
+# engine identifiers only in the code that needs them); and any AI model
+# file at all (no package and no image carries one: the person adds
+# theirs): a name *.onnx, *.gguf, *.safetensors, *.tflite or ggml*.bin, or
+# a file that starts as GGUF or ggml does.
+# tools/a13-repo/a13-repo (build, update) and tools/make-release.sh run it
+# on everything they put out.
+#
+#   tools/a13-leak-check FILE|DIR...
+#
+# A .deb is unpacked (its files and its control part); a .gz is
+# uncompressed, and a cpio archive in it unpacked; an ext4 image is read
+# without root (its files, their names and, for the build paths, all of
+# its blocks: see scan_image); anything else as it is, a directory with
+# everything under it.
+#
+# Besides the plain text: the PC's host name and user name in base64 (all
+# three alignments: a certificate, a key or a blob of data hides them so),
+# and the names in each PEM certificate (subject, issuer, alternative
+# names, decoded with openssl), against the paths and the private
+# patterns. In a package, and in an image's /usr/share/doc, our own
+# changelog entries (a +a13 version, or a package a13-*) must be dated in
+# UTC (+0000): another zone tells where the PC is.
+#
+# A hit is printed as the file and, for the private patterns, the number of
+# the pattern (the N-th regex of the pattern file), for the model names the
+# NAME of tools/a13-model-names.sh: never the text that matched. In an
+# image the model names, like the private patterns, are looked for in our
+# files only (not in Ubuntu's files as the archive has them). Exit status
+# 1 on any hit, 2 on a usage error.
+#
+# Environment:
+#   PRIVATE    the private pattern file (default
+#              ~/.config/a13/private-patterns): one extended regex a line,
+#              case ignored; lines starting with "#" are comments. Without
+#              one only the paths are looked for (a note says so).
+#              PRIVATE.allow, when there is one: "GLOB #N..." lines, a
+#              pattern that matches by chance in the files GLOB names
+#              (as printed: /usr/bin/x, name.deb:/files/usr/...); #base64
+#              for the base64 forms of the PC's names
+#   LEAK_WORK  where to unpack (default out/ of the repository; /tmp may be
+#              RAM)
+set -uo pipefail
+ROOT=$(realpath "$(dirname "$0")/..")
+PRIVATE=${PRIVATE:-$HOME/.config/a13/private-patterns}
+export LC_ALL=C.UTF-8
+G=/usr/bin/grep		# never a shell function or a wrapper
+. "$ROOT/tools/a13-model-names.sh"
+[ $# -gt 0 ] || { sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
+
+mkdir -p "${LEAK_WORK:-$ROOT/out}"
+W=$(mktemp -d "${LEAK_WORK:-$ROOT/out}/.leak-check.XXXXXX") || exit 2
+chmod 700 "$W"
+trap 'rm -rf "$W"' EXIT
+: > "$W/hits"
+hit() { echo "a13-leak-check: $*" >&2; echo x >> "$W/hits"; }
+
+# the paths, as fixed strings; the home only when it is a real home
+PATHS=$W/paths
+: > "$PATHS"
+case ${HOME:-/} in /|/root|/root/) ;; *) printf '%s/\n' "${HOME%/}" >> "$PATHS" ;; esac
+case $ROOT in "${HOME%/}"/*) ;; *) printf '%s/\n' "$ROOT" >> "$PATHS" ;; esac
+printf '%s\n' .claude/worktrees >> "$PATHS"
+# the private patterns, numbered by their place among the regexes
+PF=$W/patterns
+if [ -s "$PRIVATE" ]; then
+	$G -v -e '^#' -e '^[[:space:]]*$' "$PRIVATE" > "$PF"
+else
+	: > "$PF"
+	echo "a13-leak-check: note: no $PRIVATE: only the build paths are looked for" >&2
+fi
+NP=$(wc -l < "$PF")
+# the PC's host name and user name as base64 text, at each of the three
+# places a name can start in a 3-byte group: the characters that hold only
+# the name's bits. A user name under 5 bytes would give fragments of 4-5
+# characters that turn up by chance: it goes in with its home and its host.
+B64=$W/base64
+python3 -I - "$(hostname 2>/dev/null)" "$(id -un 2>/dev/null)" > "$B64" <<'PY'
+import base64, sys
+host, user = sys.argv[1], sys.argv[2]
+names = set()
+if len(host) >= 5:
+    names |= {host, host.lower()}
+if len(user) >= 5:
+    names.add(user)
+if user:
+    names.add('/home/%s/' % user)
+    if host:
+        names.add('%s@%s' % (user, host))
+for n in sorted(names):
+    b = n.encode()
+    for k in range(3):
+        e = base64.b64encode(b'\0' * k + b).decode()
+        frag = e[-(-8 * k // 6):8 * (k + len(b)) // 6]
+        if len(frag) >= 6:
+            print(frag)
+PY
+PEM=$W/pem
+printf '%s\n' '-----BEGIN CERTIFICATE-----' > "$PEM"
+# the model names, one regex (grep -P takes one)
+MRE=$W/models
+model_regex > "$MRE"
+
+# a file PRIVATE.allow allows TOKEN (#N, #base64) in
+allowed() { # name token
+	local glob allow
+	while read -r glob allow; do
+		# shellcheck disable=SC2053
+		[[ $1 == $glob && " $allow " == *" $2 "* ]] && return 0
+	done < <($G -v -e '^#' -e '^[[:space:]]*$' "$PRIVATE.allow" 2>/dev/null)
+	return 1
+}
+
+# the base64 forms of the PC's names
+base64_hit() { # name
+	allowed "$1" '#base64' || hit "$1: the PC's host name or user name, base64-encoded"
+}
+
+# the names in the PEM certificates of a file: subject, issuer, alternative
+# names, against the paths and the private patterns
+cert_check() { # name file
+	local c
+	rm -rf "$W/certs"; mkdir -p "$W/certs"
+	awk -v d="$W/certs" '/-----BEGIN CERTIFICATE-----/ { on = 1; n++; f = d "/" n ".pem" }
+		on { print > f } /-----END CERTIFICATE-----/ { on = 0; close(f) }' "$2"
+	: > "$W/certs.txt"
+	for c in "$W"/certs/*.pem; do
+		[ -f "$c" ] || continue
+		openssl x509 -in "$c" -noout -subject -issuer -ext subjectAltName \
+			-nameopt utf8,sep_comma_plus >> "$W/certs.txt" 2>/dev/null ||
+			echo "(not readable)" >> "$W/certs.txt"
+	done
+	! $G -qaF -f "$PATHS" "$W/certs.txt" || hit "$1: a build path of this PC in a certificate's names"
+	[ "$NP" = 0 ] || private_hit "$1" "$W/certs.txt" " (in a certificate's names)"
+	rm -rf "$W/certs" "$W/certs.txt"
+}
+
+# our own changelog entries in a changelog.Debian.gz: dated in UTC
+changelog_check() { # name file
+	local bad
+	bad=$(zcat "$2" 2>/dev/null | awk '
+		/^[^ \t].* \(.*\) .*;/ { p = $1; v = $2; gsub(/[()]/, "", v); next }
+		/^ -- / && (v ~ /\+a13/ || p ~ /^a13-/) && $NF != "+0000" { print v }' | sort -u | tr '\n' ' ')
+	[ -z "$bad" ] || hit "$1: our changelog entries ${bad% } dated in another zone than UTC (+0000)"
+}
+
+# the numbers of the private patterns a file matches
+numbers() { # file
+	local n=0 re out=""
+	while IFS= read -r re; do
+		n=$((n + 1))
+		$G -qaiE -e "$re" "$1" && out="$out #$n"
+	done < "$PF"
+	echo "${out# }"
+}
+
+# a private pattern hit, less the numbers PRIVATE.allow allows there
+private_hit() { # name file [suffix]
+	local nums n left=""
+	nums=$(numbers "$2")
+	for n in $nums; do
+		allowed "$1" "$n" || left="$left $n"
+	done
+	[ -z "$left" ] || hit "$1: private pattern${left}${3:-}"
+}
+
+# a model named where tools/a13-model-names.sh does not allow it
+model_check() { # name file
+	local left
+	left=$(model_hit "$1" "$2")
+	[ -z "$left" ] || hit "$1: names an AI model ($left; tools/a13-model-names.sh)"
+}
+
+# AI model files under a directory, by name or by their first bytes
+model_files() { # dir label
+	local f
+	while IFS= read -r f; do
+		hit "$2$f: an AI model file (none is shipped: the person adds theirs)"
+	done < <(python3 -I - "$1" <<'PY'
+import os, re, sys
+top = sys.argv[1]
+NAME = re.compile(r'(?i)(\.(onnx|gguf|safetensors|tflite)|^ggml.*\.bin)$')
+MAGIC = (b'GGUF', b'lmgg', b'fmgg', b'tjgg', b'algg')
+for d, dirs, files in os.walk(top):
+    for n in files:
+        p = os.path.join(d, n)
+        hit = bool(NAME.search(n))
+        if not hit and not os.path.islink(p):
+            try:
+                with open(p, 'rb') as fh:
+                    hit = fh.read(4) in MAGIC
+            except OSError:
+                pass
+        if hit:
+            print(p[len(top):])
+PY
+	)
+}
+
+# a directory: every file with a path or a private pattern in it
+scan_dir() { # dir label
+	local dir=$1 label=$2 f
+	model_files "$dir" "$label"
+	while IFS= read -r -d '' f; do
+		hit "$label${f#"$dir"}: a build path of this PC (home or worktree)"
+	done < <(timeout 1800 $G -rlZaF -f "$PATHS" "$dir")
+	if [ -s "$B64" ]; then
+		while IFS= read -r -d '' f; do
+			base64_hit "$label${f#"$dir"}"
+		done < <(timeout 1800 $G -rlZaF -f "$B64" "$dir")
+	fi
+	while IFS= read -r -d '' f; do
+		cert_check "$label${f#"$dir"}" "$f"
+	done < <(timeout 1800 $G -rlZaF -f "$PEM" "$dir")
+	while IFS= read -r -d '' f; do
+		changelog_check "$label${f#"$dir"}" "$f"
+	done < <(find "$dir" -type f -path '*/usr/share/doc/*' -name 'changelog.Debian*.gz' -print0)
+	while IFS= read -r -d '' f; do
+		model_check "$label${f#"$dir"}" "$f"
+	done < <(LC_ALL=C timeout 1800 $G -rlZaiP -f "$MRE" "$dir")
+	[ "$NP" -gt 0 ] || return 0
+	while IFS= read -r -d '' f; do
+		private_hit "$label${f#"$dir"}" "$f"
+	done < <(timeout 1800 $G -rlZaiE -f "$PF" "$dir")
+}
+
+# the files of a tree in parallel (fixed strings or the private regexes)
+grep_files() { # list opts patterns  -> the files that match, NUL-ended
+	[ -s "$1" ] || return 0
+	tr '\n' '\0' < "$1" | timeout 3600 xargs -0 -r -P"$(nproc)" -n 200 $G -lZa $2 -f "$3" -- 2>/dev/null
+}
+
+# an ext4 image, read without root. Its files: debugfs rdump into the
+# private work directory; a file unchanged from a package that is not
+# ours (dpkg's md5sums; ours: a13-*, or a version with +a13) came from
+# Ubuntu's archive as it is, not from this PC, so the private patterns
+# skip it (the build paths do not); so do Python's caches of such files
+# and apt's lists that match the archive's signed InRelease. Its file
+# names too. Its free space and metadata: all the bytes of the image, for
+# the build paths (mke2fs -d of image/build-rootfs.sh leaves the free
+# blocks and the journal zeroed).
+scan_image() { # image label
+	local img=$1 label=$2 R=$W/root f n
+	mkdir -p "$R"
+	timeout 1800 /usr/sbin/debugfs -R "rdump / $R" "$img" >/dev/null 2>&1
+	chmod -R u+rwX "$R" 2>/dev/null
+	[ -d "$R/usr" ] || { hit "$label: not an ext4 image debugfs can read"; return; }
+	(cd "$R" && find . -type f -printf '%P\n') | sort > "$W/files"
+	# the names
+	n=0
+	while IFS= read -r f; do n=1; hit "$label: /$f: a build path of this PC in the name"; done < <($G -aF -f "$PATHS" "$W/files")
+	if [ "$NP" -gt 0 ]; then
+		while IFS= read -r f; do
+			printf '%s\n' "$f" > "$W/one"
+			private_hit "$label: /$f" "$W/one" " in the name"
+		done < <($G -aiE -f "$PF" "$W/files")
+	fi
+	# the files
+	model_files "$R" "$label: "
+	while IFS= read -r -d '' f; do
+		n=1; hit "$label: /$f: a build path of this PC (home or worktree)"
+	done < <(cd "$R" && grep_files "$W/files" -F "$PATHS")
+	# our changelog entries in the image (the packages' own check is above)
+	while IFS= read -r f; do
+		changelog_check "$label: /$f" "$R/$f"
+	done < <($G -aE '^usr/share/doc/[^/]+/changelog\.Debian[^/]*\.gz$' "$W/files")
+	if true; then
+		awk -v RS= -v d="$R/var/lib/dpkg/info/" '/\nStatus: install ok installed/ {
+			p = ""; v = ""; a = ""; k = split($0, L, "\n")
+			for (i = 1; i <= k; i++) {
+				if (L[i] ~ /^Package: /) p = substr(L[i], 10)
+				if (L[i] ~ /^Version: /) v = substr(L[i], 10)
+				if (L[i] ~ /^Architecture: /) a = substr(L[i], 15)
+			}
+			if (p ~ /^a13-/ || v ~ /\+a13/) next
+			print d p ".md5sums"; print d p ":" a ".md5sums" }' "$R/var/lib/dpkg/status" |
+			while IFS= read -r f; do [ ! -f "$f" ] || cat "$f"; done > "$W/upstream.md5"
+		(cd "$R" && split -n l/"$(nproc)" "$W/upstream.md5" "$W/md5." &&
+			for f in "$W"/md5.*; do md5sum -c "$f" 2>/dev/null & done; wait) |
+			sed -n 's/: OK$//p' | sort -u > "$W/unchanged"
+		# Python's caches of those files (compiled from the file only)
+		sed -n 's#^\(.*/\)__pycache__/\([^/]*\)\.cpython-[0-9]*\.pyc$#\1\2.py\t&#p' "$W/files" |
+			sort -t$'\t' -k1,1 | join -t$'\t' - "$W/unchanged" | cut -f2 > "$W/pyc"
+		cat "$W/pyc" >> "$W/unchanged"
+		# apt's lists of Ubuntu's archive as the archive signed them (their
+		# SHA-256 in the InRelease beside them)
+		for f in "$R"/var/lib/apt/lists/*.ubuntu.com_ubuntu_dists_*_InRelease; do
+			[ -f "$f" ] || continue
+			awk '/^SHA256:/ {on = 1; next} /^[^ ]/ {on = 0} on {print $1}' "$f"
+		done | sort -u > "$W/signed"
+		for f in "$R"/var/lib/apt/lists/*.ubuntu.com_ubuntu_dists_*; do
+			[ -f "$f" ] && [[ $f != *InRelease ]] || continue
+			! $G -qx "$(sha256sum < "$f" | cut -d' ' -f1)" "$W/signed" || echo "${f#"$R"/}"
+		done >> "$W/unchanged"
+		sort -u -o "$W/unchanged" "$W/unchanged"
+		comm -23 "$W/files" "$W/unchanged" > "$W/ours"
+		if [ "$NP" -gt 0 ]; then
+			while IFS= read -r -d '' f; do
+				private_hit "$label: /$f" "$R/$f"
+			done < <(cd "$R" && grep_files "$W/ours" -iE "$PF")
+		fi
+		if [ -s "$B64" ]; then
+			while IFS= read -r -d '' f; do
+				base64_hit "$label: /$f"
+			done < <(cd "$R" && grep_files "$W/ours" -F "$B64")
+		fi
+		while IFS= read -r -d '' f; do
+			cert_check "$label: /$f" "$R/$f"
+		done < <(cd "$R" && grep_files "$W/ours" -F "$PEM")
+		while IFS= read -r -d '' f; do
+			model_check "$label: /$f" "$R/$f"
+		done < <(cd "$R" && LC_ALL=C grep_files "$W/ours" -iP "$MRE")
+	fi
+	rm -rf "$R"
+	# the rest of the image: free blocks, metadata, the journal
+	if [ "$n" = 0 ] && [ "$(timeout 1800 $G -caF -f "$PATHS" "$img")" != 0 ]; then
+		hit "$label: a build path of this PC outside its files (free blocks, metadata, journal)"
+	fi
+}
+
+for f in "$@"; do
+	t=$W/x
+	rm -rf "$t"; mkdir -p "$t"
+	if [ -d "$f" ]; then
+		scan_dir "$(realpath "$f")" "$f"
+	elif [ ! -f "$f" ]; then
+		hit "$f: no such file"
+	elif [[ $f == *.deb ]]; then
+		mkdir -p "$t/files" "$t/DEBIAN"
+		if dpkg-deb -x "$f" "$t/files" && dpkg-deb -e "$f" "$t/DEBIAN"; then
+			scan_dir "$t" "$(basename "$f"):"
+		else
+			hit "$f: could not unpack"
+		fi
+	elif [[ $f == *.gz ]]; then
+		if zcat "$f" > "$t/data"; then
+			if [ "$(head -c 6 "$t/data" | tr -d '\0')" = 070701 ]; then
+				mkdir -p "$t/cpio"
+				(cd "$t/cpio" && cpio -idm --quiet --no-absolute-filenames < "$t/data" 2>/dev/null)
+			fi
+			scan_dir "$t" "$(basename "$f"):"
+		else
+			hit "$f: could not uncompress"
+		fi
+	elif /usr/sbin/dumpe2fs -h "$f" >/dev/null 2>&1; then
+		scan_image "$f" "$(basename "$f")"
+	else
+		cp "$f" "$t/" && scan_dir "$t" "$(dirname "$f")"
+	fi
+	rm -rf "$t"
+done
+n=$(wc -l < "$W/hits")
+[ "$n" = 0 ] || { echo "a13-leak-check: $n places: refused (the text is not shown: look at the file)" >&2; exit 1; }

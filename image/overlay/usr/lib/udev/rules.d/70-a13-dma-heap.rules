@@ -1,0 +1,9 @@
+# A13 port (batch5/LC3): libcamera's software ISP takes its output buffers
+# from the dma-buf system heap (the kernel has no CMA heap and no udmabuf).
+# Without access the user's PipeWire gets cameras with raw formats only,
+# which GNOME's Camera cannot show. The seat's user gets the heap as the
+# cameras (uaccess), and the group video has it too, like the cameras'
+# devices: the seat's ACL comes a moment after WirePlumber starts at the
+# login (a13-login-setup puts the phone's account in video). Root has it
+# anyway.
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660", TAG+="uaccess"

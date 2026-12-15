@@ -1,0 +1,486 @@
+From 722933cbfbc4f6afd25f1255097c62fe59f6dbf7 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:56:36 +0000
+Subject: [PATCH 88/94] power: supply: sm5714_charger: the flash LED as a torch
+
+The SM5714's flash LED driver sits behind the charger's I2C address: a
+current source for the camera's LED, in torch mode 50 to 225 mA in
+25 mA steps (FLEDCNTL2 6:4), switched by FLEDCNTL1's mode bits (off,
+torch, flash, or by the enable pins). It is fed from the charger's
+PMID: from VBUS with a cable in, from the charger's boost otherwise.
+Samsung's kernel keeps the charger's mode with VBUS and, without it,
+switches the charger to its flash boost (mode 8) at 5.1 V while the
+torch is on, going through the OTG mode for 2 ms first. It switches the
+torch by its enable pin (mode 3, the pin high) and over I2C (mode 1)
+only when it cannot have the pin.
+
+Register the LED as an LED class device when the charger's node has a
+"led" child (its function, colour, led-max-microamp and, optionally, the
+torch's enable-gpios), brightness 1 to 8 for the steps up to that
+current. With the pin, the torch is switched as Samsung's kernel does;
+the torch_by_i2c parameter (or no pin) switches it over I2C instead.
+A few milliseconds after switching it on, and again when switching it
+off, the driver reads the mode back: on the phone, mode 1 written while
+charging read back as off within a quarter of a second, with no error
+on the bus, so a mode the chip did not keep is logged with its status
+and LED fault flags, and the switch-on fails. With the cable in, mode 3
+was at times not taken either (FLEDCNTL1 still off 5 ms later, no fault
+flags; the same request again fine), likely while the chip still took
+the new torch current written just before: without VBUS, where the
+boost's 2 ms come between the two writes, it always took. The driver
+waits 2 ms after a new current and tries the mode up to three times,
+the pin back low in between, and logs only the last miss; debugfs
+counts the retries.
+
+The supply follows the cable from the charger's own VBUS tracking: into
+the boost when VBUS leaves with the torch on, back to the mode found at
+probe when it comes or the torch goes off. The LED is off at probe, at
+shutdown (the chip stays powered from the battery) and when the driver
+goes away; the watchdog measurement keeps it off. The flash (strobe)
+currents and the flash's enable pin are not used.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/leds/leds-sm5714-fled.c
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/battery/charger/sm5714_charger/sm5714_charger.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig          |   4 +-
+ drivers/power/supply/sm5714_charger.c | 314 ++++++++++++++++++++++++++
+ 2 files changed, 317 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index e89cb4f5b..9738ace33 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1205,11 +1205,13 @@ config MACSMC_POWER
+ config CHARGER_SM5714
+ 	tristate "Silicon Mitus SM5714 charger"
+ 	depends on I2C
++	depends on LEDS_CLASS
+ 	select REGMAP_I2C
+ 	help
+ 	  Say Y here to report the state of the charger of the Silicon
+ 	  Mitus SM5714 (found in the Samsung Galaxy A13 SM-A137F): whether
+-	  a cable is in and the battery charges, and the limits set.
++	  a cable is in and the battery charges, and the limits set; and
++	  its flash LED as a torch.
+ 
+ config BATTERY_SM5714
+ 	tristate "Silicon Mitus SM5714 fuel gauge"
+diff --git a/drivers/power/supply/sm5714_charger.c b/drivers/power/supply/sm5714_charger.c
+index a7b55d340..50a769ea8 100644
+--- a/drivers/power/supply/sm5714_charger.c
++++ b/drivers/power/supply/sm5714_charger.c
+@@ -41,21 +41,32 @@
+  * only when its charge loop starts: with VBUS or the battery's FET coming on.
+  * With restart_charging on, a change made while it charges restarts the
+  * loop (the FET off for 10 ms, then on again from a 500 mA input).
++ *
++ * The flash LED is a torch here, an LED class device (the "led" child
++ * node): its current source set over I2C, 50 to 225 mA in 25 mA steps,
++ * switched by its enable pin (or over I2C when there is none). It
++ * runs from VBUS when there is VBUS; without it the charger is switched to
++ * its flash boost (5.1 V from the battery) while the torch is on, as
++ * Samsung's kernel does, and back when the torch goes off or VBUS comes.
++ * The flash itself (strobe currents, the flash's enable pin) is not used.
+  */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq.h>
+ #include <linux/ktime.h>
++#include <linux/leds.h>
+ #include <linux/math64.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
+ #include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
+ #include <linux/workqueue.h>
+@@ -98,12 +109,18 @@
+ /* at the regulation voltage */
+ #define  SM5714_STATUS4_CVMODE		BIT(7)
+ #define SM5714_STATUS5			0x11
++/* the flash LED's open (1) and short (0) flags, latched; cleared by reading */
++#define SM5714_INT5			0x05
+ #define SM5714_CNTL1			0x13
+ /* the battery's FET: off, the charger only supplies the phone */
+ #define  SM5714_CNTL1_ENQ4FET		BIT(3)
+ /* AICL: the input current held back so VBUS stays above a threshold */
+ #define  SM5714_CNTL1_AICLEN		BIT(6)
+ #define SM5714_CNTL2			0x14
++/* the operation mode: charger on (LK's), boost to VBUS, boost for the LED */
++#define  SM5714_CNTL2_MODE		GENMASK(3, 0)
++#define   SM5714_MODE_OTG		0x7
++#define   SM5714_MODE_FLASH_BOOST	0x8
+ #define SM5714_VBUSCNTL			0x15
+ #define  SM5714_VBUSCNTL_LIMIT		GENMASK(6, 0)
+ #define SM5714_CHGCNTL2			0x18
+@@ -117,6 +134,25 @@
+ #define  SM5714_WDTCNTL_TIMER		GENMASK(2, 1)
+ /* clears STATUS2_WDT_EXPIRED */
+ #define  SM5714_WDTCNTL_CLEAR		BIT(6)
++#define SM5714_BSTCNTL1			0x23
++/* the boost's output: 4.4 V and up; 0x6 is 5.1 V */
++#define  SM5714_BSTCNTL1_VOUT		GENMASK(3, 0)
++#define   SM5714_BST_5100MV		0x6
++#define SM5714_FLEDCNTL1		0x41
++/* the flash LED's mode: off, torch, flash, by the enable pins */
++#define  SM5714_FLEDCNTL1_MODE		GENMASK(1, 0)
++#define   SM5714_FLED_OFF		0
++#define   SM5714_FLED_TORCH		1
++#define   SM5714_FLED_BY_PINS		3
++#define SM5714_FLEDCNTL2		0x42
++/* the torch's current: 50 mA and 25 mA steps (3:0 is the flash's) */
++#define  SM5714_FLEDCNTL2_TORCH		GENMASK(6, 4)
++#define SM5714_TORCH_MIN_UA		50000
++#define SM5714_TORCH_STEP_UA		25000
++#define SM5714_TORCH_STEPS		8
++/* tries at the torch's mode, and the pause after a new torch current */
++#define SM5714_TORCH_TRIES		3
++#define SM5714_TORCH_SETTLE_US		2000
+ #define SM5714_CHGCNTL11		0x46
+ /* the AICL threshold: 4.3, 4.4, 4.5 or 4.6 V */
+ #define  SM5714_CHGCNTL11_AICL_TH	GENMASK(7, 6)
+@@ -295,6 +331,16 @@ module_param(restart_charging, bool, 0644);
+ MODULE_PARM_DESC(restart_charging,
+ 		 "Restart the charge loop when its current or voltage changes, so that the charger takes them (default: off)");
+ 
++/*
++ * The torch is switched by its enable pin when the "led" node has one, as
++ * Samsung's kernel does (mode 3: the pins). On: over I2C (mode 1) instead,
++ * Samsung's fallback; taken at the next switch-on.
++ */
++static bool torch_by_i2c;
++module_param(torch_by_i2c, bool, 0644);
++MODULE_PARM_DESC(torch_by_i2c,
++		 "Switch the torch on over I2C (mode 1) even when its enable pin is described");
++
+ /* the battery's FET off this long for a restart, as Samsung's driver does */
+ #define SM5714_RESTART_US		10000
+ 
+@@ -455,6 +501,21 @@ struct sm5714_charger {
+ 	struct delayed_work wdt_work;
+ 	bool wdt_testing;
+ 	struct sm5714_wdt_test wdt;
++	/*
++	 * The torch: its LED class device (registered or not), its step
++	 * (brightness, 0: off); the charger in its flash boost for it; the
++	 * operation mode and boost output found at probe, to go back to
++	 */
++	struct led_classdev torch;
++	bool has_torch;
++	unsigned int torch_step;
++	/* the torch's enable pin (or none); the mode it was put in (0: off) */
++	struct gpio_desc *torch_en;
++	unsigned int torch_mode;
++	/* switch-ons the chip missed and that were tried again, since probe */
++	unsigned int torch_retries;
++	bool boosting;
++	unsigned int boot_mode, boot_bst;
+ };
+ 
+ static const struct regmap_config sm5714_charger_regmap = {
+@@ -1191,6 +1252,232 @@ static enum sm5714_cable sm5714_cable_of(unsigned int dev1)
+  * cable before may still stand until the detection is done). True when it
+  * changed.
+  */
++/*
++ * The torch's supply (chg->lock held): with VBUS, the charger as it was;
++ * without, its flash boost while the torch is on. Samsung's kernel goes
++ * through the OTG mode to the boost (2 ms) and sets 5.1 V; so here.
++ */
++static int sm5714_torch_follow_vbus(struct sm5714_charger *chg, bool vbus)
++{
++	bool boost = chg->torch_step && !vbus;
++	int ret;
++
++	if (boost == chg->boosting)
++		return 0;
++	if (boost) {
++		ret = regmap_update_bits(chg->regmap, SM5714_BSTCNTL1,
++					 SM5714_BSTCNTL1_VOUT, SM5714_BST_5100MV);
++		if (!ret)
++			ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
++						 SM5714_CNTL2_MODE,
++						 SM5714_MODE_OTG);
++		if (!ret) {
++			usleep_range(2000, 3000);
++			ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
++						 SM5714_CNTL2_MODE,
++						 SM5714_MODE_FLASH_BOOST);
++		}
++	} else {
++		ret = regmap_update_bits(chg->regmap, SM5714_CNTL2,
++					 SM5714_CNTL2_MODE, chg->boot_mode);
++		if (!ret)
++			ret = regmap_update_bits(chg->regmap, SM5714_BSTCNTL1,
++						 SM5714_BSTCNTL1_VOUT,
++						 chg->boot_bst);
++	}
++	/* a half-done switch to the boost counts as one, to be undone */
++	chg->boosting = boost || ret;
++	if (ret)
++		dev_err(chg->dev, "cannot switch the torch's supply %s (%d)\n",
++			boost ? "to the boost" : "back", ret);
++	else
++		dev_dbg(chg->dev, "torch: %s\n",
++			boost ? "flash boost" : "the charger's mode");
++	return ret;
++}
++
++/*
++ * Whether the chip still has the LED in the mode it was given (chg->lock
++ * held). If not, and report is set, what it says about it: the LED's
++ * open and short flags (STATUS5 now, INT5 latched; this read clears INT5,
++ * which nothing else here uses), the boost's and the input's states.
++ */
++static int sm5714_torch_check(struct sm5714_charger *chg, const char *when,
++			      bool report)
++{
++	unsigned int fled1, st1 = 0, st4 = 0, st5 = 0, int5 = 0;
++	int ret;
++
++	ret = regmap_read(chg->regmap, SM5714_FLEDCNTL1, &fled1);
++	if (ret)
++		return ret;
++	if (FIELD_GET(SM5714_FLEDCNTL1_MODE, fled1) == chg->torch_mode)
++		return 0;
++	if (!report)
++		return -EIO;
++	regmap_read(chg->regmap, SM5714_STATUS1, &st1);
++	regmap_read(chg->regmap, SM5714_STATUS4, &st4);
++	regmap_read(chg->regmap, SM5714_STATUS5, &st5);
++	regmap_read(chg->regmap, SM5714_INT5, &int5);
++	dev_warn(chg->dev,
++		 "torch: the chip %s mode %u: FLEDCNTL1 %02x, STATUS1 %02x, STATUS4 %02x, STATUS5 %02x, INT5 %02x\n",
++		 when, chg->torch_mode, fled1, st1, st4, st5, int5);
++	return -EIO;
++}
++
++/* the torch at step (1 to SM5714_TORCH_STEPS) or off (0); chg->lock held */
++static int sm5714_torch_apply(struct sm5714_charger *chg, unsigned int step)
++{
++	unsigned int st1, try;
++	bool new_current = false;
++	int ret, ret2;
++
++	if (!step) {
++		/* did it stay on as long as it was meant to? */
++		if (chg->torch_mode)
++			sm5714_torch_check(chg, "had dropped", true);
++		chg->torch_mode = SM5714_FLED_OFF;
++		/* the LED first, then its supply */
++		if (chg->torch_en)
++			gpiod_set_value_cansleep(chg->torch_en, 0);
++		ret = regmap_update_bits(chg->regmap, SM5714_FLEDCNTL1,
++					 SM5714_FLEDCNTL1_MODE, SM5714_FLED_OFF);
++		chg->torch_step = 0;
++		ret2 = sm5714_torch_follow_vbus(chg, true);
++		return ret ?: ret2;
++	}
++
++	ret = regmap_read(chg->regmap, SM5714_STATUS1, &st1);
++	if (!ret)
++		ret = regmap_update_bits_check(chg->regmap, SM5714_FLEDCNTL2,
++					       SM5714_FLEDCNTL2_TORCH,
++					       FIELD_PREP(SM5714_FLEDCNTL2_TORCH,
++							  step - 1),
++					       &new_current);
++	if (ret)
++		return ret;
++	chg->torch_step = step;
++	ret = sm5714_torch_follow_vbus(chg, st1 & SM5714_STATUS1_VBUS_OK);
++	/* by its enable pin, as Samsung's kernel does; else over I2C */
++	chg->torch_mode = chg->torch_en && !READ_ONCE(torch_by_i2c) ?
++			  SM5714_FLED_BY_PINS : SM5714_FLED_TORCH;
++	/*
++	 * On the phone, with VBUS, the mode was at times not taken:
++	 * FLEDCNTL1 still off 5 ms later, no fault flags, the same request
++	 * a moment later fine. Likely the chip still busy with the new
++	 * torch current written just before (with VBUS nothing comes
++	 * between the two writes; without, the boost's 2 ms do, and it
++	 * always took). So a pause after a new current, and up to three
++	 * tries, the pin back low between them; only the last miss is
++	 * reported.
++	 */
++	if (!ret && new_current)
++		usleep_range(SM5714_TORCH_SETTLE_US,
++			     SM5714_TORCH_SETTLE_US + 1000);
++	for (try = 1; !ret; try++) {
++		ret = regmap_update_bits(chg->regmap, SM5714_FLEDCNTL1,
++					 SM5714_FLEDCNTL1_MODE,
++					 chg->torch_mode);
++		if (ret)
++			break;
++		if (chg->torch_en)
++			gpiod_set_value_cansleep(chg->torch_en,
++					chg->torch_mode == SM5714_FLED_BY_PINS);
++		usleep_range(5000, 6000);
++		ret = sm5714_torch_check(chg, "did not take",
++					 try == SM5714_TORCH_TRIES);
++		if (ret != -EIO || try == SM5714_TORCH_TRIES)
++			break;
++		chg->torch_retries++;
++		dev_dbg(chg->dev, "torch: mode %u not taken at try %u\n",
++			chg->torch_mode, try);
++		ret = 0;
++		if (chg->torch_en)
++			gpiod_set_value_cansleep(chg->torch_en, 0);
++		usleep_range(SM5714_TORCH_SETTLE_US,
++			     SM5714_TORCH_SETTLE_US + 1000);
++	}
++	if (ret) {
++		dev_err(chg->dev, "cannot turn the torch on (%d)\n", ret);
++		chg->torch_mode = SM5714_FLED_OFF;
++		sm5714_torch_apply(chg, 0);
++	}
++	return ret;
++}
++
++static int sm5714_torch_set(struct led_classdev *led,
++			    enum led_brightness brightness)
++{
++	struct sm5714_charger *chg = container_of(led, struct sm5714_charger,
++						  torch);
++
++	guard(mutex)(&chg->lock);
++	/* the watchdog's measurement puts CNTL2 back when it ends */
++	if (chg->wdt_testing && brightness)
++		return -EBUSY;
++	return sm5714_torch_apply(chg, min_t(unsigned int, brightness,
++					     led->max_brightness));
++}
++
++/* the flash LED as a torch, if the "led" child node describes it */
++static int sm5714_torch_register(struct sm5714_charger *chg)
++{
++	struct led_init_data init = {};
++	struct fwnode_handle *node;
++	u32 max_ua = SM5714_TORCH_MIN_UA;
++	unsigned int mode;
++	int ret;
++
++	node = device_get_named_child_node(chg->dev, "led");
++	if (!node)
++		return 0;
++
++	ret = regmap_read(chg->regmap, SM5714_CNTL2, &mode);
++	if (!ret)
++		ret = regmap_read(chg->regmap, SM5714_BSTCNTL1, &chg->boot_bst);
++	if (ret)
++		goto out;
++	chg->boot_mode = FIELD_GET(SM5714_CNTL2_MODE, mode);
++	chg->boot_bst = FIELD_GET(SM5714_BSTCNTL1_VOUT, chg->boot_bst);
++	/* the torch's enable pin, low; before the LED, so that it outlives it */
++	chg->torch_en = devm_fwnode_gpiod_get(chg->dev, node, "enable",
++					      GPIOD_OUT_LOW, "torch-en");
++	if (IS_ERR(chg->torch_en)) {
++		ret = PTR_ERR(chg->torch_en);
++		chg->torch_en = NULL;
++		if (ret != -ENOENT)
++			goto out;
++	}
++	/* off, whatever the bootloader left */
++	ret = regmap_update_bits(chg->regmap, SM5714_FLEDCNTL1,
++				 SM5714_FLEDCNTL1_MODE, SM5714_FLED_OFF);
++	if (ret)
++		goto out;
++
++	fwnode_property_read_u32(node, "led-max-microamp", &max_ua);
++	max_ua = clamp_t(u32, max_ua, SM5714_TORCH_MIN_UA,
++			 SM5714_TORCH_MIN_UA +
++			 (SM5714_TORCH_STEPS - 1) * SM5714_TORCH_STEP_UA);
++	chg->torch.max_brightness = (max_ua - SM5714_TORCH_MIN_UA) /
++				    SM5714_TORCH_STEP_UA + 1;
++	chg->torch.brightness_set_blocking = sm5714_torch_set;
++	init.fwnode = node;
++	init.devicename = "sm5714";
++	init.default_label = "torch";
++	ret = devm_led_classdev_register_ext(chg->dev, &chg->torch, &init);
++	if (!ret) {
++		chg->has_torch = true;
++		/* the core composes the name into the device's, not ->name */
++		dev_info(chg->dev, "torch: %s, up to %u mA, %s; the charger's mode %x\n",
++			 dev_name(chg->torch.dev), max_ua / 1000,
++			 chg->torch_en ? "by its enable pin" : "over I2C",
++			 chg->boot_mode);
++	}
++out:
++	fwnode_handle_put(node);
++	return ret;
++}
++
+ static bool sm5714_charger_follow_cable(struct sm5714_charger *chg,
+ 					unsigned int st1)
+ {
+@@ -1204,6 +1491,8 @@ static bool sm5714_charger_follow_cable(struct sm5714_charger *chg,
+ 		/* the loop started with VBUS, with what was set before it */
+ 		sm5714_charger_loop_started(chg);
+ 	}
++	if (vbus != chg->vbus && chg->torch_step)
++		sm5714_torch_follow_vbus(chg, vbus);
+ 	chg->vbus = vbus;
+ 
+ 	if (vbus) {
+@@ -2146,6 +2435,14 @@ static int sm5714_state_show(struct seq_file *s, void *unused)
+ 	if (!regmap_read(chg->regmap, SM5714_CHGCNTL3, &pre))
+ 		seq_printf(s, "trickle current: %d mA (%02x)\n",
+ 			   sm5714_charge_current_ua(pre) / 1000, pre);
++	if (chg->has_torch)
++		seq_printf(s, "torch: step %u (%u mA, 0: off), flash boost: %d, mode %u (3: by the pin %d), retries %u\n",
++			   chg->torch_step, chg->torch_step ?
++			   (SM5714_TORCH_MIN_UA + (chg->torch_step - 1) *
++			    SM5714_TORCH_STEP_UA) / 1000 : 0, chg->boosting,
++			   chg->torch_mode, chg->torch_en ?
++			   gpiod_get_value_cansleep(chg->torch_en) : -1,
++			   chg->torch_retries);
+ 	sm5714_show_options(s, chg);
+ 	sm5714_read_battery(chg, &bat, true);
+ 	if (bat.has_current && bat.has_vbat)
+@@ -2285,12 +2582,28 @@ static int sm5714_charger_probe(struct i2c_client *client)
+ 		return ret;
+ 	/* the interrupt with the gauge (the poll): on removal it goes first */
+ 	chg->irq = client->irq;
++	/* removed before the work stops: it goes off with the lock still there */
++	ret = sm5714_torch_register(chg);
++	if (ret)
++		dev_warn(dev, "no torch (%d)\n", ret);
+ 	sm5714_charger_debugfs(chg);
+ 	queue_delayed_work(system_freezable_wq, &chg->poll, 0);
+ 
+ 	return 0;
+ }
+ 
++/* the chip stays powered from the battery: no torch left on */
++static void sm5714_charger_shutdown(struct i2c_client *client)
++{
++	struct sm5714_charger *chg = i2c_get_clientdata(client);
++
++	if (!chg || !chg->has_torch)
++		return;
++	guard(mutex)(&chg->lock);
++	if (chg->torch_step || chg->boosting)
++		sm5714_torch_apply(chg, 0);
++}
++
+ static const struct of_device_id sm5714_charger_of_match[] = {
+ 	{ .compatible = "siliconmitus,sm5714-charger" },
+ 	{ }
+@@ -2304,6 +2617,7 @@ static struct i2c_driver sm5714_charger_driver = {
+ 		.pm = pm_sleep_ptr(&sm5714_charger_pm),
+ 	},
+ 	.probe = sm5714_charger_probe,
++	.shutdown = sm5714_charger_shutdown,
+ };
+ module_i2c_driver(sm5714_charger_driver);
+ 
+-- 
+2.53.0
+

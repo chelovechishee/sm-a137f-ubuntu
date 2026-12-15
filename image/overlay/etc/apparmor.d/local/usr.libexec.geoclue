@@ -1,0 +1,14 @@
+# GeoClue's AppArmor profile (usr.libexec.geoclue, Ubuntu's) includes this.
+# Its NMEA source may connect to the phone's GPS (a13-location.socket):
+/run/a13-location/nmea.sock rw,
+# and its compass (iio-sensor-proxy) may be read: the profile has no rule
+# for it, so GeoClue's [compass] source was refused (audit DENIED)
+dbus send
+     bus=system
+     path=/net/hadess/SensorProxy{,/Compass}
+     interface={org.freedesktop.DBus.Properties,net.hadess.SensorProxy.Compass},
+dbus receive
+     bus=system
+     path=/net/hadess/SensorProxy{,/Compass}
+     interface=org.freedesktop.DBus.Properties
+     member=PropertiesChanged,

@@ -1,0 +1,22 @@
+# The eMMC's partitions besides userdata (our root) are Samsung's and
+# MediaTek's: hidden from udisks (GNOME Disks, Files) so that nobody
+# mounts, formats or writes them from the desktop.
+#
+# The phone's identity and calibration (IMEI, MAC and BT addresses, radio
+# calibration, the modem's NVRAM), the bootloader chain and its settings:
+# read-only for everyone, root included, so that no stray write can ever
+# reach them (blockdev --setrw undoes it until the next boot). We only
+# read them: efs (a13-wifi-mainline, a13-bt), nvdata (fstab), protect1/2
+# and nvcfg (a13-modem-seed), super (a13-vendor). Writable stay boot,
+# recovery and the partitions Android itself writes in use (misc, para,
+# metadata, cache, expdb...). The names are the GPT names (blkid,
+# 60-persistent-storage.rules)
+SUBSYSTEM!="block", GOTO="a13_part_end"
+ACTION=="remove", GOTO="a13_part_end"
+KERNEL=="mmcblk0boot[0-9]|mmcblk0rpmb", ENV{UDISKS_IGNORE}="1", GOTO="a13_part_end"
+KERNEL!="mmcblk0p[0-9]*", GOTO="a13_part_end"
+ENV{ID_PART_ENTRY_NAME}!="userdata", ENV{UDISKS_IGNORE}="1"
+ENV{ID_PART_ENTRY_NAME}=="efs|sec_efs|nvram|nvdata|nvcfg|protect1|protect2|proinfo|persistent|keydata|keyrefuge|md1img|md_udc|efuse|seccfg|lk|tee1|tzar|gz1|spmfw|scp1|sspm_1|uh|dtbo|vbmeta|vbmeta_system|vbmeta_vendor|param|up_param|steady|sec1|frp|super", RUN+="/usr/sbin/blockdev --setro $devnode"
+LABEL="a13_part_end"
+# the vendor partition's mapping (a13-vendor): read-only already
+SUBSYSTEM=="block", ENV{DM_NAME}=="vendor", ENV{UDISKS_IGNORE}="1"

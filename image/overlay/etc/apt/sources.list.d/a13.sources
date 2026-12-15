@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The SM-A137F port's own apt repository, off in the dev image
+# (A13_PROFILE=owner): it has everything built in, as files of the image,
+# not as our packages, so it is rebuilt rather than updated through apt.
+# Every phone in use, the maintainer's own too, runs the release image,
+# whose copy of this file is on (image/overlay-release, carried by the
+# package a13-archive-keyring), and gets our packages from it
+# (docs/maintenance.md).
+Enabled: no
+Types: deb
+URIs: https://chelovechishee.github.io/sm-a137f-ubuntu-apt
+Suites: resolute
+Components: main
+Architectures: arm64
+Signed-By: /usr/share/keyrings/a13-archive-keyring.asc

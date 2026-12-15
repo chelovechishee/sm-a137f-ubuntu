@@ -1,0 +1,130 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-block: the phone's block list from a shell. Calls from a number on
+it are declined before the phone rings (a13-ril) and its SMS come without
+a notification, into Chatty's archive (Chatty). Calls and Chatty change
+the same list from their menus; this is the same list by hand.
+
+  a13-block                  the list
+  a13-block add NUMBER       block a number (+7 999 123-45-67, 8 999..., 900)
+  a13-block remove NUMBER    unblock it (any form of the same number)
+  a13-block hidden on|off    calls without a number: blocked or not
+  a13-block check NUMBER     on the list? (exit 0 yes, 1 no)
+
+The list: ~/.config/a13/blocked-numbers, one number a line, "hidden" for
+calls without a number, "#" starts a comment. Numbers compare by their
+last 10 digits when both have 10 or more (+7 999..., 8 999... and 999...
+agree), else by all their digits. Run it as the phone's user.
+"""
+
+import os
+import re
+import sys
+
+LIST = os.path.join(os.path.expanduser("~"), ".config/a13/blocked-numbers")
+HIDDEN = "hidden"
+
+
+def die(msg):
+    print("a13-block: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def key(number):
+    """the digits that are compared (a13-ril's number_key())"""
+    d = re.sub(r"\D", "", number or "")
+    return d[-10:] if len(d) > 10 else d
+
+
+def read(path=LIST):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def entries(lines):
+    """the entries without comments and blanks"""
+    out = []
+    for line in lines:
+        e = line.split("#", 1)[0].strip()
+        if e:
+            out.append(e)
+    return out
+
+
+def blocked(number, lines):
+    k = key(number)
+    for e in entries(lines):
+        if e == HIDDEN:
+            if not k:
+                return True
+        elif k and key(e) == k:
+            return True
+    return False
+
+
+def write(lines, path=LIST):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(line + "\n" for line in lines))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def add(number, lines):
+    number = number.strip()
+    if number == HIDDEN:
+        return lines if HIDDEN in entries(lines) else lines + [HIDDEN]
+    if not key(number):
+        die("add: a number, with digits")
+    return lines if blocked(number, lines) else lines + [number]
+
+
+def remove(number, lines):
+    k = key(number)
+    out = []
+    for line in lines:
+        e = line.split("#", 1)[0].strip()
+        if e and (e == number.strip() or (k and e != HIDDEN and key(e) == k)):
+            continue
+        out.append(line)
+    return out
+
+
+def show(lines):
+    es = entries(lines)
+    nums = [e for e in es if e != HIDDEN]
+    print("blocked: %s" % (", ".join(nums) if nums else "nobody"))
+    print("calls without a number: %s" % ("blocked" if HIDDEN in es else "let through"))
+
+
+def main(a):
+    if os.geteuid() == 0:
+        die("run it as the phone's user, not as root")
+    lines = read()
+    if not a:
+        show(lines)
+    elif a[0] == "add" and len(a) == 2:
+        write(add(a[1], lines))
+        show(read())
+    elif a[0] == "remove" and len(a) == 2:
+        write(remove(a[1], lines))
+        show(read())
+    elif a[0] == "hidden" and a[1:] in (["on"], ["off"]):
+        write(add(HIDDEN, lines) if a[1] == "on" else remove(HIDDEN, lines))
+        show(read())
+    elif a[0] == "check" and len(a) == 2:
+        on = blocked(a[1], lines)
+        print("blocked" if on else "not blocked")
+        sys.exit(0 if on else 1)
+    else:
+        die("usage: [add NUMBER | remove NUMBER | hidden on|off | check NUMBER]")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,6 @@
+# a13-mm: activated through systemd only (a13-mm.service, by its alias)
+[D-BUS Service]
+Name=org.freedesktop.ModemManager1
+Exec=/bin/false
+User=root
+SystemdService=dbus-org.freedesktop.ModemManager1.service

@@ -1,0 +1,96 @@
+From e0008b55bea6b646be67d95f831972dbbd14c6eb Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 06 Dec 2026 16:12:22 +0000
+Subject: [PATCH 131/131] arm64: dts: mediatek: a13ve: the microSD slot
+
+MSDC1 for the card slot: 4 bits at up to 50 MHz high speed (no UHS
+voltage switching yet), the card detect on GPIO9 (low with a card in),
+the card fed from VMCH at 3.0 V and its signals from VMC, the pins as
+LK leaves them. Both LDOs stay off without a card.
+
+The aliases mmc0 and mmc1 keep the eMMC at mmc0 and mmcblk0 whichever
+host probes first: without them the slot once took mmc0, the eMMC
+became mmcblk1, and the boot found no root on /dev/mmcblk0p49 and fell
+into rescue (boot-sd1). With them five boots in a row came up the same
+(boot-sd2, 12-06).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/mediatek/cust_mt6768_msdc.dtsi
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/mediatek/mt6768-samsung-a13ve.dts     | 46 +++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+index 5b22e75fc..8f9fb28a2 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dts
+@@ -42,6 +42,13 @@ aliases {
+ 		i2c7 = &i2c7;
+ 		i2c8 = &i2c8;
+ 		i2c9 = &cam_pmic_i2c;
++		/*
++		 * The eMMC is mmc0 (mmcblk0) whatever probes first: the root
++		 * and the tools name /dev/mmcblk0pNN, and the microSD slot
++		 * once took mmc0 and sent the boot to rescue.
++		 */
++		mmc0 = &mmc0;
++		mmc1 = &mmc1;
+ 	};
+ 
+ 	/*
+@@ -1056,6 +1063,25 @@ mt6358_vldo28_reg: ldo_vldo28 {
+ 				regulator-max-microvolt = <2800000>;
+ 				regulator-enable-ramp-delay = <270>;
+ 			};
++
++			/*
++			 * The microSD card's supplies, as Samsung's tree has
++			 * them: VMCH feeds the card, VMC its signals (3.0 V
++			 * here; 1.8 V only for UHS modes, not used yet).
++			 */
++			mt6358_vmch_reg: ldo_vmch {
++				regulator-name = "vmch";
++				regulator-min-microvolt = <3000000>;
++				regulator-max-microvolt = <3000000>;
++				regulator-enable-ramp-delay = <60>;
++			};
++
++			mt6358_vmc_reg: ldo_vmc {
++				regulator-name = "vmc";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <60>;
++			};
+ 		};
+ 
+ 		keys {
+@@ -1140,6 +1166,26 @@ &mmc0 {
+ 	status = "okay";
+ };
+ 
++/*
++ * The microSD slot: MSDC1, 4 bits, card detect on GPIO9 (low = a card in).
++ * The pins as LK leaves them (MSDC1 function); high speed only for a start,
++ * no UHS voltage switching.
++ */
++&mmc1 {
++	pinctrl-names = "default", "state_uhs";
++	pinctrl-0 = <>;
++	pinctrl-1 = <>;
++	bus-width = <4>;
++	max-frequency = <50000000>;
++	cap-sd-highspeed;
++	cd-gpios = <&pio 9 GPIO_ACTIVE_LOW>;
++	no-mmc;
++	no-sdio;
++	vmmc-supply = <&mt6358_vmch_reg>;
++	vqmmc-supply = <&mt6358_vmc_reg>;
++	status = "okay";
++};
++
+ &pio {
+ 	/*
+ 	 * The SM5714's flash enable pin: low, as LK leaves it (the torch's,
+-- 
+2.53.0
+

@@ -1,0 +1,200 @@
+From 09d52c1e2b8dfd35f47cd00a8b9d60fbf3364502 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:34 +0000
+Subject: [PATCH 34/84] nvmem: MediaTek LK's efuse table
+
+MediaTek's LK reads the SoC's efuse (thermal calibration, speed bins)
+into a table it hands the kernel in its own device tree:
+/chosen/atag,devinfo, a word count and the words, little-endian. On the
+MT6768 the efuse reads as zeros from Linux. The A13's boot wrapper keeps
+a copy of LK's device tree in reserved memory; this driver exposes its
+table as an NVMEM device, word i at offset 4 * i, as MediaTek's own
+kernels number it. Built in only: it parses the copy with libfdt.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/misc/mediatek/devinfo/devinfo.c
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/nvmem/Kconfig          |  11 +++
+ drivers/nvmem/Makefile         |   2 +
+ drivers/nvmem/mtk-lk-devinfo.c | 134 +++++++++++++++++++++++++++++++++
+ 3 files changed, 147 insertions(+)
+ create mode 100644 drivers/nvmem/mtk-lk-devinfo.c
+
+diff --git a/drivers/nvmem/Kconfig b/drivers/nvmem/Kconfig
+index c36c2a4c2..d3b863091 100644
+--- a/drivers/nvmem/Kconfig
++++ b/drivers/nvmem/Kconfig
+@@ -317,6 +317,17 @@ config NVMEM_MICROCHIP_OTPC
+ 	  This driver enable the OTP controller available on Microchip SAMA7G5
+ 	  SoCs. It controls the access to the OTP memory connected to it.
+ 
++config NVMEM_MTK_LK_DEVINFO
++	bool "MediaTek LK's efuse table (devinfo)"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF_FLATTREE && OF_RESERVED_MEM
++	help
++	  MediaTek's LK bootloader copies the SoC's efuse words (thermal
++	  calibration, speed bins) into its own device tree. With a boot
++	  wrapper that keeps a copy of that device tree in reserved memory,
++	  this exposes the words as an NVMEM device, for SoCs whose efuse
++	  Linux cannot read (MT6768).
++
+ config NVMEM_MTK_EFUSE
+ 	tristate "Mediatek SoCs EFUSE support"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/nvmem/Makefile b/drivers/nvmem/Makefile
+index 2bbfb9ff1..6e7e37207 100644
+--- a/drivers/nvmem/Makefile
++++ b/drivers/nvmem/Makefile
+@@ -53,6 +53,8 @@ obj-$(CONFIG_NVMEM_MESON_MX_EFUSE)	+= nvmem_meson_mx_efuse.o
+ nvmem_meson_mx_efuse-y			:= meson-mx-efuse.o
+ obj-$(CONFIG_NVMEM_MICROCHIP_OTPC)	+= nvmem-microchip-otpc.o
+ nvmem-microchip-otpc-y			:= microchip-otpc.o
++obj-$(CONFIG_NVMEM_MTK_LK_DEVINFO)	+= nvmem_mtk-lk-devinfo.o
++nvmem_mtk-lk-devinfo-y			:= mtk-lk-devinfo.o
+ obj-$(CONFIG_NVMEM_MTK_EFUSE)		+= nvmem_mtk-efuse.o
+ nvmem_mtk-efuse-y			:= mtk-efuse.o
+ obj-$(CONFIG_NVMEM_MXS_OCOTP)		+= nvmem-mxs-ocotp.o
+diff --git a/drivers/nvmem/mtk-lk-devinfo.c b/drivers/nvmem/mtk-lk-devinfo.c
+new file mode 100644
+index 000000000..cab0456ee
+--- /dev/null
++++ b/drivers/nvmem/mtk-lk-devinfo.c
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek's LK reads the SoC's efuse (calibration, bins) into a table it
++ * hands the kernel in its own DTB: /chosen/atag,devinfo, a word count and
++ * the words, little-endian. Where the efuse itself cannot be read from
++ * Linux, a copy of LK's DTB left in reserved memory by the boot wrapper is
++ * the only source: this exposes its table as an NVMEM device, word i at
++ * offset 4 * i (as MediaTek's own kernels number it).
++ */
++
++#include <linux/io.h>
++#include <linux/libfdt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/nvmem-provider.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++/* MediaTek's kernels warn above this many words */
++#define LK_DEVINFO_MAX_WORDS	300
++
++struct lk_devinfo {
++	u32 *words;
++	size_t size;
++};
++
++static int lk_devinfo_read(void *context, unsigned int offset, void *val,
++			   size_t bytes)
++{
++	struct lk_devinfo *di = context;
++
++	if (offset > di->size || bytes > di->size - offset)
++		return -EINVAL;
++	memcpy(val, (u8 *)di->words + offset, bytes);
++
++	return 0;
++}
++
++/* the table from the DTB at blob, of at most len bytes */
++static int lk_devinfo_parse(struct device *dev, struct lk_devinfo *di,
++			    const void *blob, size_t len)
++{
++	const __le32 *prop;
++	int node, plen, i;
++	u32 count;
++
++	if (fdt_check_header(blob) || fdt_totalsize(blob) > len)
++		return dev_err_probe(dev, -ENODEV, "no DTB from LK\n");
++
++	node = fdt_path_offset(blob, "/chosen");
++	if (node < 0)
++		return dev_err_probe(dev, -ENODEV, "LK's DTB has no /chosen\n");
++	prop = fdt_getprop(blob, node, "atag,devinfo", &plen);
++	if (!prop || plen < (int)sizeof(*prop))
++		return dev_err_probe(dev, -ENODEV, "LK's DTB has no devinfo\n");
++
++	count = le32_to_cpu(prop[0]);
++	if (!count || count > LK_DEVINFO_MAX_WORDS ||
++	    plen < (int)((count + 1) * sizeof(*prop)))
++		return dev_err_probe(dev, -EINVAL, "bad devinfo (%u words, %d bytes)\n",
++				     count, plen);
++
++	di->words = devm_kcalloc(dev, count, sizeof(*di->words), GFP_KERNEL);
++	if (!di->words)
++		return -ENOMEM;
++	for (i = 0; i < count; i++)
++		di->words[i] = le32_to_cpu(prop[i + 1]);
++	di->size = count * sizeof(*di->words);
++
++	return 0;
++}
++
++static int lk_devinfo_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct nvmem_config config = { };
++	struct nvmem_device *nvmem;
++	struct lk_devinfo *di;
++	struct resource res;
++	void *blob;
++	int ret;
++
++	di = devm_kzalloc(dev, sizeof(*di), GFP_KERNEL);
++	if (!di)
++		return -ENOMEM;
++
++	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
++	if (ret)
++		return dev_err_probe(dev, ret, "no memory region\n");
++
++	blob = memremap(res.start, resource_size(&res), MEMREMAP_WB);
++	if (!blob)
++		return -ENOMEM;
++	ret = lk_devinfo_parse(dev, di, blob, resource_size(&res));
++	memunmap(blob);
++	if (ret)
++		return ret;
++
++	config.dev = dev;
++	config.name = "lk-devinfo";
++	config.id = NVMEM_DEVID_NONE;
++	config.owner = THIS_MODULE;
++	config.read_only = true;
++	config.stride = 1;
++	config.word_size = 1;
++	config.size = di->size;
++	config.reg_read = lk_devinfo_read;
++	config.priv = di;
++	config.add_legacy_fixed_of_cells = true;
++
++	nvmem = devm_nvmem_register(dev, &config);
++	if (IS_ERR(nvmem))
++		return PTR_ERR(nvmem);
++
++	dev_info(dev, "%zu words from LK\n", di->size / sizeof(*di->words));
++
++	return 0;
++}
++
++static const struct of_device_id lk_devinfo_of_match[] = {
++	{ .compatible = "mediatek,lk-devinfo" },
++	{ }
++};
++
++static struct platform_driver lk_devinfo_driver = {
++	.probe = lk_devinfo_probe,
++	.driver = {
++		.name = "mtk-lk-devinfo",
++		.of_match_table = lk_devinfo_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(lk_devinfo_driver);
+-- 
+2.53.0
+

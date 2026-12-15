@@ -1,0 +1,452 @@
+From a59f3f3cf4b66e18a4fd2a25a67820d2ae4a8623 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:37 +0000
+Subject: [PATCH 59/84] ASoC: mediatek: mt8183: add the MT6768's front end
+
+The MT6768's audio front end is the MT8183's with fewer blocks, as
+Samsung's 4.19 kernel drives it; per SoC data:
+
+- one audio PLL instead of two: set to 180.6336 MHz for the 44.1 kHz
+  family and to 196.608 MHz for the 48 kHz one, it drives the APLL1 mux
+  and the engine clock (the PLL / 8) as the MT8183's first PLL does, its
+  tuner told which rate. APLL2, I2S4/5 and the master clock dividers are
+  optional clocks;
+- no TDM, no audiosys reset of the watchdog (optional), the registers
+  ending before the MT8183's asynchronous SRCs;
+- the infra's audio 26 MHz clock on whenever the front end runs, as
+  Samsung's driver keeps it: the MT8183 needs it for the MTKAIF only, and
+  once a codec stream had turned it off the front end ran no DMA and gave
+  I2S no clock.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), sound/soc/mediatek/mt6768/
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/mediatek/Kconfig                    |   5 +-
+ sound/soc/mediatek/mt8183/mt8183-afe-clk.c    | 170 +++++++++++++++++-
+ sound/soc/mediatek/mt8183/mt8183-afe-common.h |  23 +++
+ sound/soc/mediatek/mt8183/mt8183-afe-pcm.c    |  44 ++++-
+ 4 files changed, 234 insertions(+), 8 deletions(-)
+
+diff --git a/sound/soc/mediatek/Kconfig b/sound/soc/mediatek/Kconfig
+index 224746e76..e53e8258d 100644
+--- a/sound/soc/mediatek/Kconfig
++++ b/sound/soc/mediatek/Kconfig
+@@ -141,12 +141,13 @@ config SND_SOC_MT8173_RT5650_RT5676
+ 	  If unsure select "N".
+ 
+ config SND_SOC_MT8183
+-	tristate "ASoC support for Mediatek MT8183 chip"
++	tristate "ASoC support for Mediatek MT8183 and MT6768 chips"
+ 	depends on ARCH_MEDIATEK
+ 	select SND_SOC_MEDIATEK
+ 	help
+ 	  This adds ASoC platform driver support for Mediatek MT8183 chip
+-	  that can be used with other codecs.
++	  that can be used with other codecs. The MT6768's audio front end
++	  is the MT8183's with fewer blocks and is supported by it too.
+ 	  Select Y if you have such device.
+ 	  If unsure select "N".
+ 
+diff --git a/sound/soc/mediatek/mt8183/mt8183-afe-clk.c b/sound/soc/mediatek/mt8183/mt8183-afe-clk.c
+index cc4f8f4d3..2a4c4539a 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-afe-clk.c
++++ b/sound/soc/mediatek/mt8183/mt8183-afe-clk.c
+@@ -23,6 +23,7 @@ enum {
+ 	CLK_I2S3_BCLK_SW,
+ 	CLK_I2S4_BCLK_SW,
+ 	CLK_INFRA_SYS_AUDIO,
++	CLK_INFRA_AUDIO_26M,
+ 	CLK_MUX_AUDIO,
+ 	CLK_MUX_AUDIOINTBUS,
+ 	CLK_TOP_SYSPLL_D2_D4,
+@@ -63,6 +64,7 @@ static const char *aud_clks[CLK_NUM] = {
+ 	[CLK_I2S3_BCLK_SW] = "aud_i2s3_bclk_sw",
+ 	[CLK_I2S4_BCLK_SW] = "aud_i2s4_bclk_sw",
+ 	[CLK_INFRA_SYS_AUDIO] = "aud_infra_clk",
++	[CLK_INFRA_AUDIO_26M] = "mtkaif_26m_clk",
+ 	[CLK_MUX_AUDIO] = "top_mux_audio",
+ 	[CLK_MUX_AUDIOINTBUS] = "top_mux_aud_intbus",
+ 	[CLK_TOP_SYSPLL_D2_D4] = "top_syspll_d2_d4",
+@@ -89,6 +91,29 @@ static const char *aud_clks[CLK_NUM] = {
+ 	[CLK_CLK26M] = "top_clk26m_clk",
+ };
+ 
++/*
++ * The clocks an SoC with a single audio PLL does not have: the second PLL's,
++ * and those of I2S4 and I2S5. The master clock muxes and dividers of I2S0-3
++ * may be left out as well while no board on it needs a master clock.
++ */
++static bool mt8183_clk_is_optional(struct mt8183_afe_private *afe_priv, int id)
++{
++	if (!afe_priv->soc->single_apll)
++		return false;
++
++	switch (id) {
++	case CLK_APLL2_TUNER:
++	case CLK_TOP_MUX_AUD_2:
++	case CLK_TOP_APLL2_CK:
++	case CLK_TOP_MUX_AUD_ENG2:
++	case CLK_TOP_APLL2_D8:
++	case CLK_TOP_I2S0_M_SEL ... CLK_TOP_APLL12_DIVB:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ int mt8183_init_clock(struct mtk_base_afe *afe)
+ {
+ 	struct mt8183_afe_private *afe_priv = afe->platform_priv;
+@@ -100,7 +125,11 @@ int mt8183_init_clock(struct mtk_base_afe *afe)
+ 		return -ENOMEM;
+ 
+ 	for (i = 0; i < CLK_NUM; i++) {
+-		afe_priv->clk[i] = devm_clk_get(afe->dev, aud_clks[i]);
++		if (mt8183_clk_is_optional(afe_priv, i))
++			afe_priv->clk[i] = devm_clk_get_optional(afe->dev,
++								 aud_clks[i]);
++		else
++			afe_priv->clk[i] = devm_clk_get(afe->dev, aud_clks[i]);
+ 		if (IS_ERR(afe_priv->clk[i])) {
+ 			dev_err(afe->dev, "%s(), devm_clk_get %s fail, ret %ld\n",
+ 				__func__, aud_clks[i],
+@@ -124,6 +153,21 @@ int mt8183_afe_enable_clock(struct mtk_base_afe *afe)
+ 		goto CLK_INFRA_SYS_AUDIO_ERR;
+ 	}
+ 
++	/*
++	 * The infra's audio 26 MHz clock: the MT8183 needs it for the MTKAIF
++	 * only (a DAPM supply of the ADDA). Samsung's MT6768 driver keeps it
++	 * on with the front end; without it, once a codec stream had turned
++	 * it off, the front end ran no DMA and gave I2S no clock
++	 */
++	if (afe_priv->soc->afe_needs_26m) {
++		ret = clk_prepare_enable(afe_priv->clk[CLK_INFRA_AUDIO_26M]);
++		if (ret) {
++			dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++				__func__, aud_clks[CLK_INFRA_AUDIO_26M], ret);
++			goto CLK_INFRA_AUDIO_26M_ERR;
++		}
++	}
++
+ 	ret = clk_prepare_enable(afe_priv->clk[CLK_MUX_AUDIO]);
+ 	if (ret) {
+ 		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
+@@ -206,6 +250,9 @@ int mt8183_afe_enable_clock(struct mtk_base_afe *afe)
+ CLK_MUX_AUDIO_INTBUS_ERR:
+ 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIO]);
+ CLK_MUX_AUDIO_ERR:
++	if (afe_priv->soc->afe_needs_26m)
++		clk_disable_unprepare(afe_priv->clk[CLK_INFRA_AUDIO_26M]);
++CLK_INFRA_AUDIO_26M_ERR:
+ 	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_SYS_AUDIO]);
+ CLK_INFRA_SYS_AUDIO_ERR:
+ 	return ret;
+@@ -222,6 +269,8 @@ int mt8183_afe_disable_clock(struct mtk_base_afe *afe)
+ 	clk_disable_unprepare(afe_priv->clk[CLK_AFE]);
+ 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIOINTBUS]);
+ 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIO]);
++	if (afe_priv->soc->afe_needs_26m)
++		clk_disable_unprepare(afe_priv->clk[CLK_INFRA_AUDIO_26M]);
+ 	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_SYS_AUDIO]);
+ 
+ 	return 0;
+@@ -376,11 +425,105 @@ static int apll2_mux_setting(struct mtk_base_afe *afe, bool enable)
+ 	return ret;
+ }
+ 
++/*
++ * A single audio PLL (the MT6768's) serves both families of rates: it is
++ * set to the family's rate, then drives the APLL1 mux and the engine clock
++ * (the PLL divided by 8) as the MT8183's first PLL does; the engine clock is
++ * gated as 22.5792 or as 24.576 MHz, and the tuner told which.
++ */
++static int mt8183_single_apll_enable(struct mtk_base_afe *afe, int apll)
++{
++	struct mt8183_afe_private *afe_priv = afe->platform_priv;
++	unsigned long rate = mt8183_get_apll_rate(afe, apll);
++	bool is_22m = apll == MT8183_APLL1;
++	int gate = is_22m ? CLK_APLL22M : CLK_APLL24M;
++	int ret;
++
++	if (afe_priv->apll_rate) {
++		dev_err(afe->dev, "%s(), the audio PLL already runs at %lu Hz\n",
++			__func__, afe_priv->apll_rate);
++		return -EBUSY;
++	}
++
++	ret = clk_set_rate(afe_priv->clk[CLK_TOP_APLL1_CK], rate);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_set_rate %s %lu fail %d\n",
++			__func__, aud_clks[CLK_TOP_APLL1_CK], rate, ret);
++		return ret;
++	}
++
++	ret = apll1_mux_setting(afe, true);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(afe_priv->clk[gate]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++			__func__, aud_clks[gate], ret);
++		goto err_gate;
++	}
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_APLL1_TUNER]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++			__func__, aud_clks[CLK_APLL1_TUNER], ret);
++		goto err_tuner;
++	}
++
++	/* the tuner's settings for either rate, as MediaTek's driver has them */
++	regmap_update_bits(afe->regmap, AFE_APLL1_TUNER_CFG, 0x0000fff7,
++			   is_22m ? 0x00000432 : 0x00000434);
++	regmap_update_bits(afe->regmap, AFE_APLL1_TUNER_CFG, 0x1, 0x1);
++
++	if (is_22m)
++		regmap_update_bits(afe->regmap, AFE_HD_ENGEN_ENABLE,
++				   AFE_22M_ON_MASK_SFT, 0x1 << AFE_22M_ON_SFT);
++	else
++		regmap_update_bits(afe->regmap, AFE_HD_ENGEN_ENABLE,
++				   AFE_24M_ON_MASK_SFT, 0x1 << AFE_24M_ON_SFT);
++
++	afe_priv->apll_rate = rate;
++	return 0;
++
++err_tuner:
++	clk_disable_unprepare(afe_priv->clk[gate]);
++err_gate:
++	apll1_mux_setting(afe, false);
++	return ret;
++}
++
++static void mt8183_single_apll_disable(struct mtk_base_afe *afe, int apll)
++{
++	struct mt8183_afe_private *afe_priv = afe->platform_priv;
++	bool is_22m = apll == MT8183_APLL1;
++
++	if (afe_priv->apll_rate != mt8183_get_apll_rate(afe, apll))
++		return;
++
++	if (is_22m)
++		regmap_update_bits(afe->regmap, AFE_HD_ENGEN_ENABLE,
++				   AFE_22M_ON_MASK_SFT, 0x0 << AFE_22M_ON_SFT);
++	else
++		regmap_update_bits(afe->regmap, AFE_HD_ENGEN_ENABLE,
++				   AFE_24M_ON_MASK_SFT, 0x0 << AFE_24M_ON_SFT);
++
++	regmap_update_bits(afe->regmap, AFE_APLL1_TUNER_CFG, 0x1, 0x0);
++
++	clk_disable_unprepare(afe_priv->clk[CLK_APLL1_TUNER]);
++	clk_disable_unprepare(afe_priv->clk[is_22m ? CLK_APLL22M : CLK_APLL24M]);
++
++	apll1_mux_setting(afe, false);
++	afe_priv->apll_rate = 0;
++}
++
+ int mt8183_apll1_enable(struct mtk_base_afe *afe)
+ {
+ 	struct mt8183_afe_private *afe_priv = afe->platform_priv;
+ 	int ret;
+ 
++	if (afe_priv->soc->single_apll)
++		return mt8183_single_apll_enable(afe, MT8183_APLL1);
++
+ 	/* setting for APLL */
+ 	apll1_mux_setting(afe, true);
+ 
+@@ -418,6 +561,11 @@ void mt8183_apll1_disable(struct mtk_base_afe *afe)
+ {
+ 	struct mt8183_afe_private *afe_priv = afe->platform_priv;
+ 
++	if (afe_priv->soc->single_apll) {
++		mt8183_single_apll_disable(afe, MT8183_APLL1);
++		return;
++	}
++
+ 	regmap_update_bits(afe->regmap, AFE_HD_ENGEN_ENABLE,
+ 			   AFE_22M_ON_MASK_SFT,
+ 			   0x0 << AFE_22M_ON_SFT);
+@@ -435,6 +583,9 @@ int mt8183_apll2_enable(struct mtk_base_afe *afe)
+ 	struct mt8183_afe_private *afe_priv = afe->platform_priv;
+ 	int ret;
+ 
++	if (afe_priv->soc->single_apll)
++		return mt8183_single_apll_enable(afe, MT8183_APLL2);
++
+ 	/* setting for APLL */
+ 	apll2_mux_setting(afe, true);
+ 
+@@ -472,6 +623,11 @@ void mt8183_apll2_disable(struct mtk_base_afe *afe)
+ {
+ 	struct mt8183_afe_private *afe_priv = afe->platform_priv;
+ 
++	if (afe_priv->soc->single_apll) {
++		mt8183_single_apll_disable(afe, MT8183_APLL2);
++		return;
++	}
++
+ 	regmap_update_bits(afe->regmap, AFE_HD_ENGEN_ENABLE,
+ 			   AFE_24M_ON_MASK_SFT,
+ 			   0x0 << AFE_24M_ON_SFT);
+@@ -553,6 +709,15 @@ int mt8183_mck_enable(struct mtk_base_afe *afe, int mck_id, int rate)
+ 	if (mck_id == MT8183_I2S5_MCK)
+ 		return 0;
+ 
++	if (afe_priv->soc->single_apll) {
++		apll_clk_id = CLK_TOP_MUX_AUD_1;
++		if (!afe_priv->clk[div_clk_id]) {
++			dev_warn(afe->dev, "%s(), no master clock %d here\n",
++				 __func__, mck_id);
++			return -EOPNOTSUPP;
++		}
++	}
++
+ 	/* select apll */
+ 	if (m_sel_id >= 0) {
+ 		ret = clk_prepare_enable(afe_priv->clk[m_sel_id]);
+@@ -608,6 +773,9 @@ void mt8183_mck_disable(struct mtk_base_afe *afe, int mck_id)
+ 	if (mck_id == MT8183_I2S5_MCK)
+ 		return;
+ 
++	if (!afe_priv->clk[div_clk_id])
++		return;
++
+ 	clk_disable_unprepare(afe_priv->clk[div_clk_id]);
+ 	if (m_sel_id >= 0)
+ 		clk_disable_unprepare(afe_priv->clk[m_sel_id]);
+diff --git a/sound/soc/mediatek/mt8183/mt8183-afe-common.h b/sound/soc/mediatek/mt8183/mt8183-afe-common.h
+index 40ab48c15..a2e7c3f8c 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-afe-common.h
++++ b/sound/soc/mediatek/mt8183/mt8183-afe-common.h
+@@ -74,8 +74,31 @@ enum {
+ 
+ struct clk;
+ 
++/* what one SoC with this front end has, or lacks, of the MT8183's */
++struct mt8183_afe_soc_data {
++	/*
++	 * One audio PLL, set to 180.6336 MHz for the 44.1 kHz family and to
++	 * 196.608 MHz for the 48 kHz one, in place of two: APLL1 and APLL2
++	 * below are then that PLL at either rate, never both at once.
++	 */
++	bool single_apll;
++	bool has_tdm;
++	/* the audio subsystem's reset line of the TOPRGU watchdog */
++	bool has_audiosys_reset;
++	/* the last register, if before the MT8183's */
++	unsigned int max_register;
++	/* the infra's audio 26 MHz clock whenever the front end runs */
++	bool afe_needs_26m;
++};
++
+ struct mt8183_afe_private {
+ 	struct clk **clk;
++	const struct mt8183_afe_soc_data *soc;
++
++	/* single_apll: the rate the PLL was set to, 0 while unused */
++	unsigned long apll_rate;
++
++	struct regmap_config regmap_config;
+ 
+ 	int pm_runtime_bypass_reg_ctl;
+ 
+diff --git a/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c b/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
+index 1c0019ac0..9221c6afb 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
++++ b/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
+@@ -806,12 +806,22 @@ static int mt8183_dai_memif_register(struct mtk_base_afe *afe)
+ 	return 0;
+ }
+ 
++static int mt8183_dai_tdm_register_if_any(struct mtk_base_afe *afe)
++{
++	struct mt8183_afe_private *afe_priv = afe->platform_priv;
++
++	if (!afe_priv->soc->has_tdm)
++		return 0;
++
++	return mt8183_dai_tdm_register(afe);
++}
++
+ typedef int (*dai_register_cb)(struct mtk_base_afe *);
+ static const dai_register_cb dai_register_cbs[] = {
+ 	mt8183_dai_adda_register,
+ 	mt8183_dai_i2s_register,
+ 	mt8183_dai_pcm_register,
+-	mt8183_dai_tdm_register,
++	mt8183_dai_tdm_register_if_any,
+ 	mt8183_dai_hostless_register,
+ 	mt8183_dai_memif_register,
+ };
+@@ -843,6 +853,7 @@ static int mt8183_afe_pcm_dev_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	afe_priv = afe->platform_priv;
++	afe_priv->soc = of_device_get_match_data(dev);
+ 	afe->dev = dev;
+ 
+ 	ret = of_reserved_mem_device_init(dev);
+@@ -873,13 +884,24 @@ static int mt8183_afe_pcm_dev_probe(struct platform_device *pdev)
+ 		ret = PTR_ERR(afe->regmap);
+ 		goto err_pm_disable;
+ 	}
+-	ret = regmap_attach_dev(dev, afe->regmap, &mt8183_afe_regmap_config);
++	/* the MT6768's front end ends before the MT8183's asynchronous SRCs */
++	afe_priv->regmap_config = mt8183_afe_regmap_config;
++	if (afe_priv->soc->max_register) {
++		afe_priv->regmap_config.max_register = afe_priv->soc->max_register;
++		afe_priv->regmap_config.num_reg_defaults_raw =
++			afe_priv->soc->max_register;
++	}
++
++	ret = regmap_attach_dev(dev, afe->regmap, &afe_priv->regmap_config);
+ 	if (ret) {
+ 		dev_warn(dev, "regmap_attach_dev fail, ret %d\n", ret);
+ 		goto err_pm_disable;
+ 	}
+ 
+-	rstc = devm_reset_control_get(dev, "audiosys");
++	if (afe_priv->soc->has_audiosys_reset)
++		rstc = devm_reset_control_get(dev, "audiosys");
++	else
++		rstc = devm_reset_control_get_optional(dev, "audiosys");
+ 	if (IS_ERR(rstc)) {
+ 		ret = PTR_ERR(rstc);
+ 		dev_err(dev, "could not get audiosys reset:%d\n", ret);
+@@ -900,7 +922,7 @@ static int mt8183_afe_pcm_dev_probe(struct platform_device *pdev)
+ 		goto err_pm_disable;
+ 	}
+ 
+-	ret = regmap_reinit_cache(afe->regmap, &mt8183_afe_regmap_config);
++	ret = regmap_reinit_cache(afe->regmap, &afe_priv->regmap_config);
+ 	pm_runtime_put_sync(dev);
+ 	afe_priv->pm_runtime_bypass_reg_ctl = false;
+ 
+@@ -1016,8 +1038,20 @@ static void mt8183_afe_pcm_dev_remove(struct platform_device *pdev)
+ 		mt8183_afe_runtime_suspend(dev);
+ }
+ 
++static const struct mt8183_afe_soc_data mt6768_afe_soc = {
++	.single_apll = true,
++	.max_register = AFE_AUD_PAD_TOP,
++	.afe_needs_26m = true,
++};
++
++static const struct mt8183_afe_soc_data mt8183_afe_soc = {
++	.has_tdm = true,
++	.has_audiosys_reset = true,
++};
++
+ static const struct of_device_id mt8183_afe_pcm_dt_match[] = {
+-	{ .compatible = "mediatek,mt8183-audio", },
++	{ .compatible = "mediatek,mt6768-audio", .data = &mt6768_afe_soc },
++	{ .compatible = "mediatek,mt8183-audio", .data = &mt8183_afe_soc },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, mt8183_afe_pcm_dt_match);
+-- 
+2.53.0
+

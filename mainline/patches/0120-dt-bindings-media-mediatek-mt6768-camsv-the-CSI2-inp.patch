@@ -1,0 +1,101 @@
+From 0d5746ece5f475e9a28487dd4586d6bfc5c51c7d Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 04:00:00 +0000
+Subject: [PATCH 120/131] dt-bindings: media: mediatek,mt6768-camsv: the CSI2
+ input
+
+A second camera link: the node's ports are now a ports node, port 0
+the CSI1 input (SENINF3) as before, port 1 the CSI2 input (SENINF5),
+each a 4-lane D-PHY endpoint.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/mediatek,mt6768-camsv.yaml | 50 +++++++++++++++----
+ 1 file changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml b/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml
+index 769f19496..63e84b876 100644
+--- a/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml
++++ b/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml
+@@ -15,8 +15,9 @@ description:
+   its muxes to a CAMSV engine, whose timing generator, packer and DMA write
+   raw frames to memory without the image signal processor. The camera's
+   DMA goes through SMI larb 3, which the node also describes. A sensor on
+-  the CSI1 port (4 lanes, received by SENINF3) needs the MIPI receivers'
+-  analog block as a fourth register range.
++  the CSI1 port (4 lanes, received by SENINF3) or the CSI2 port (4 lanes,
++  received by SENINF5) needs the MIPI receivers' analog block as a fourth
++  register range.
+ 
+ properties:
+   compatible:
+@@ -70,10 +71,22 @@ properties:
+   power-domains:
+     maxItems: 1
+ 
+-  port:
++  ports:
++    $ref: /schemas/graph.yaml#/properties/ports
++
++    properties:
++      port@0:
++        $ref: '#/$defs/csi-port'
++        description: the CSI1 input, from a 4-lane D-PHY sensor
++
++      port@1:
++        $ref: '#/$defs/csi-port'
++        description: the CSI2 input, from a 4-lane D-PHY sensor
++
++$defs:
++  csi-port:
+     $ref: /schemas/graph.yaml#/$defs/port-base
+-    additionalProperties: false
+-    description: the CSI1 input, from a 4-lane D-PHY sensor
++    unevaluatedProperties: false
+ 
+     properties:
+       endpoint:
+@@ -91,6 +104,9 @@ properties:
+         required:
+           - data-lanes
+ 
++required:
++          - data-lanes
++
+ required:
+   - compatible
+   - reg
+@@ -130,10 +146,26 @@ examples:
+                           "seninf-top", "mipi-c0", "mipi-c1", "camtm";
+             power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+ 
+-            port {
+-                seninf_in: endpoint {
+-                    remote-endpoint = <&front_camera_out>;
+-                    data-lanes = <1 2 3 4>;
++            ports {
++                #address-cells = <1>;
++                #size-cells = <0>;
++
++                port@0 {
++                    reg = <0>;
++
++                    seninf_csi1_in: endpoint {
++                        remote-endpoint = <&front_camera_out>;
++                        data-lanes = <1 2 3 4>;
++                    };
++                };
++
++                port@1 {
++                    reg = <1>;
++
++                    seninf_csi2_in: endpoint {
++                        remote-endpoint = <&rear_camera_out>;
++                        data-lanes = <1 2 3 4>;
++                    };
+                 };
+             };
+         };
+-- 
+2.53.0
+

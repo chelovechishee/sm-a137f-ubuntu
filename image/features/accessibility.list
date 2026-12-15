@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "accessibility" of the release image: one package a13-feature-accessibility of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-accessibility), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# The screen reader and braille, ~20 MB download, ~90 MB on disk: Orca,
+# Speech Dispatcher with the eSpeak NG voice, BRLTTY for braille displays.
+# Ubuntu's minimal desktop recommends all of them: packages-release.txt
+# drops them by name ("-"), with no pin, so this package can bring them
+# back, and the image has a13-desktop in place of ubuntu-desktop-minimal
+# (image/build-rootfs.sh), so that removing this package frees them again.
+# Not here: the braille embossing filter of printing (liblouisutdml-bin):
+# cups-filters recommends it, so it would stay after a removal; printing to
+# a braille embosser is left out of the image. Nothing runs until the
+# screen reader is turned on (Settings, Accessibility) or a braille display
+# is plugged in.
+orca
+speech-dispatcher
+speech-dispatcher-espeak-ng
+brltty
+# Not here, in the base image for everyone: at-spi2-core (packages.txt; the
+# GNOME session and GTK talk to it), the zoom, large text, high contrast
+# and the on-screen keyboard of GNOME Shell, which need none of the above.

@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The Wi-Fi regulatory country again after the time zone changed
+# (a13-wifi-country.path): the country of /etc/default/a13-wifi through
+# a13-wifi-country, or the world domain (00) when the zone has none.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+WIFI_COUNTRY=
+[ -r /etc/default/a13-wifi ] && . /etc/default/a13-wifi
+case $WIFI_COUNTRY in
+[A-Z][A-Z]) exec /usr/sbin/a13-wifi-country ;;
+esac
+echo "a13-wifi-country-tz: no country for this time zone, the world domain"
+iw reg set 00

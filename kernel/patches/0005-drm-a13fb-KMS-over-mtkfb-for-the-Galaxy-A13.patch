@@ -1,0 +1,494 @@
+From 29553dbe87341f3d1fd214d5029c46e27fbc98b3 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 23:53:59 +0000
+Subject: [PATCH] drm: a13fb, KMS over mtkfb for the Galaxy A13
+
+MediaTek's display driver of this kernel is a framebuffer only (mtkfb),
+and Wayland compositors want KMS. a13fb is the smallest KMS device on
+top of it: one CRTC, plane and DSI connector with the panel's mode.
+Dumb buffers are vmalloc'ed and mapped cached, for the CPU draws every
+frame (Mesa's kms_swrast); an update copies the frame into the mtkfb
+buffer not on the panel and pans to it, mtkfb's pan waiting for the
+refresh. The var given to the pan has blue at offset 0, which makes
+mtkfb's layer read BGRA: DRM's XRGB8888. The CRTC off and on is
+fb_blank().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/Kconfig        |   2 +
+ drivers/gpu/drm/Makefile       |   1 +
+ drivers/gpu/drm/a13fb/Kconfig  |   9 +
+ drivers/gpu/drm/a13fb/Makefile |   1 +
+ drivers/gpu/drm/a13fb/a13fb.c  | 414 +++++++++++++++++++++++++++++++++
+ 5 files changed, 427 insertions(+)
+ create mode 100644 drivers/gpu/drm/a13fb/Kconfig
+ create mode 100644 drivers/gpu/drm/a13fb/Makefile
+ create mode 100644 drivers/gpu/drm/a13fb/a13fb.c
+
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 1580ca460..7efca659c 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -338,6 +338,8 @@ source "drivers/gpu/drm/tve200/Kconfig"
+ 
+ source "drivers/gpu/drm/xen/Kconfig"
+ 
++source "drivers/gpu/drm/a13fb/Kconfig"
++
+ # Keep legacy drivers last
+ 
+ menuconfig DRM_LEGACY
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 61f4cbfc1..719d9f96c 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -108,3 +108,4 @@ obj-$(CONFIG_DRM_TINYDRM) += tinydrm/
+ obj-$(CONFIG_DRM_PL111) += pl111/
+ obj-$(CONFIG_DRM_TVE200) += tve200/
+ obj-$(CONFIG_DRM_XEN) += xen/
++obj-$(CONFIG_DRM_A13FB) += a13fb/
+diff --git a/drivers/gpu/drm/a13fb/Kconfig b/drivers/gpu/drm/a13fb/Kconfig
+new file mode 100644
+index 000000000..a9be448e5
+--- /dev/null
++++ b/drivers/gpu/drm/a13fb/Kconfig
+@@ -0,0 +1,9 @@
++config DRM_A13FB
++	bool "KMS over MediaTek's mtkfb (Samsung Galaxy A13)"
++	depends on DRM
++	select DRM_KMS_HELPER
++	help
++	  A DRM/KMS device for Wayland compositors on a kernel whose
++	  MediaTek display driver is only a framebuffer (mtkfb): each
++	  frame is copied into a buffer of mtkfb, which is then panned to.
++	  Rendering is the CPU's (Mesa's kms_swrast with dumb buffers).
+diff --git a/drivers/gpu/drm/a13fb/Makefile b/drivers/gpu/drm/a13fb/Makefile
+new file mode 100644
+index 000000000..a9a4ad9bb
+--- /dev/null
++++ b/drivers/gpu/drm/a13fb/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_DRM_A13FB) += a13fb.o
+diff --git a/drivers/gpu/drm/a13fb/a13fb.c b/drivers/gpu/drm/a13fb/a13fb.c
+new file mode 100644
+index 000000000..7cda10551
+--- /dev/null
++++ b/drivers/gpu/drm/a13fb/a13fb.c
+@@ -0,0 +1,414 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * a13fb: KMS over MediaTek's mtkfb, for the Samsung Galaxy A13 (SM-A137F).
++ *
++ * The display driver of this kernel is a framebuffer only, and Wayland
++ * compositors want KMS. This is the smallest KMS device on top of it: one
++ * CRTC, one plane, one DSI connector with the panel's single mode.
++ *
++ * Buffers are dumb buffers in cached memory (vmalloc), for the CPU draws
++ * every frame (Mesa's kms_swrast: there is no GPU driver here). On each
++ * update the frame is copied into one of mtkfb's own buffers, the one not
++ * on the panel, and mtkfb pans to it: mtkfb points its display layer at
++ * that buffer and waits for the frame to be taken (one refresh, which is
++ * the vblank this device reports). mtkfb takes the layer's format from the
++ * var it is given: with blue at offset 0 it reads BGRA, DRM's XRGB8888,
++ * so the copy is a plain one. The CRTC off and on is fb_blank().
++ *
++ * The panel can also be turned off past this device, on fb0 (the power
++ * key's daemon does, as on a phone). Then it stays off until it is turned
++ * on there again: the compositor turning the CRTC on (after a resume, say)
++ * does not light it, and no frame is panned to it.
++ */
++
++#include <linux/console.h>
++#include <linux/fb.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++
++#include <drm/drmP.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_crtc_helper.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_simple_kms_helper.h>
++
++#define DRIVER_NAME "a13fb"
++
++struct a13fb {
++	struct drm_device *drm;
++	struct drm_simple_display_pipe pipe;
++	struct drm_connector connector;
++	struct drm_display_mode mode;
++	struct fb_info *info;
++	unsigned int nbufs, buf_lines, next;
++	bool blanked;		/* off by this device (the CRTC off) */
++	bool blanking;		/* in a13fb_blank() */
++	bool off_outside;	/* off by someone else, on fb0 */
++	struct notifier_block fb_nb;
++};
++
++struct a13fb_bo {
++	struct drm_gem_object base;
++	void *vaddr;
++};
++
++static struct a13fb_bo *to_bo(struct drm_gem_object *obj)
++{
++	return container_of(obj, struct a13fb_bo, base);
++}
++
++/* GEM: dumb buffers in vmalloc'ed memory, mapped cached */
++
++static void a13fb_gem_free(struct drm_gem_object *obj)
++{
++	struct a13fb_bo *bo = to_bo(obj);
++
++	drm_gem_free_mmap_offset(obj);
++	drm_gem_object_release(obj);
++	vfree(bo->vaddr);
++	kfree(bo);
++}
++
++static int a13fb_dumb_create(struct drm_file *file, struct drm_device *dev,
++			     struct drm_mode_create_dumb *args)
++{
++	struct a13fb_bo *bo;
++	size_t size;
++	int ret;
++
++	if (!args->width || !args->height || !args->bpp)
++		return -EINVAL;
++	args->pitch = ALIGN(args->width * DIV_ROUND_UP(args->bpp, 8), 64);
++	size = PAGE_ALIGN((size_t)args->pitch * args->height);
++	if (!size || size > SZ_64M)
++		return -EINVAL;
++	args->size = size;
++
++	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
++	if (!bo)
++		return -ENOMEM;
++	bo->vaddr = vmalloc_user(size);
++	if (!bo->vaddr) {
++		kfree(bo);
++		return -ENOMEM;
++	}
++	drm_gem_private_object_init(dev, &bo->base, size);
++	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
++	drm_gem_object_put_unlocked(&bo->base);
++	return ret;
++}
++
++static int a13fb_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct drm_gem_object *obj;
++	int ret;
++
++	ret = drm_gem_mmap(filp, vma);
++	if (ret)
++		return ret;
++	obj = vma->vm_private_data;
++	/* drm_gem_mmap() sets up an uncached PFN mapping: ours is RAM */
++	vma->vm_flags &= ~(VM_PFNMAP | VM_IO);
++	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
++	ret = remap_vmalloc_range(vma, to_bo(obj)->vaddr, 0);
++	if (ret)
++		drm_gem_vm_close(vma);
++	return ret;
++}
++
++static const struct vm_operations_struct a13fb_gem_vm_ops = {
++	.open = drm_gem_vm_open,
++	.close = drm_gem_vm_close,
++};
++
++static const struct file_operations a13fb_fops = {
++	.owner = THIS_MODULE,
++	.open = drm_open,
++	.release = drm_release,
++	.unlocked_ioctl = drm_ioctl,
++	.compat_ioctl = drm_compat_ioctl,
++	.poll = drm_poll,
++	.read = drm_read,
++	.llseek = noop_llseek,
++	.mmap = a13fb_mmap,
++};
++
++/* the display: mtkfb */
++
++static void a13fb_blank(struct a13fb *a, int mode)
++{
++	console_lock();
++	lock_fb_info(a->info);
++	a->blanking = true;
++	a->info->flags |= FBINFO_MISC_USEREVENT;
++	fb_blank(a->info, mode);
++	a->info->flags &= ~FBINFO_MISC_USEREVENT;
++	a->blanking = false;
++	unlock_fb_info(a->info);
++	console_unlock();
++	a->blanked = mode != FB_BLANK_UNBLANK;
++}
++
++/* fb0 blanked or unblanked by someone else (FBIOBLANK) */
++static int a13fb_fb_event(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct a13fb *a = container_of(nb, struct a13fb, fb_nb);
++	struct fb_event *ev = data;
++
++	if (action != FB_EVENT_BLANK || ev->info != a->info || a->blanking)
++		return NOTIFY_DONE;
++	a->off_outside = *(int *)ev->data != FB_BLANK_UNBLANK;
++	return NOTIFY_OK;
++}
++
++static void a13fb_show(struct a13fb *a, struct drm_framebuffer *fb)
++{
++	struct fb_info *info = a->info;
++	struct a13fb_bo *bo = to_bo(drm_gem_fb_get_obj(fb, 0));
++	unsigned int w = min_t(unsigned int, fb->width, info->var.xres);
++	unsigned int h = min_t(unsigned int, fb->height, info->var.yres);
++	unsigned int line = a->next * a->buf_lines, y;
++	const u8 *src = (const u8 *)bo->vaddr + fb->offsets[0];
++	u8 __iomem *dst = (u8 __iomem *)info->screen_base +
++			  (size_t)line * info->fix.line_length;
++	struct fb_var_screeninfo var = info->var;
++
++	for (y = 0; y < h; y++)
++		memcpy((void __force *)(dst + (size_t)y * info->fix.line_length),
++		       src + (size_t)y * fb->pitches[0], w * 4);
++
++	/* BGRA in memory: XRGB8888 */
++	var.red.offset = 16;
++	var.green.offset = 8;
++	var.blue.offset = 0;
++	var.transp.offset = 24;
++	var.xoffset = 0;
++	var.yoffset = line;
++	lock_fb_info(info);
++	info->fbops->fb_pan_display(&var, info);
++	unlock_fb_info(info);
++	a->next = (a->next + 1) % a->nbufs;
++}
++
++static void a13fb_event(struct drm_crtc *crtc)
++{
++	struct drm_pending_vblank_event *event = crtc->state->event;
++
++	if (!event)
++		return;
++	crtc->state->event = NULL;
++	spin_lock_irq(&crtc->dev->event_lock);
++	drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
++static void a13fb_enable(struct drm_simple_display_pipe *pipe,
++			 struct drm_crtc_state *crtc_state,
++			 struct drm_plane_state *plane_state)
++{
++	struct a13fb *a = pipe->crtc.dev->dev_private;
++
++	/* the panel first: a pan waits for a refresh, none while it is off */
++	if (a->off_outside) {
++		a->blanked = false;
++		a13fb_event(&pipe->crtc);
++		return;
++	}
++	if (a->blanked)
++		a13fb_blank(a, FB_BLANK_UNBLANK);
++	if (plane_state->fb)
++		a13fb_show(a, plane_state->fb);
++	a13fb_event(&pipe->crtc);
++}
++
++static void a13fb_disable(struct drm_simple_display_pipe *pipe)
++{
++	struct a13fb *a = pipe->crtc.dev->dev_private;
++
++	a13fb_blank(a, FB_BLANK_POWERDOWN);
++	a13fb_event(&pipe->crtc);
++}
++
++static void a13fb_update(struct drm_simple_display_pipe *pipe,
++			 struct drm_plane_state *old_state)
++{
++	struct a13fb *a = pipe->crtc.dev->dev_private;
++	struct drm_plane_state *state = pipe->plane.state;
++
++	if (state->fb && pipe->crtc.state->active && !a->blanked && !a->off_outside)
++		a13fb_show(a, state->fb);
++	a13fb_event(&pipe->crtc);
++}
++
++static const struct drm_simple_display_pipe_funcs a13fb_pipe_funcs = {
++	.enable = a13fb_enable,
++	.disable = a13fb_disable,
++	.update = a13fb_update,
++};
++
++static const u32 a13fb_formats[] = { DRM_FORMAT_XRGB8888 };
++
++/* the panel: one mode */
++
++static int a13fb_get_modes(struct drm_connector *connector)
++{
++	struct a13fb *a = connector->dev->dev_private;
++	struct drm_display_mode *mode = drm_mode_duplicate(connector->dev, &a->mode);
++
++	if (!mode)
++		return 0;
++	mode->type |= DRM_MODE_TYPE_PREFERRED;
++	drm_mode_set_name(mode);
++	drm_mode_probed_add(connector, mode);
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	return 1;
++}
++
++static const struct drm_connector_helper_funcs a13fb_connector_helper_funcs = {
++	.get_modes = a13fb_get_modes,
++};
++
++static const struct drm_connector_funcs a13fb_connector_funcs = {
++	.reset = drm_atomic_helper_connector_reset,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_mode_config_funcs a13fb_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++static struct drm_driver a13fb_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &a13fb_fops,
++	.gem_free_object_unlocked = a13fb_gem_free,
++	.gem_vm_ops = &a13fb_gem_vm_ops,
++	.dumb_create = a13fb_dumb_create,
++	.dumb_map_offset = drm_gem_dumb_map_offset,
++	.name = DRIVER_NAME,
++	.desc = "KMS over mtkfb",
++	.date = "20261125",
++	.major = 1,
++	.minor = 0,
++};
++
++static int a13fb_probe(struct platform_device *pdev)
++{
++	struct fb_info *info = num_registered_fb > 0 ? registered_fb[0] : NULL;
++	struct drm_display_mode *m;
++	struct drm_device *drm;
++	struct a13fb *a;
++	unsigned int w, h;
++	int ret;
++
++	if (!info || !info->fbops->fb_pan_display || info->var.bits_per_pixel != 32)
++		return -EPROBE_DEFER;
++
++	a = devm_kzalloc(&pdev->dev, sizeof(*a), GFP_KERNEL);
++	if (!a)
++		return -ENOMEM;
++	a->info = info;
++	/* mtkfb's buffers lie a 32-line-aligned panel apart */
++	a->buf_lines = ALIGN(info->var.yres, 32);
++	a->nbufs = info->screen_size / ((size_t)a->buf_lines * info->fix.line_length);
++	if (a->nbufs < 1)
++		return -ENODEV;
++	if (a->nbufs > 2)
++		a->nbufs = 2;
++
++	m = &a->mode;
++	m->hdisplay = m->hsync_start = m->hsync_end = m->htotal = info->var.xres;
++	m->vdisplay = m->vsync_start = m->vsync_end = m->vtotal = info->var.yres;
++	m->clock = m->htotal * m->vtotal / 1000 * 60;
++	m->type = DRM_MODE_TYPE_DRIVER;
++	/* a 6.6" panel, unless mtkfb knows better */
++	w = info->var.width;
++	h = info->var.height;
++	m->width_mm = w >= 20 && w <= 200 ? w : 69;
++	m->height_mm = h >= 20 && h <= 300 ? h : 153;
++
++	drm = drm_dev_alloc(&a13fb_driver, &pdev->dev);
++	if (IS_ERR(drm))
++		return PTR_ERR(drm);
++	a->drm = drm;
++	drm->dev_private = a;
++	platform_set_drvdata(pdev, a);
++
++	drm_mode_config_init(drm);
++	drm->mode_config.min_width = drm->mode_config.max_width = info->var.xres;
++	drm->mode_config.min_height = drm->mode_config.max_height = info->var.yres;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &a13fb_mode_config_funcs;
++
++	drm_connector_helper_add(&a->connector, &a13fb_connector_helper_funcs);
++	ret = drm_connector_init(drm, &a->connector, &a13fb_connector_funcs,
++				 DRM_MODE_CONNECTOR_DSI);
++	if (ret)
++		goto err;
++	ret = drm_simple_display_pipe_init(drm, &a->pipe, &a13fb_pipe_funcs,
++					   a13fb_formats, ARRAY_SIZE(a13fb_formats),
++					   NULL, &a->connector);
++	if (ret)
++		goto err;
++	drm_mode_config_reset(drm);
++
++	ret = drm_dev_register(drm, 0);
++	if (ret)
++		goto err;
++	a->fb_nb.notifier_call = a13fb_fb_event;
++	fb_register_client(&a->fb_nb);
++	DRM_INFO("a13fb: %ux%u over fb%d, %u buffers\n", info->var.xres,
++		 info->var.yres, info->node, a->nbufs);
++	return 0;
++err:
++	drm_mode_config_cleanup(drm);
++	drm_dev_put(drm);
++	return ret;
++}
++
++static int a13fb_remove(struct platform_device *pdev)
++{
++	struct a13fb *a = platform_get_drvdata(pdev);
++
++	fb_unregister_client(&a->fb_nb);
++	drm_dev_unregister(a->drm);
++	drm_atomic_helper_shutdown(a->drm);
++	drm_mode_config_cleanup(a->drm);
++	drm_dev_put(a->drm);
++	return 0;
++}
++
++static struct platform_driver a13fb_platform_driver = {
++	.probe = a13fb_probe,
++	.remove = a13fb_remove,
++	.driver = { .name = DRIVER_NAME },
++};
++
++static int __init a13fb_init(void)
++{
++	struct platform_device *pdev;
++	int ret = platform_driver_register(&a13fb_platform_driver);
++
++	if (ret)
++		return ret;
++	pdev = platform_device_register_simple(DRIVER_NAME, -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		platform_driver_unregister(&a13fb_platform_driver);
++		return PTR_ERR(pdev);
++	}
++	return 0;
++}
++/* after mtkfb (a device_initcall); a deferred probe waits for it */
++late_initcall(a13fb_init);
++
++MODULE_DESCRIPTION("KMS over MediaTek's mtkfb");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

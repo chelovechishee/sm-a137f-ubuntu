@@ -1,0 +1,58 @@
+From 5b72a8724c5123832ab8ea92c11abe6d3af3a28d Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 09 Dec 2026 18:51:25 +0000
+Subject: [PATCH 157/174] iio: accel: st_accel: at most four events a second
+ while it moves
+
+With the events on a level interrupt, the latched wake-up function
+comes back at every sample while the device moves: about 90
+interrupts a second were counted on the phone in a pocket. The
+threaded handler now pauses 250 ms before it returns, while
+IRQF_ONESHOT keeps the line masked; what latched meanwhile comes
+right after.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/accel/st_accel_core.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/iio/accel/st_accel_core.c b/drivers/iio/accel/st_accel_core.c
+index b5a6e7d7d..381f39bea 100644
+--- a/drivers/iio/accel/st_accel_core.c
++++ b/drivers/iio/accel/st_accel_core.c
+@@ -14,6 +14,7 @@
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
+ #include <linux/interrupt.h>
++#include <linux/delay.h>
+ #include <linux/irq.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/property.h>
+@@ -1706,6 +1707,8 @@ static void st_accel_push_wake(struct iio_dev *indio_dev, unsigned int wake,
+ 						  IIO_EV_DIR_EITHER), ts);
+ }
+ 
++#define ST_ACCEL_EV_HOLDOFF_MS	250
++
+ static irqreturn_t st_accel_event_thread(int irq, void *private)
+ {
+ 	struct iio_dev *indio_dev = private;
+@@ -1739,6 +1742,15 @@ static irqreturn_t st_accel_event_thread(int irq, void *private)
+ 	/* a sleep about to start gives way to the event's reader */
+ 	pm_wakeup_event(indio_dev->dev.parent, 0);
+ 
++	/*
++	 * While the device moves, the wake-up function latches again at
++	 * every sample, and a level interrupt would come at the output
++	 * rate. IRQF_ONESHOT keeps the line masked until this returns:
++	 * a pause here caps the events at a few a second; what latches
++	 * meanwhile comes right after it.
++	 */
++	msleep(ST_ACCEL_EV_HOLDOFF_MS);
++
+ 	return IRQ_HANDLED;
+ }
+ 
+-- 
+2.53.0
+

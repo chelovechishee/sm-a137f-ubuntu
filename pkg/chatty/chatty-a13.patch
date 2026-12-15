@@ -1,0 +1,1100 @@
+Description: Chatty for the SM-A137F: readable dates, a placeholder, «25 минут»,
+ deleting a message or a whole chat
+ - Timestamps older than a week: "18 Nov" (ru «18 ноя»), with the year only
+   for another year, instead of ISO "2026-11-18" (today stays the time,
+   the last week the weekday).
+ - The empty content pane says «Выберите разговор» (it was blank).
+ - ru (pkg/chatty/po-a13/ru.po): the space in «%<PRIi64> минут назад» (shown as «25минут назад»).
+ - One message (SMS/MMS chats): «Удалить» in the message's long-press menu
+   (next to «Копировать текст»; every message gets the menu now, an MMS
+   without text too), a confirmation, then the message goes from the
+   history db (chatty_history_delete_message_async(); a thread's
+   last_read_id that points at it moves to the previous message) and from
+   the view. A message still being sent cannot be deleted. Stored SMS have
+   no ModemManager object left (Chatty deletes them from the modem when it
+   stores them); a sent SMS still waiting for its delivery report is
+   dropped from the pending table, so the report does not store it again.
+ - Deleting really deletes: the schema's ON DELETE CASCADE never runs
+   (chatty_history_open() sets "PRAGMA foreign_keys = ON" inside a
+   transaction, where SQLite ignores it), so upstream's chat delete left
+   every message of the chat in the db. The rows that hang on a message
+   (mm_messages, message_files) or a thread (messages, thread_members) are
+   deleted explicitly, and a chat delete also sweeps the messages left by
+   chats deleted before.
+ - A whole chat: a long press (or a right click) on a chat in the list
+   offers «Удалить чат», with the same confirmation as the chat menu's
+   «Удалить чат» (win.delete-chat), which now takes any chat of the list.
+ - The chat menu (⋮) stayed disabled when the chat shown last was opened
+   again from the list (back, then the same row): its actions are enabled
+   on that path too.
+ - ru (pkg/chatty/po-a13/ru.po): «Удалить чат с «%s»?», «Вся переписка будет удалена.»,
+   «Удалить», «Удалить сообщение?», «Сообщение будет удалено из переписки
+   на этом телефоне.»
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-11-30
+
+diff -ruN chatty.orig/src/chatty-chat-list.c chatty/src/chatty-chat-list.c
+--- a/src/chatty-chat-list.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-chat-list.c	2026-11-30 15:50:58.376328856 +0000
+@@ -56,12 +56,17 @@
+   GtkSelectionMode   mode;
+ 
+   gboolean           show_archived;
++
++  /* a13: long press on a chat: «Удалить чат» */
++  GtkWidget         *row_menu;
++  ChattyChat        *menu_chat;
+ };
+ 
+ G_DEFINE_TYPE (ChattyChatList, chatty_chat_list, GTK_TYPE_BOX)
+ 
+ enum {
+   SELECTION_CHANGED,
++  DELETE_CHAT,
+   N_SIGNALS
+ };
+ 
+@@ -272,6 +277,76 @@
+ }
+ 
+ static void
++chat_list_show_row_menu (ChattyChatList *self,
++                         GtkGesture     *gesture,
++                         double          x,
++                         double          y)
++{
++  GtkListBoxRow *row;
++  ChattyItem *item;
++  graphene_point_t point;
++
++  g_assert (CHATTY_IS_CHAT_LIST (self));
++
++  row = gtk_list_box_get_row_at_y (GTK_LIST_BOX (self->chats_listbox), (int)y);
++  if (!row || !CHATTY_IS_LIST_ROW (row))
++    return;
++
++  item = chatty_list_row_get_item (CHATTY_LIST_ROW (row));
++  /* the same chats the chat menu's «Удалить чат» is for, SMS/MMS here */
++  if (!CHATTY_IS_MM_CHAT (item))
++    return;
++
++  /* the press does not also open the chat */
++  gtk_gesture_set_state (gesture, GTK_EVENT_SEQUENCE_CLAIMED);
++
++  g_set_object (&self->menu_chat, CHATTY_CHAT (item));
++
++  if (!gtk_widget_compute_point (self->chats_listbox, GTK_WIDGET (self),
++                                 &GRAPHENE_POINT_INIT ((float)x, (float)y), &point))
++    point = GRAPHENE_POINT_INIT ((float)x, (float)y);
++
++  gtk_popover_set_pointing_to (GTK_POPOVER (self->row_menu),
++                               &(GdkRectangle) { (int)point.x, (int)point.y, 1, 1 });
++  gtk_popover_popup (GTK_POPOVER (self->row_menu));
++}
++
++static void
++chat_list_long_pressed_cb (GtkGestureLongPress *gesture,
++                           double               x,
++                           double               y,
++                           ChattyChatList      *self)
++{
++  chat_list_show_row_menu (self, GTK_GESTURE (gesture), x, y);
++}
++
++static void
++chat_list_secondary_click_cb (GtkGestureClick *gesture,
++                              int              n_press,
++                              double           x,
++                              double           y,
++                              ChattyChatList  *self)
++{
++  if (n_press == 1)
++    chat_list_show_row_menu (self, GTK_GESTURE (gesture), x, y);
++}
++
++static void
++chat_list_delete_chat_action (GtkWidget  *widget,
++                              const char *action_name,
++                              GVariant   *param)
++{
++  ChattyChatList *self = CHATTY_CHAT_LIST (widget);
++  g_autoptr(ChattyChat) chat = NULL;
++
++  g_assert (CHATTY_IS_CHAT_LIST (self));
++
++  chat = g_steal_pointer (&self->menu_chat);
++  if (chat)
++    g_signal_emit (self, signals[DELETE_CHAT], 0, chat);
++}
++
++static void
+ chatty_chat_list_map (GtkWidget *widget)
+ {
+   ChattyChatList *self = (ChattyChatList *)widget;
+@@ -296,6 +371,17 @@
+ }
+ 
+ static void
++chatty_chat_list_dispose (GObject *object)
++{
++  ChattyChatList *self = (ChattyChatList *)object;
++
++  g_clear_pointer (&self->row_menu, gtk_widget_unparent);
++  g_clear_object (&self->menu_chat);
++
++  G_OBJECT_CLASS (chatty_chat_list_parent_class)->dispose (object);
++}
++
++static void
+ chatty_chat_list_finalize (GObject *object)
+ {
+   ChattyChatList *self = (ChattyChatList *)object;
+@@ -314,6 +400,7 @@
+   GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+   GObjectClass *object_class = G_OBJECT_CLASS (klass);
+ 
++  object_class->dispose = chatty_chat_list_dispose;
+   object_class->finalize = chatty_chat_list_finalize;
+ 
+   widget_class->map = chatty_chat_list_map;
+@@ -325,6 +412,24 @@
+                   0, NULL, NULL, NULL,
+                   G_TYPE_NONE, 0, NULL);
+ 
++  /**
++   * ChattyChatList::delete-chat:
++   * @self: a #ChattyChatList
++   * @chat: the #ChattyChat
++   *
++   * a13: the user picked «Удалить чат» after a long press on @chat
++   * (no confirmation yet).
++   */
++  signals [DELETE_CHAT] =
++    g_signal_new ("delete-chat",
++                  G_TYPE_FROM_CLASS (klass),
++                  G_SIGNAL_RUN_LAST,
++                  0, NULL, NULL, NULL,
++                  G_TYPE_NONE, 1, CHATTY_TYPE_CHAT);
++
++  gtk_widget_class_install_action (widget_class, "chat-list.delete-chat", NULL,
++                                   chat_list_delete_chat_action);
++
+   gtk_widget_class_set_template_from_resource (widget_class,
+                                                "/sm/puri/Chatty/"
+                                                "ui/chatty-chat-list.ui");
+@@ -346,6 +451,24 @@
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
+   gtk_widget_add_css_class (GTK_WIDGET (self->chats_listbox), "navigation-sidebar");
++
++  {
++    g_autoptr(GMenu) menu = g_menu_new ();
++    GtkGesture *gesture;
++
++    g_menu_append (menu, _("_Delete Chat"), "chat-list.delete-chat");
++    self->row_menu = gtk_popover_menu_new_from_model (G_MENU_MODEL (menu));
++    gtk_widget_set_parent (self->row_menu, GTK_WIDGET (self));
++
++    gesture = gtk_gesture_long_press_new ();
++    g_signal_connect (gesture, "pressed", G_CALLBACK (chat_list_long_pressed_cb), self);
++    gtk_widget_add_controller (self->chats_listbox, GTK_EVENT_CONTROLLER (gesture));
++
++    gesture = gtk_gesture_click_new ();
++    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), GDK_BUTTON_SECONDARY);
++    g_signal_connect (gesture, "pressed", G_CALLBACK (chat_list_secondary_click_cb), self);
++    gtk_widget_add_controller (self->chats_listbox, GTK_EVENT_CONTROLLER (gesture));
++  }
+   self->protocol_filter = CHATTY_PROTOCOL_ANY;
+   g_set_weak_pointer (&self->manager, chatty_manager_get_default ());
+   self->selected_items = g_ptr_array_new_full (1, g_object_unref);
+diff -ruN chatty.orig/src/chatty-chat-page.c chatty/src/chatty-chat-page.c
+--- a/src/chatty-chat-page.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-chat-page.c	2026-11-30 15:50:16.758449242 +0000
+@@ -20,6 +20,8 @@
+ #include "chatty-message-row.h"
+ #include "chatty-message-bar.h"
+ #include "chatty-chat-page.h"
++#include "chatty-history.h"
++#include "chatty-manager.h"
+ 
+ struct _ChattyChatPage
+ {
+@@ -250,6 +252,87 @@
+     chatty_chat_load_past_messages (self->chat, -1);
+ }
+ 
++/* a13: delete one message, after a confirmation */
++static void
++chat_page_message_deleted_cb (GObject      *object,
++                              GAsyncResult *result,
++                              gpointer      user_data)
++{
++  g_autoptr(ChattyChat) chat = user_data;
++  g_autoptr(GError) error = NULL;
++  ChattyMessage *message;
++  int deleted;
++
++  message = g_object_get_data (G_OBJECT (result), "message");
++  deleted = chatty_history_delete_message_finish (CHATTY_HISTORY (object), result, &error);
++
++  if (deleted < 0) {
++    g_warning ("Error deleting message: %s", error ? error->message : "unknown");
++    return;
++  }
++
++  g_debug ("Deleted message %s, %d row(s)", chatty_message_get_uid (message), deleted);
++
++  if (CHATTY_IS_MM_CHAT (chat))
++    chatty_mm_chat_remove_message (CHATTY_MM_CHAT (chat), message);
++}
++
++static void
++chat_page_delete_response_cb (AdwAlertDialog *dialog,
++                              const char     *response,
++                              ChattyChatPage *self)
++{
++  ChattyMessage *message;
++  ChattyChat *chat;
++
++  g_assert (CHATTY_IS_CHAT_PAGE (self));
++
++  if (g_strcmp0 (response, "delete") != 0)
++    return;
++
++  chat = g_object_get_data (G_OBJECT (dialog), "chat");
++  message = g_object_get_data (G_OBJECT (dialog), "message");
++
++  chatty_history_delete_message_async (chatty_manager_get_history (chatty_manager_get_default ()),
++                                       chat, message,
++                                       chat_page_message_deleted_cb,
++                                       g_object_ref (chat));
++}
++
++static void
++chat_page_delete_requested_cb (ChattyChatPage   *self,
++                               ChattyMessage    *message,
++                               ChattyMessageRow *row)
++{
++  AdwDialog *dialog;
++
++  g_assert (CHATTY_IS_CHAT_PAGE (self));
++  g_assert (CHATTY_IS_MESSAGE (message));
++
++  if (!self->chat)
++    return;
++
++  dialog = adw_alert_dialog_new (_("Delete Message?"),
++                                 _("The message is deleted from the conversation history on this device."));
++  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
++                                  "cancel", _("_Cancel"),
++                                  "delete", _("Delete"),
++                                  NULL);
++  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "delete",
++                                            ADW_RESPONSE_DESTRUCTIVE);
++  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "cancel");
++  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
++
++  g_object_set_data_full (G_OBJECT (dialog), "chat",
++                          g_object_ref (self->chat), g_object_unref);
++  g_object_set_data_full (G_OBJECT (dialog), "message",
++                          g_object_ref (message), g_object_unref);
++  g_signal_connect_object (dialog, "response",
++                           G_CALLBACK (chat_page_delete_response_cb), self, 0);
++
++  adw_dialog_present (dialog, GTK_WIDGET (self));
++}
++
+ static GtkWidget *
+ chat_page_message_row_new (ChattyMessage  *message,
+                            ChattyChatPage *self)
+@@ -265,6 +348,14 @@
+   chatty_message_row_set_alias (CHATTY_MESSAGE_ROW (row),
+                                 chatty_message_get_user_alias (message));
+ 
++  /* a13: SMS/MMS chats only (the phone has no other accounts) */
++  if (CHATTY_IS_MM_CHAT (self->chat)) {
++    chatty_message_row_set_deletable (CHATTY_MESSAGE_ROW (row), TRUE);
++    g_signal_connect_object (row, "delete-requested",
++                             G_CALLBACK (chat_page_delete_requested_cb), self,
++                             G_CONNECT_SWAPPED);
++  }
++
+   return GTK_WIDGET (row);
+ }
+ 
+diff -ruN chatty.orig/src/chatty-clock.c chatty/src/chatty-clock.c
+--- a/src/chatty-clock.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-clock.c	2026-11-30 12:18:20.413780443 +0000
+@@ -71,6 +71,7 @@
+ {
+   GTimeSpan time_span;
+   gint day, day_now;
++  gboolean same_year;
+ 
+   g_assert (CHATTY_IS_CLOCK (self));
+   g_assert (now);
+@@ -162,27 +163,16 @@
+   }
+ 
+  end:
+-  /* TRANSLATORS: Timestamp from more than 7 days ago or future date
+-   * (eg: when the system time is wrong), e.g. “2022-01-01”.
+-   * See https://docs.gtk.org/glib/method.DateTime.format.html
+-   * Note, that this is a regular colon to ensure times are not
+-   * reversed in RTL locales, see https://gitlab.gnome.org/Teams/Websites/developer.gnome.org-hig/-/issues/127
+-   */
++  /* a13: older dates (and future ones, when the clock was wrong) as people
++   * write them, "18 Nov" (ru: «18 ноя»), with the year only when it is not
++   * the current one; the detailed form adds the time. No ISO dates. */
++  same_year = g_date_time_get_year (time) == g_date_time_get_year (now);
+   if (detailed && clock_format == G_DESKTOP_CLOCK_FORMAT_24H)
+-    /* TRANSLATORS:
+-   * Note, that this is a regular colon to ensure times are not
+-   * reversed in RTL locales, see https://gitlab.gnome.org/Teams/Websites/developer.gnome.org-hig/-/issues/127
+-     */
+-    return g_date_time_format (time, _("%Y-%m-%d %H:%M"));
+-  else if (detailed) {
+-  /* TRANSLATORS: Timestamp with 12 hour time, e.g. “Today 06∶42 PM”.
+-   * See https://docs.gtk.org/glib/method.DateTime.format.html
+-   * Note, that this is a regular colon to ensure times are not
+-   * reversed in RTL locales, see https://gitlab.gnome.org/Teams/Websites/developer.gnome.org-hig/-/issues/127
+-   */
+-    return g_date_time_format (time, _("%Y-%m-%d %I:%M %p"));
+-  }
+-  return g_date_time_format (time, _("%Y-%m-%d"));
++    return g_date_time_format (time, same_year ? "%-d %b %H:%M" : "%-d %b %Y %H:%M");
++  else if (detailed)
++    return g_date_time_format (time, same_year ? "%-d %b %I:%M %p" : "%-d %b %Y %I:%M %p");
++
++  return g_date_time_format (time, same_year ? "%-d %b" : "%-d %b %Y");
+ }
+ 
+ static void
+diff -ruN chatty.orig/src/chatty-history.c chatty/src/chatty-history.c
+--- a/src/chatty-history.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-history.c	2026-11-30 15:56:11.405525871 +0000
+@@ -2835,13 +2835,89 @@
+   g_task_return_boolean (task, TRUE);
+ }
+ 
++/*
++ * a13: deleting messages and chats.
++ *
++ * The schema's ON DELETE CASCADE never runs: chatty_history_open() turns
++ * "PRAGMA foreign_keys = ON" inside a transaction, where SQLite ignores
++ * it.  So the rows that hang on a message (mm_messages, message_files)
++ * and on a thread (its messages, thread_members) are deleted here
++ * explicitly, or a deleted text would stay in the file.
++ *
++ * ?1 thread type, ?2 thread name, ?3 account username, ?4 message uid.
++ */
++#define A13_THREAD_IDS                                                  \
++  "SELECT threads.id FROM threads "                                     \
++  "INNER JOIN accounts ON accounts.id=threads.account_id "              \
++  "INNER JOIN users ON users.id=accounts.user_id "                      \
++  "WHERE threads.type=?1 AND threads.name=?2 AND users.username=?3"
++#define A13_MESSAGE_IDS                                                 \
++  "SELECT messages.id FROM messages WHERE messages.uid=?4 "             \
++  "AND messages.thread_id IN (" A13_THREAD_IDS ")"
++#define A13_THREAD_MESSAGE_IDS                                          \
++  "SELECT messages.id FROM messages WHERE messages.thread_id IN (" A13_THREAD_IDS ")"
++/* messages of threads deleted before (by upstream's delete) */
++#define A13_ORPHAN_MESSAGE_IDS                                          \
++  "SELECT messages.id FROM messages "                                   \
++  "WHERE messages.thread_id NOT IN (SELECT threads.id FROM threads)"
++
++static int
++a13_history_exec (ChattyHistory *self,
++                  const char    *sql,
++                  ChattyChat    *chat,
++                  const char    *uid,
++                  int           *changes)
++{
++  sqlite3_stmt *stmt = NULL;
++  int status;
++
++  status = sqlite3_prepare_v2 (self->db, sql, -1, &stmt, NULL);
++  if (status != SQLITE_OK) {
++    sqlite3_finalize (stmt);
++    return status;
++  }
++
++  if (sqlite3_bind_parameter_count (stmt) >= 3) {
++    history_bind_int (stmt, 1, chatty_chat_is_im (chat) ? THREAD_DIRECT_CHAT : THREAD_GROUP_CHAT,
++                      "binding when deleting");
++    history_bind_text (stmt, 2, chatty_chat_get_chat_name (chat), "binding when deleting");
++    history_bind_text (stmt, 3, chatty_item_get_username (CHATTY_ITEM (chat)), "binding when deleting");
++  }
++  if (uid && sqlite3_bind_parameter_count (stmt) >= 4)
++    history_bind_text (stmt, 4, uid, "binding when deleting");
++
++  status = sqlite3_step (stmt);
++  if (changes)
++    *changes = sqlite3_changes (self->db);
++  sqlite3_finalize (stmt);
++
++  return status;
++}
++
++static gboolean
++a13_history_exec_all (ChattyHistory      *self,
++                      const char * const *sqls,
++                      ChattyChat         *chat,
++                      const char         *uid,
++                      int                *last_changes,
++                      int                *status)
++{
++  for (guint i = 0; sqls[i]; i++) {
++    *status = a13_history_exec (self, sqls[i], chat, uid,
++                                sqls[i + 1] ? NULL : last_changes);
++    if (*status != SQLITE_DONE)
++      return FALSE;
++  }
++
++  return TRUE;
++}
++
+ static void
+ history_delete_chat (ChattyHistory *self,
+                      GTask         *task)
+ {
+   ChattyChat *chat;
+-  sqlite3_stmt *stmt;
+-  const char *account, *chat_name;
++  const char *chat_name;
+   int status;
+ 
+   g_assert (CHATTY_IS_HISTORY (self));
+@@ -2867,33 +2943,102 @@
+     return;
+   }
+ 
+-  account = chatty_item_get_username (CHATTY_ITEM (chat));
++  {
++    /* a13: the rows that hang on the thread first (see a13_history_exec),
++     * then the thread; also the leftovers of chats deleted before */
++    static const char * const sqls[] = {
++      "DELETE FROM mm_messages WHERE message_id IN (" A13_THREAD_MESSAGE_IDS ");",
++      "DELETE FROM message_files WHERE message_id IN (" A13_THREAD_MESSAGE_IDS ");",
++      "UPDATE threads SET last_read_id=NULL WHERE id IN (" A13_THREAD_IDS ");",
++      "DELETE FROM messages WHERE thread_id IN (" A13_THREAD_IDS ");",
++      "DELETE FROM thread_members WHERE thread_id IN (" A13_THREAD_IDS ");",
++      "DELETE FROM threads WHERE id IN (" A13_THREAD_IDS ");",
++      "DELETE FROM mm_messages WHERE message_id IN (" A13_ORPHAN_MESSAGE_IDS ");",
++      "DELETE FROM message_files WHERE message_id IN (" A13_ORPHAN_MESSAGE_IDS ");",
++      "DELETE FROM messages WHERE id IN (" A13_ORPHAN_MESSAGE_IDS ");",
++      "DELETE FROM thread_members WHERE thread_id NOT IN (SELECT threads.id FROM threads);",
++      NULL
++    };
++
++    status = SQLITE_OK;
++    sqlite3_exec (self->db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
++
++    if (a13_history_exec_all (self, sqls, chat, NULL, NULL, &status)) {
++      sqlite3_exec (self->db, "END TRANSACTION;", NULL, NULL, NULL);
++      g_task_return_boolean (task, TRUE);
++    } else {
++      g_autofree char *desc = g_strdup (sqlite3_errmsg (self->db));
++
++      sqlite3_exec (self->db, "ROLLBACK;", NULL, NULL, NULL);
++      g_task_return_new_error (task,
++                               G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Failed to delete chat. errno: %d, desc: %s",
++                               status, desc);
++    }
++  }
++}
+ 
+-  status = sqlite3_prepare_v2 (self->db,
+-                               "DELETE FROM threads "
+-                               "WHERE threads.type=? AND threads.name=? "
+-                               "AND threads.account_id IN ("
+-                               "SELECT accounts.id FROM accounts "
+-                               "INNER JOIN users "
+-                               "ON accounts.id=threads.account_id "
+-                               "AND users.id=accounts.user_id AND users.username=?);",
+-                               -1, &stmt, NULL);
++/* a13: delete one message (by its uid) of @chat */
++static void
++history_delete_message (ChattyHistory *self,
++                        GTask         *task)
++{
++  static const char * const sqls[] = {
++    /* a thread's last read message moves to the one before */
++    "UPDATE threads SET last_read_id="
++    "(SELECT MAX(m.id) FROM messages AS m "
++    "WHERE m.thread_id=threads.id AND m.id<threads.last_read_id) "
++    "WHERE threads.last_read_id IN (" A13_MESSAGE_IDS ");",
++    "DELETE FROM mm_messages WHERE message_id IN (" A13_MESSAGE_IDS ");",
++    "DELETE FROM message_files WHERE message_id IN (" A13_MESSAGE_IDS ");",
++    "DELETE FROM messages WHERE id IN (" A13_MESSAGE_IDS ");",
++    NULL
++  };
++  ChattyChat *chat;
++  ChattyMessage *message;
++  const char *chat_name, *uid;
++  int status = SQLITE_OK, changes = 0;
+ 
+-  history_bind_int (stmt, 1, chatty_chat_is_im (chat) ? THREAD_DIRECT_CHAT : THREAD_GROUP_CHAT,
+-                    "binding when deleting thread");
+-  history_bind_text (stmt, 2, chat_name, "binding when deleting thread");
+-  history_bind_text (stmt, 3, account, "binding when deleting thread");
++  g_assert (CHATTY_IS_HISTORY (self));
++  g_assert (G_IS_TASK (task));
++  g_assert (g_thread_self () == self->worker_thread);
+ 
+-  status = sqlite3_step (stmt);
+-  sqlite3_finalize (stmt);
++  if (!self->db) {
++    g_task_return_new_error (task,
++                             G_IO_ERROR, G_IO_ERROR_FAILED,
++                             "Database not opened");
++    return;
++  }
+ 
+-  if (status == SQLITE_DONE)
+-    g_task_return_boolean (task, TRUE);
+-  else
++  chat = g_object_get_data (G_OBJECT (task), "chat");
++  message = g_object_get_data (G_OBJECT (task), "message");
++  g_assert (CHATTY_IS_CHAT (chat));
++  g_assert (CHATTY_IS_MESSAGE (message));
++
++  chat_name = chatty_chat_get_chat_name (chat);
++  uid = chatty_message_get_uid (message);
++
++  if (!chat_name || !*chat_name || !uid || !*uid) {
+     g_task_return_new_error (task,
+                              G_IO_ERROR, G_IO_ERROR_FAILED,
+-                             "Failed to delete chat. errno: %d, desc: %s",
+-                             status, sqlite3_errmsg (self->db));
++                             "Error: chat name or message uid is empty");
++    return;
++  }
++
++  sqlite3_exec (self->db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
++
++  if (a13_history_exec_all (self, sqls, chat, uid, &changes, &status)) {
++    sqlite3_exec (self->db, "END TRANSACTION;", NULL, NULL, NULL);
++    g_task_return_int (task, changes);
++  } else {
++    g_autofree char *desc = g_strdup (sqlite3_errmsg (self->db));
++
++    sqlite3_exec (self->db, "ROLLBACK;", NULL, NULL, NULL);
++    g_task_return_new_error (task,
++                             G_IO_ERROR, G_IO_ERROR_FAILED,
++                             "Failed to delete message. errno: %d, desc: %s",
++                             status, desc);
++  }
+ }
+ 
+ static void
+@@ -3686,6 +3831,60 @@
+   return g_task_propagate_boolean (G_TASK (result), error);
+ }
+ 
++/**
++ * chatty_history_delete_message_async:
++ * @self: a #ChattyHistory
++ * @chat: the #ChattyChat @message belongs to
++ * @message: the #ChattyMessage to delete
++ * @callback: a #GAsyncReadyCallback, or %NULL
++ * @user_data: closure data for @callback
++ *
++ * a13: delete @message of @chat from the database.  Finish with
++ * chatty_history_delete_message_finish().
++ */
++void
++chatty_history_delete_message_async (ChattyHistory       *self,
++                                     ChattyChat          *chat,
++                                     ChattyMessage       *message,
++                                     GAsyncReadyCallback  callback,
++                                     gpointer             user_data)
++{
++  g_autoptr (GTask) task = NULL;
++
++  g_return_if_fail (CHATTY_IS_HISTORY (self));
++  g_return_if_fail (CHATTY_IS_CHAT (chat));
++  g_return_if_fail (CHATTY_IS_MESSAGE (message));
++
++  task = g_task_new (self, NULL, callback, user_data);
++  g_task_set_source_tag (task, chatty_history_delete_message_async);
++  g_task_set_task_data (task, history_delete_message, NULL);
++  g_object_set_data_full (G_OBJECT (task), "chat", g_object_ref (chat), g_object_unref);
++  g_object_set_data_full (G_OBJECT (task), "message", g_object_ref (message), g_object_unref);
++
++  g_async_queue_push (self->queue, g_steal_pointer (&task));
++}
++
++/**
++ * chatty_history_delete_message_finish:
++ * @self: a #ChattyHistory
++ * @result: a #GAsyncResult provided to callback
++ * @error: a location for a #GError or %NULL
++ *
++ * Returns: the number of rows deleted (0 when the message was not
++ * stored), or -1 with @error set.
++ */
++int
++chatty_history_delete_message_finish (ChattyHistory  *self,
++                                      GAsyncResult   *result,
++                                      GError        **error)
++{
++  g_return_val_if_fail (CHATTY_IS_HISTORY (self), -1);
++  g_return_val_if_fail (G_IS_TASK (result), -1);
++  g_return_val_if_fail (!error || !*error, -1);
++
++  return g_task_propagate_int (G_TASK (result), error);
++}
++
+ void
+ chatty_history_load_account_async (ChattyHistory       *self,
+                                    ChattyAccount       *account,
+diff -ruN chatty.orig/src/chatty-history.h chatty/src/chatty-history.h
+--- a/src/chatty-history.h	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-history.h	2026-11-30 15:49:05.096307626 +0000
+@@ -79,6 +79,14 @@
+ gboolean       chatty_history_delete_chat_finish  (ChattyHistory        *self,
+                                                    GAsyncResult         *result,
+                                                    GError              **error);
++void           chatty_history_delete_message_async (ChattyHistory      *self,
++                                                   ChattyChat          *chat,
++                                                   ChattyMessage       *message,
++                                                   GAsyncReadyCallback  callback,
++                                                   gpointer             user_data);
++int            chatty_history_delete_message_finish (ChattyHistory     *self,
++                                                   GAsyncResult         *result,
++                                                   GError              **error);
+ void           chatty_history_load_account_async  (ChattyHistory       *self,
+                                                    ChattyAccount       *account,
+                                                    GAsyncReadyCallback  callback,
+diff -ruN chatty.orig/src/chatty-message-row.c chatty/src/chatty-message-row.c
+--- a/src/chatty-message-row.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-message-row.c	2026-11-30 15:49:57.872476473 +0000
+@@ -44,6 +44,8 @@
+   GtkWidget  *content;
+ 
+   GtkWidget  *popover;
++  GtkWidget  *copy_button;
++  GtkWidget  *delete_button;
+ 
+   GBinding   *name_binding;
+ 
+@@ -57,6 +59,14 @@
+ 
+ G_DEFINE_TYPE (ChattyMessageRow, chatty_message_row, GTK_TYPE_LIST_BOX_ROW)
+ 
++/* a13: «Удалить» in the long-press popover asks the chat page */
++enum {
++  DELETE_REQUESTED,
++  N_SIGNALS
++};
++
++static guint signals[N_SIGNALS];
++
+ 
+ static char *
+ text_item_linkify (const char *message)
+@@ -284,11 +294,41 @@
+ }
+ 
+ static void
++chatty_message_row_delete_message (GtkWidget  *widget,
++                                   const char *action_name,
++                                   GVariant   *param)
++{
++  ChattyMessageRow *self = CHATTY_MESSAGE_ROW (widget);
++
++  g_assert (CHATTY_IS_MESSAGE_ROW (self));
++
++  gtk_popover_popdown (GTK_POPOVER (self->popover));
++  g_signal_emit (self, signals[DELETE_REQUESTED], 0, self->message);
++}
++
++static gboolean
++message_row_has_menu (ChattyMessageRow *self)
++{
++  /* A message still being sent cannot be deleted: it is stored only
++   * once the modem has sent it. */
++  gtk_widget_action_set_enabled (GTK_WIDGET (self), "win.delete-message",
++                                 chatty_message_get_status (self->message) != CHATTY_STATUS_SENDING);
++
++  return gtk_widget_get_visible (self->copy_button) ||
++         gtk_widget_get_visible (self->delete_button);
++}
++
++static void
+ long_pressed (GtkGestureLongPress *gesture,
+               gdouble              x,
+               gdouble              y,
+               ChattyMessageRow    *self)
+ {
++  if (!message_row_has_menu (self))
++    return;
++
++  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
++
+   if (!gtk_widget_get_parent (self->popover))
+     gtk_widget_set_parent (self->popover, self->message_content);
+ 
+@@ -302,7 +342,7 @@
+                 gdouble              y,
+                 ChattyMessageRow    *self)
+ {
+-  if (n_press != 1)
++  if (n_press != 1 || !message_row_has_menu (self))
+     return;
+ 
+   if (!gtk_widget_get_parent (self->popover))
+@@ -349,6 +389,10 @@
+ {
+   ChattyMessageRow *self = (ChattyMessageRow *)object;
+ 
++  /* the popover is parented by hand in long_pressed() */
++  if (self->popover && gtk_widget_get_parent (self->popover))
++    gtk_widget_unparent (self->popover);
++
+   g_clear_object (&self->message);
+ 
+   G_OBJECT_CLASS (chatty_message_row_parent_class)->dispose (object);
+@@ -377,7 +421,25 @@
+   gtk_widget_class_bind_template_child (widget_class, ChattyMessageRow, message_body);
+   gtk_widget_class_bind_template_child (widget_class, ChattyMessageRow, footer_label);
+ 
++  gtk_widget_class_bind_template_child (widget_class, ChattyMessageRow, copy_button);
++  gtk_widget_class_bind_template_child (widget_class, ChattyMessageRow, delete_button);
++
+   gtk_widget_class_install_action (widget_class, "win.copy-text", NULL, chatty_message_row_copy_message_text);
++  gtk_widget_class_install_action (widget_class, "win.delete-message", NULL, chatty_message_row_delete_message);
++
++  /**
++   * ChattyMessageRow::delete-requested:
++   * @self: a #ChattyMessageRow
++   * @message: the row's #ChattyMessage
++   *
++   * a13: the user picked «Удалить» in the popover (no confirmation yet).
++   */
++  signals [DELETE_REQUESTED] =
++    g_signal_new ("delete-requested",
++                  G_TYPE_FROM_CLASS (klass),
++                  G_SIGNAL_RUN_LAST,
++                  0, NULL, NULL, NULL,
++                  G_TYPE_NONE, 1, CHATTY_TYPE_MESSAGE);
+ }
+ 
+ static void
+@@ -435,7 +497,10 @@
+   subject = chatty_message_get_subject (message);
+   text = chatty_message_get_text (message);
+ 
+-  if (text && *text) {
++  /* a13: every message gets the menu (an MMS without text can be deleted
++   * too); «Копировать текст» shows only when there is text. */
++  gtk_widget_set_visible (self->copy_button, text && *text);
++  {
+     GtkGesture *gesture = gtk_gesture_long_press_new ();
+     GtkGesture *click_gesture = gtk_gesture_click_new ();
+     /*
+@@ -529,6 +594,19 @@
+   return GTK_WIDGET (self);
+ }
+ 
++/*
++ * a13: show «Удалить» in the popover; the owner handles
++ * ::delete-requested.
++ */
++void
++chatty_message_row_set_deletable (ChattyMessageRow *self,
++                                  gboolean          deletable)
++{
++  g_return_if_fail (CHATTY_IS_MESSAGE_ROW (self));
++
++  gtk_widget_set_visible (self->delete_button, !!deletable);
++}
++
+ ChattyMessage *
+ chatty_message_row_get_item (ChattyMessageRow *self)
+ {
+diff -ruN chatty.orig/src/chatty-message-row.h chatty/src/chatty-message-row.h
+--- a/src/chatty-message-row.h	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-message-row.h	2026-11-30 15:49:45.352657258 +0000
+@@ -24,6 +24,8 @@
+                                                     ChattyProtocol  protocol,
+                                                     gboolean        is_im);
+ ChattyMessage *chatty_message_row_get_item         (ChattyMessageRow *self);
++void           chatty_message_row_set_deletable    (ChattyMessageRow *self,
++                                                    gboolean          deletable);
+ void           chatty_message_row_hide_footer      (ChattyMessageRow *self);
+ void           chatty_message_row_set_alias        (ChattyMessageRow *self,
+                                                     const char       *alias);
+diff -ruN chatty.orig/src/chatty-window.c chatty/src/chatty-window.c
+--- a/src/chatty-window.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-window.c	2026-11-30 15:58:24.949359790 +0000
+@@ -179,6 +179,9 @@
+   g_return_if_fail (CHATTY_IS_CHAT (chat));
+ 
+   if (chat == (gpointer)chatty_main_view_get_item (CHATTY_MAIN_VIEW (self->main_view))) {
++    /* a13: the same chat again (back, then the same row): its menu
++     * («Удалить чат» too) stays enabled; it was left disabled */
++    chatty_window_enable_per_chat_actions (self, TRUE);
+     adw_navigation_split_view_set_show_content (ADW_NAVIGATION_SPLIT_VIEW (self->split_view), TRUE);
+ 
+     if (chatty_window_get_active_chat (self)) {
+@@ -412,9 +415,9 @@
+ }
+ 
+ static void
+-window_delete_chat_response_cb (AdwMessageDialog *dialog,
+-                                const char       *response,
+-                                gpointer          user_data)
++window_delete_chat_response_cb (AdwAlertDialog *dialog,
++                                const char     *response,
++                                gpointer        user_data)
+ {
+   ChattyWindow *self = CHATTY_WINDOW (user_data);
+ 
+@@ -422,8 +425,13 @@
+ 
+   if (g_strcmp0 (response, "delete") == 0) {
+     ChattyChat *chat;
++    gboolean is_open;
+ 
+-    chat = (ChattyChat *)chatty_main_view_get_item (CHATTY_MAIN_VIEW (self->main_view));
++    /* a13: the chat the dialog was made for: the open one (chat menu)
++     * or any chat of the list (long press) */
++    chat = g_object_get_data (G_OBJECT (dialog), "chat");
++    g_return_if_fail (CHATTY_IS_CHAT (chat));
++    is_open = chatty_main_view_get_item (CHATTY_MAIN_VIEW (self->main_view)) == (gpointer)chat;
+ 
+     chatty_history_delete_chat (chatty_manager_get_history (self->manager),
+                                 chat);
+@@ -438,6 +446,9 @@
+       g_return_if_reached ();
+     }
+ 
++    if (!is_open)
++      return;
++
+     window_set_item (self, NULL);
+ 
+     if (!adw_navigation_split_view_get_collapsed (ADW_NAVIGATION_SPLIT_VIEW (self->split_view)))
+@@ -446,24 +457,21 @@
+ }
+ 
+ static void
+-chatty_window_delete_chat (GtkWidget  *widget,
+-                           const char *action_name,
+-                           GVariant   *param)
++window_confirm_delete_chat (ChattyWindow *self,
++                            ChattyChat   *chat)
+ {
+-  ChattyWindow *self = CHATTY_WINDOW (widget);
+-  ChattyChat *chat;
+   const char *name;
+   GtkWindow *window;
+   AdwDialog *dialog;
+ 
+   g_assert (CHATTY_IS_WINDOW (self));
+-
+-  chat = (ChattyChat *)chatty_main_view_get_item (CHATTY_MAIN_VIEW (self->main_view));
+-  g_return_if_fail (chat);
++  g_assert (CHATTY_IS_CHAT (chat));
+ 
+   name = chatty_item_get_name (CHATTY_ITEM (chat));
+ 
+   window = gtk_application_get_active_window (GTK_APPLICATION (g_application_get_default ()));
++  if (!window)
++    window = GTK_WINDOW (self);
+   dialog = adw_alert_dialog_new (NULL, NULL);
+ 
+   if (chatty_chat_is_im (chat)) {
+@@ -484,12 +492,39 @@
+   adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "cancel");
+   adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
+ 
+-  g_signal_connect (dialog, "response", G_CALLBACK (window_delete_chat_response_cb), self);
++  g_object_set_data_full (G_OBJECT (dialog), "chat", g_object_ref (chat), g_object_unref);
++  g_signal_connect_object (dialog, "response", G_CALLBACK (window_delete_chat_response_cb), self, 0);
+ 
+   adw_dialog_present (dialog, GTK_WIDGET (window));
+ }
+ 
+ static void
++chatty_window_delete_chat (GtkWidget  *widget,
++                           const char *action_name,
++                           GVariant   *param)
++{
++  ChattyWindow *self = CHATTY_WINDOW (widget);
++  ChattyChat *chat;
++
++  g_assert (CHATTY_IS_WINDOW (self));
++
++  chat = (ChattyChat *)chatty_main_view_get_item (CHATTY_MAIN_VIEW (self->main_view));
++  g_return_if_fail (chat);
++
++  window_confirm_delete_chat (self, chat);
++}
++
++/* a13: long press on a chat in the list, «Удалить чат» */
++static void
++window_chat_list_delete_chat_cb (ChattyWindow *self,
++                                 ChattyChat   *chat)
++{
++  g_assert (CHATTY_IS_WINDOW (self));
++
++  window_confirm_delete_chat (self, chat);
++}
++
++static void
+ chatty_window_leave_chat (GtkWidget  *widget,
+                           const char *action_name,
+                           GVariant   *param)
+@@ -798,6 +833,9 @@
+   self->manager = g_object_ref (chatty_manager_get_default ());
+   chatty_main_view_set_db (CHATTY_MAIN_VIEW (self->main_view),
+                            chatty_manager_get_history (self->manager));
++  g_signal_connect_object (self->chat_list, "delete-chat",
++                           G_CALLBACK (window_chat_list_delete_chat_cb), self,
++                           G_CONNECT_SWAPPED);
+   g_signal_connect_object (self->manager, "chat-deleted",
+                            G_CALLBACK (window_chat_deleted_cb), self,
+                            G_CONNECT_SWAPPED);
+diff -ruN chatty.orig/src/mm/chatty-mm-account.c chatty/src/mm/chatty-mm-account.c
+--- a/src/mm/chatty-mm-account.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/mm/chatty-mm-account.c	2026-11-30 15:49:23.957272776 +0000
+@@ -1606,6 +1606,30 @@
+   chatty_utils_remove_list_item (self->chat_list, chat);
+ }
+ 
++/*
++ * a13: the user deleted @message.  A stored SMS has no ModemManager
++ * object left (received ones are deleted from the modem once stored,
++ * sent ones once sent); only a sent SMS still waiting for its delivery
++ * report is held, by its message reference.  Drop it so that the report
++ * does not store the message again (the report's SMS is still deleted
++ * from the modem when it comes).
++ */
++void
++chatty_mm_account_forget_message (ChattyMmAccount *self,
++                                  ChattyMessage   *message)
++{
++  gpointer key;
++
++  g_return_if_fail (CHATTY_IS_MM_ACCOUNT (self));
++  g_return_if_fail (CHATTY_IS_MESSAGE (message));
++
++  key = GINT_TO_POINTER (chatty_message_get_sms_id (message));
++  if (g_hash_table_lookup (self->pending_sms, key) == (gpointer)message) {
++    CHATTY_TRACE_MSG ("forgetting pending sms %u", chatty_message_get_sms_id (message));
++    g_hash_table_remove (self->pending_sms, key);
++  }
++}
++
+ gboolean
+ chatty_mm_account_has_mms_feature (ChattyMmAccount *self)
+ {
+diff -ruN chatty.orig/src/mm/chatty-mm-account.h chatty/src/mm/chatty-mm-account.h
+--- a/src/mm/chatty-mm-account.h	2026-02-28 12:23:37.000000000 +0000
++++ b/src/mm/chatty-mm-account.h	2026-11-30 15:49:23.957136096 +0000
+@@ -45,6 +45,8 @@
+                                                         const char          *phone);
+ ChattyChat      *chatty_mm_account_start_chat_with_uri (ChattyMmAccount     *self,
+                                                         ChattySmsUri        *uri);
++void             chatty_mm_account_forget_message      (ChattyMmAccount     *self,
++                                                        ChattyMessage       *message);
+ void             chatty_mm_account_delete_chat         (ChattyMmAccount     *self,
+                                                         ChattyChat          *chat);
+ gboolean         chatty_mm_account_has_mms_feature     (ChattyMmAccount     *self);
+diff -ruN chatty.orig/src/mm/chatty-mm-chat.c chatty/src/mm/chatty-mm-chat.c
+--- a/src/mm/chatty-mm-chat.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/mm/chatty-mm-chat.c	2026-11-30 15:49:23.957061416 +0000
+@@ -841,6 +841,37 @@
+ }
+ 
+ /*
++ * a13: drop @message from the chat (the caller has deleted it from the
++ * history db): from the view, and from the account's pending delivery
++ * reports, or a late report would store it again.
++ */
++void
++chatty_mm_chat_remove_message (ChattyMmChat  *self,
++                               ChattyMessage *message)
++{
++  guint position;
++
++  g_return_if_fail (CHATTY_IS_MM_CHAT (self));
++  g_return_if_fail (CHATTY_IS_MESSAGE (message));
++
++  if (self->account)
++    chatty_mm_account_forget_message (CHATTY_MM_ACCOUNT (self->account), message);
++
++  if (!g_list_store_find (self->message_store, message, &position))
++    return;
++
++  g_list_store_remove (self->message_store, position);
++
++  /* Only the newest messages are loaded: keep a last message for the
++   * chat list's preview and time when older ones exist in the db. */
++  if (g_list_model_get_n_items (G_LIST_MODEL (self->message_store)) == 0)
++    chatty_chat_load_past_messages (CHATTY_CHAT (self), -1);
++
++  g_signal_emit_by_name (self, "changed", 0);
++  g_object_notify (G_OBJECT (self), "last-message-time");
++}
++
++/*
+  * In the past, we were not storing thread members in db,
+  * which was fixed in b5d4f448ecdfef3189d794c2c136ed869e48f59f
+  * but the chats created before the fix had empty members,
+diff -ruN chatty.orig/src/mm/chatty-mm-chat.h chatty/src/mm/chatty-mm-chat.h
+--- a/src/mm/chatty-mm-chat.h	2026-02-28 12:23:37.000000000 +0000
++++ b/src/mm/chatty-mm-chat.h	2026-11-30 15:49:23.956941847 +0000
+@@ -50,6 +50,8 @@
+ void              chatty_mm_chat_add_users              (ChattyMmChat   *self,
+                                                          GPtrArray      *users);
+ void              chatty_mm_chat_delete                 (ChattyMmChat   *self);
++void              chatty_mm_chat_remove_message         (ChattyMmChat   *self,
++                                                         ChattyMessage  *message);
+ void              chatty_mm_chat_refresh                (ChattyMmChat    *self);
+ 
+ G_END_DECLS
+diff -ruN chatty.orig/src/ui/chatty-main-view.ui chatty/src/ui/chatty-main-view.ui
+--- a/src/ui/chatty-main-view.ui	2026-02-28 12:23:37.000000000 +0000
++++ b/src/ui/chatty-main-view.ui	2026-11-30 12:18:20.413887473 +0000
+@@ -96,6 +96,7 @@
+                </child>
+                <child>
+                  <object class="AdwStatusPage" id="empty_page">
++                   <property name="title" translatable="yes">Select a conversation</property>
+                  </object>
+                </child>
+              </object>
+diff -ruN chatty.orig/src/ui/chatty-message-row.ui chatty/src/ui/chatty-message-row.ui
+--- a/src/ui/chatty-message-row.ui	2026-02-28 12:23:37.000000000 +0000
++++ b/src/ui/chatty-message-row.ui	2026-11-30 15:49:45.351789241 +0000
+@@ -154,7 +154,7 @@
+         <property name="margin-bottom">6</property>
+         <property name="orientation">vertical</property>
+         <child>
+-          <object class="GtkModelButton">
++          <object class="GtkModelButton" id="copy_button">
+             <property name="active">0</property>
+             <property name="can-focus">0</property>
+             <property name="receives-default">0</property>
+@@ -162,6 +162,15 @@
+             <property name="action-name">win.copy-text</property>
+           </object>
+         </child>
++        <child>
++          <object class="GtkModelButton" id="delete_button">
++            <property name="visible">0</property>
++            <property name="can-focus">0</property>
++            <property name="receives-default">0</property>
++            <property name="text" translatable="yes">Delete Message</property>
++            <property name="action-name">win.delete-message</property>
++          </object>
++        </child>
+       </object>
+     </property>
+   </object>

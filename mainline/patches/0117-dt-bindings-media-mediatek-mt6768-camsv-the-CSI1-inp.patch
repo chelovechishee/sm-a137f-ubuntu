@@ -1,0 +1,138 @@
+From 275fbff9bd866232b9b59043f75c8522b4edfc6b Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 03:00:00 +0000
+Subject: [PATCH 117/131] dt-bindings: media: mediatek,mt6768-camsv: the CSI1
+ input
+
+A sensor on CSI1 needs the MIPI receivers' analog block (a fourth,
+optional register range), the receivers' 26 MHz reference clocks and
+SENINF's time-stamp clock (optional clocks, enabled as the vendor's
+camera stack enables them), and a port with a 4-lane endpoint.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/mediatek,mt6768-camsv.yaml | 56 +++++++++++++++++--
+ 1 file changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml b/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml
+index 94551f0ea..769f19496 100644
+--- a/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml
++++ b/Documentation/devicetree/bindings/media/mediatek,mt6768-camsv.yaml
+@@ -14,28 +14,35 @@ description:
+   sensors or from its own test-pattern generator and routes them through
+   its muxes to a CAMSV engine, whose timing generator, packer and DMA write
+   raw frames to memory without the image signal processor. The camera's
+-  DMA goes through SMI larb 3, which the node also describes.
++  DMA goes through SMI larb 3, which the node also describes. A sensor on
++  the CSI1 port (4 lanes, received by SENINF3) needs the MIPI receivers'
++  analog block as a fourth register range.
+ 
+ properties:
+   compatible:
+     const: mediatek,mt6768-camsv
+ 
+   reg:
++    minItems: 3
+     items:
+       - description: SENINF, its common block, inputs and muxes
+       - description: the CAMSV engine
+       - description: SMI larb 3, the camera's memory port
++      - description: the MIPI CSI receivers' analog block (D-PHYs)
+ 
+   reg-names:
++    minItems: 3
+     items:
+       - const: seninf
+       - const: camsv
+       - const: larb
++      - const: mipi-rx
+ 
+   interrupts:
+     maxItems: 1
+ 
+   clocks:
++    minItems: 6
+     items:
+       - description: the camera subsystem's main gate
+       - description: the timing generator's gate
+@@ -43,8 +50,12 @@ properties:
+       - description: the CAMSV engine's gate
+       - description: SMI larb 3's gate
+       - description: SENINF's functional clock
++      - description: the MIPI receivers' 26 MHz reference, CSI0
++      - description: the MIPI receivers' 26 MHz reference, CSI1
++      - description: SENINF's time-stamp clock
+ 
+   clock-names:
++    minItems: 6
+     items:
+       - const: cam
+       - const: camtg
+@@ -52,10 +63,34 @@ properties:
+       - const: camsv
+       - const: larb
+       - const: seninf-top
++      - const: mipi-c0
++      - const: mipi-c1
++      - const: camtm
+ 
+   power-domains:
+     maxItems: 1
+ 
++  port:
++    $ref: /schemas/graph.yaml#/$defs/port-base
++    additionalProperties: false
++    description: the CSI1 input, from a 4-lane D-PHY sensor
++
++    properties:
++      endpoint:
++        $ref: /schemas/media/video-interfaces.yaml#
++        unevaluatedProperties: false
++
++        properties:
++          data-lanes:
++            items:
++              - const: 1
++              - const: 2
++              - const: 3
++              - const: 4
++
++        required:
++          - data-lanes
++
+ required:
+   - compatible
+   - reg
+@@ -81,14 +116,25 @@ examples:
+             compatible = "mediatek,mt6768-camsv";
+             reg = <0 0x1a040000 0 0x8000>,
+                   <0 0x1a050000 0 0x1000>,
+-                  <0 0x1a002000 0 0x1000>;
+-            reg-names = "seninf", "camsv", "larb";
++                  <0 0x1a002000 0 0x1000>,
++                  <0 0x11c10000 0 0x6000>;
++            reg-names = "seninf", "camsv", "larb", "mipi-rx";
+             interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_LOW>;
+             clocks = <&camsys CLK_CAM>, <&camsys CLK_CAMTG>,
+                      <&camsys CLK_CAM_SENINF>, <&camsys CLK_CAMSV0>,
+-                     <&camsys CLK_CAM_LARB3>, <&topckgen CLK_TOP_SENINF_SEL>;
++                     <&camsys CLK_CAM_LARB3>, <&topckgen CLK_TOP_SENINF_SEL>,
++                     <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
++                     <&apmixedsys CLK_APMIXED_MIPIC1_26M>,
++                     <&topckgen CLK_TOP_CAMTM_SEL>;
+             clock-names = "cam", "camtg", "seninf", "camsv", "larb",
+-                          "seninf-top";
++                          "seninf-top", "mipi-c0", "mipi-c1", "camtm";
+             power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
++
++            port {
++                seninf_in: endpoint {
++                    remote-endpoint = <&front_camera_out>;
++                    data-lanes = <1 2 3 4>;
++                };
++            };
+         };
+     };
+-- 
+2.53.0
+

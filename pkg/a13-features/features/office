@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-office
+Suggests: libreoffice-l10n-ru, libreoffice-help-ru, hunspell-ru
+X-A13-RAM: 400
+X-A13-Background: no
+X-A13-Estimate: 120 350
+Description: Office (optional feature)
+ Documents, spreadsheets and presentations: LibreOffice Writer, Calc and
+ Impress. Russian menus come with the Russian language feature when both
+ are installed (libreoffice-l10n-ru).

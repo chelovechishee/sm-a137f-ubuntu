@@ -1,0 +1,1180 @@
+Description: photos at the sensor's full size; video at 10 Mbit/s
+ A photo was one frame of the viewfinder's stream (2 MP on the rear camera).
+ libcamera +a13.4 offers a still socket while the camera streams
+ ($XDG_RUNTIME_DIR/a13-camera/still.sock, SOCK_SEQPACKET): one connection
+ asks for one still; the soft ISP writes the raw frame it is processing
+ (after a running autofocus scan) with its colour and tone parameters to a
+ file and replies "ok <file>". take_picture now asks there when the socket
+ and /usr/local/bin/a13-still exist, then runs `a13-still RAW LOCATION`
+ (the full-size JPEG, 12.5 MP on the rear camera). The shutter is free again
+ as soon as the raw frame is there (picture-done without a file); the
+ thumbnail follows with the JPEG (picture-done with it). No socket, an error
+ or no answer in 6 s: the old capture (camerabin, one viewfinder frame).
+ Video: openh264 at 10 Mbit/s (it was 2), the bitrate as set, 4 threads with
+ a slice each, low complexity, a key frame a second: real time at 1080p on
+ the phone's CPUs.
+ Tap to focus: a tap on the picture sends "focus X Y" (the point of the
+ upright, unmirrored frame, 0..1 from the top left) on the same socket and
+ shows a square there that turns yellow ("focused") or red ("failed").
+ Nothing waits in the window (+a13.3, after the phone's first run): the
+ focus request may take 10 s (libcamera answers by 8 s; 4 s was shorter
+ than a slow scan); a13-still runs at nice 10 (the viewfinder, the window
+ and the Shell keep their share of the CPUs); a spinner on the gallery
+ button while a photo is being made, and a tap on it then opens that photo
+ once it is in; one Shotwell start per tap: further taps are ignored until
+ Shotwell has the focus (20 s at most); a close request hides the window at
+ once (flushed to the compositor), a photo still waiting for its raw frame
+ gets it with the stream running on, hidden (8 s at most), then recording
+ and stream stop and the window closes; a13-still finishes the JPEG as a
+ process of its own. Times of the still and the JPEG in the log (info).
+Author: A13 port
+Forwarded: not-needed
+Last-Update: 2026-12-10
+---
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 0cdc0f5..d5fb0aa 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -6,7 +6,7 @@ use std::sync::LazyLock;
+ use gst::prelude::*;
+ use gtk::prelude::*;
+ use gtk::subclass::prelude::*;
+-use gtk::{gdk, gio, glib, graphene};
++use gtk::{gdk, gio, glib, graphene, gsk};
+ 
+ use crate::VideoFormat;
+ use crate::ViewfinderState;
+@@ -14,11 +14,221 @@ use crate::code_detector::QrCodeDetector;
+ 
+ /// Default bitrate
+ ///
+-/// This is the Gstreamer 1.26 default value for x264enc, chosen as reasonable compromise between
+-/// quality and file size. Candidate for a preference.
+-const DEFAULT_BITRATE: u32 = 2048;
++/// A13 port: 10 Mbit/s (kbit/s here), as phones record 1080p; the
++/// GStreamer default of x264enc, 2 Mbit/s, smeared every moving detail.
++const DEFAULT_BITRATE: u32 = 10240;
+ const PROVIDER_TIMEOUT: u64 = 2;
+ 
++/// A13 port: openh264 in real time on the phone's CPUs: 4 threads, each
++/// with a slice of its own, low complexity.
++const A13_OPENH264_THREADS: u32 = 4;
++
++/// A13 port: how long the still socket may take to answer: an autofocus
++/// scan (at most 48 frames, 2 s) and the write of the raw frame.
++const A13_STILL_TIMEOUT: u64 = 6;
++
++/// A13 port: the still socket of libcamera's soft ISP, if it is there and
++/// so is a13-still.
++fn a13_still_socket() -> Option<PathBuf> {
++    a13_camera_socket().filter(|_| a13_still_program().is_some())
++}
++
++/// A13 port: libcamera's socket (stills and focus), if it is there.
++fn a13_camera_socket() -> Option<PathBuf> {
++    let socket = glib::user_runtime_dir().join("a13-camera/still.sock");
++    socket.exists().then_some(socket)
++}
++
++fn a13_still_program() -> Option<PathBuf> {
++    let installed = Path::new("/usr/local/bin/a13-still");
++    if installed.exists() {
++        return Some(installed.to_owned());
++    }
++    glib::find_program_in_path("a13-still")
++}
++
++/// Asks for a still: one connection is one still; the reply names the raw file.
++async fn a13_request_still(socket: &Path) -> Result<PathBuf, String> {
++    let reply = a13_socket_request(socket, b"still\n").await?;
++    match reply.strip_prefix("ok ") {
++        Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
++        _ => Err(format!("reply {reply:?}")),
++    }
++}
++
++/// A13 port: how a focus request ended.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum A13Focus {
++    /// The lens found a sharp point.
++    Focused,
++    /// Nothing sharp to focus on.
++    Failed,
++    /// No focus at all: no lens (the front camera), no stream, no answer.
++    Error,
++}
++
++/// Asks for focus at (x, y), the point in the frame (0..1 each, from the
++/// top left); the reply comes when the lens has stopped.
++async fn a13_request_focus(socket: &Path, x: f64, y: f64) -> Result<A13Focus, String> {
++    // Rust formats floats the same in every locale: a '.' separator
++    let request = format!("focus {x:.4} {y:.4}\n");
++    let reply = a13_socket_request(socket, request.as_bytes()).await?;
++    match reply.as_str() {
++        "focused" => Ok(A13Focus::Focused),
++        "failed" => Ok(A13Focus::Failed),
++        _ => Err(format!("reply {reply:?}")),
++    }
++}
++
++/// One request on a connection of its own, one record back (trimmed).
++async fn a13_socket_request(socket: &Path, request: &[u8]) -> Result<String, String> {
++    let client = gio::SocketClient::new();
++    client.set_family(gio::SocketFamily::Unix);
++    client.set_socket_type(gio::SocketType::Seqpacket);
++    let address = gio::UnixSocketAddress::new(socket);
++    let connection = client
++        .connect_future(&address)
++        .await
++        .map_err(|err| err.to_string())?;
++    connection
++        .output_stream()
++        .write_all_future(request.to_vec(), glib::Priority::DEFAULT)
++        .await
++        .map_err(|(_, err)| err.to_string())?;
++    let (buffer, n) = connection
++        .input_stream()
++        .read_future(vec![0u8; 4096], glib::Priority::DEFAULT)
++        .await
++        .map_err(|(_, err)| err.to_string())?;
++    Ok(String::from_utf8_lossy(&buffer[..n]).trim_end().to_owned())
++}
++
++/// Makes the JPEG: a13-still RAW LOCATION (it deletes the raw file). It
++/// runs at a lower priority (nice 10): it takes every core for a second or
++/// two, and the viewfinder, this window and the Shell must not stutter
++/// meanwhile. It is a process of its own: the photo is finished even when
++/// Snapshot quits meanwhile.
++async fn a13_develop(raw: &Path, location: &Path) -> Result<(), String> {
++    let program = a13_still_program().ok_or("not installed")?;
++    let nice = Path::new("/usr/bin/nice");
++    let mut argv: Vec<&std::ffi::OsStr> = Vec::new();
++    if nice.exists() {
++        argv.extend([nice.as_os_str(), "-n".as_ref(), "10".as_ref()]);
++    }
++    argv.extend([program.as_os_str(), raw.as_os_str(), location.as_os_str()]);
++    let process = gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE)
++        .map_err(|err| err.to_string())?;
++    process
++        .wait_check_future()
++        .await
++        .map_err(|err| err.to_string())
++}
++
++/// A13 port: how long a focus request may take. The lens scan takes 1.5-3.5 s
++/// on the phone (longer in dim light and at low frame rates); libcamera
++/// answers "err timeout" itself after 8 s, so this only catches a socket
++/// that never answers. (4 s here was shorter than a slow scan: the phone's
++/// "Focus socket: no answer" of 2026-12-10.)
++const A13_FOCUS_TIMEOUT: u64 = 10;
++
++/// A13 port: the side of the focus square, in logical pixels.
++const A13_MARKER_SIZE: f32 = 72.0;
++
++/// A13 port: the square where the picture was tapped to focus. Its motion
++/// follows from the frame clock's time (µs): it comes in with a soft,
++/// damped settle of its size (1.15 to 1.0), breathes while the lens moves,
++/// takes the colour of the result with a small nod, holds and fades.
++#[derive(Debug)]
++struct A13FocusMarker {
++    /// The tap, in the viewfinder's coordinates as seen on screen.
++    x: f32,
++    y: f32,
++    shown: i64,
++    result: Option<(A13Focus, i64)>,
++}
++
++/// The marker at one moment.
++struct A13MarkerLook {
++    scale: f32,
++    alpha: f32,
++    color: gdk::RGBA,
++    width: f32,
++}
++
++impl A13FocusMarker {
++    /// None once it has faded out.
++    fn look(&self, now: i64) -> Option<A13MarkerLook> {
++        let seconds = |since: i64| (now - since).max(0) as f32 / 1e6;
++        let t = seconds(self.shown);
++
++        let mut alpha = a13_ease_out(t / 0.18);
++        let mut scale = 1.0 + 0.15 * (-5.5 * t).exp() * (7.5 * t).cos();
++
++        // the breath calms down once the result is there
++        let calm = self
++            .result
++            .map_or(0.0, |(_, at)| a13_ease_in_out(seconds(at) / 0.25));
++        let breath = (0.5 - 0.5 * (std::f32::consts::TAU * t / 1.2).cos()) * (1.0 - calm);
++        scale *= 1.0 - 0.04 * breath;
++        alpha *= 1.0 - 0.3 * breath;
++
++        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 0.95);
++        let mut color = white;
++        let mut width = 1.5;
++
++        if let Some((result, at)) = self.result {
++            let tr = seconds(at);
++            let (target, hold, fade) = match result {
++                A13Focus::Focused => (Some(gdk::RGBA::new(1.0, 0.84, 0.04, 1.0)), 1.5, 0.45),
++                A13Focus::Failed => (Some(gdk::RGBA::new(1.0, 0.27, 0.23, 1.0)), 1.0, 0.45),
++                A13Focus::Error => (None, 0.0, 0.22),
++            };
++            if let Some(target) = target {
++                let k = a13_ease_in_out(tr / 0.18);
++                color = a13_mix(&white, &target, k);
++                width += 0.5 * k;
++                scale *= 1.0 + 0.05 * (std::f32::consts::PI * (tr / 0.3).min(1.0)).sin().powi(2);
++            }
++            if tr >= hold + fade {
++                return None;
++            }
++            let faded = a13_ease_in_out((tr - hold) / fade);
++            alpha *= 1.0 - faded;
++            scale *= 1.0 - 0.06 * faded;
++        }
++
++        Some(A13MarkerLook {
++            scale,
++            alpha,
++            color,
++            width,
++        })
++    }
++}
++
++fn a13_ease_out(t: f32) -> f32 {
++    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
++}
++
++fn a13_ease_in_out(t: f32) -> f32 {
++    let t = t.clamp(0.0, 1.0);
++    if t < 0.5 {
++        4.0 * t * t * t
++    } else {
++        1.0 - (2.0 - 2.0 * t).powi(3) / 2.0
++    }
++}
++
++fn a13_mix(a: &gdk::RGBA, b: &gdk::RGBA, k: f32) -> gdk::RGBA {
++    let mix = |a: f32, b: f32| a + (b - a) * k;
++    gdk::RGBA::new(
++        mix(a.red(), b.red()),
++        mix(a.green(), b.green()),
++        mix(a.blue(), b.blue()),
++        mix(a.alpha(), b.alpha()),
++    )
++}
++
+ #[derive(Debug)]
+ enum StateChangeState {
+     Equal,
+@@ -68,8 +278,22 @@ mod imp {
+         pub is_taking_picture: Cell<bool>,
+         pub is_front_camera: Cell<bool>,
+ 
++        // A13 port: photos taken on the still socket whose JPEG is not
++        // written yet (from the shutter to a13-still's end): the gallery
++        // button shows a progress while there are any.
++        #[property(get, name = "a13-developing")]
++        pub a13_developing: Cell<u32>,
++
+         pub timeout_handler: RefCell<Option<glib::SourceId>>,
+ 
++        // A13 port: tap to focus: the marker, the request that serves it,
++        // the tick callback that moves the marker (only while there is
++        // one), and a serial that tells a late reply from the current one.
++        pub(super) a13_focus: RefCell<Option<A13FocusMarker>>,
++        pub a13_focus_request: RefCell<Option<glib::JoinHandle<()>>>,
++        pub a13_focus_tick: RefCell<Option<gtk::TickCallbackId>>,
++        pub a13_focus_serial: Cell<u64>,
++
+         pub picture: gtk::Picture,
+         pub offload: gtk::GraphicsOffload,
+     }
+@@ -139,6 +363,8 @@ mod imp {
+                 return;
+             }
+ 
++            obj.a13_drop_focus();
++
+             // We reset to READY if we landed on the ERROR state on the previous
+             // camera.
+             if matches!(obj.state(), ViewfinderState::Error) {
+@@ -395,6 +621,7 @@ mod imp {
+         }
+ 
+         fn dispose(&self) {
++            self.obj().a13_drop_focus();
+             if self.is_recording_video.borrow().is_some()
+                 && let Err(err) = self.obj().stop_recording()
+             {
+@@ -455,6 +682,9 @@ mod imp {
+             } else {
+                 self.parent_snapshot(snapshot);
+             }
++
++            // A13 port: the focus marker, never mirrored
++            self.obj().a13_draw_focus(snapshot);
+         }
+     }
+ }
+@@ -606,12 +836,344 @@ impl Viewfinder {
+ 
+         self.set_tags();
+ 
+-        let camerabin = imp.camerabin();
++        // A13 port: the photo at the sensor's full size, when libcamera
++        // offers its still socket and a13-still is there.
++        if let Some(socket) = a13_still_socket() {
++            let location = location.as_ref().to_owned();
++            self.a13_add_developing(1);
++            // strong: the photo is finished even when the window closes
++            // meanwhile (it waits, hidden, for the raw frame)
++            let obj = self.clone();
++            glib::spawn_future_local(async move {
++                obj.a13_take_still(&socket, &location).await;
++                obj.a13_add_developing(-1);
++            });
++            return Ok(());
++        }
++
++        self.camerabin_capture(location.as_ref());
++
++        Ok(())
++    }
++
++    /// The viewfinder's own capture: one frame of the stream, by camerabin.
++    fn camerabin_capture(&self, location: &Path) {
++        let camerabin = self.imp().camerabin();
+         camerabin.set_property_from_str("mode", "mode-image");
+-        camerabin.set_property("location", location.as_ref().display().to_string());
++        camerabin.set_property("location", location.display().to_string());
+         camerabin.emit_by_name::<()>("start-capture", &[]);
++    }
+ 
+-        Ok(())
++    /// A13 port: a full-size photo. libcamera's soft ISP (+a13.4) writes the
++    /// raw frame it is processing to a file when asked on its still socket
++    /// (after a running autofocus scan ends) and replies "ok <file>";
++    /// a13-still makes the JPEG from it at `location`. As soon as the raw
++    /// frame is there the shutter is free again (picture-done without a
++    /// file); picture-done with the file follows when the JPEG is written.
++    /// Whatever fails falls back to camerabin's capture.
++    async fn a13_take_still(&self, socket: &Path, location: &Path) {
++        let started = std::time::Instant::now();
++        let raw = glib::future_with_timeout(
++            std::time::Duration::from_secs(A13_STILL_TIMEOUT),
++            a13_request_still(socket),
++        )
++        .await;
++        let raw = match raw {
++            Ok(Ok(raw)) => {
++                log::info!("Still socket: raw frame in {} ms", started.elapsed().as_millis());
++                raw
++            }
++            Ok(Err(err)) => {
++                log::warn!("Still socket: {err}; taking a viewfinder frame");
++                self.a13_fallback(location);
++                return;
++            }
++            Err(_) => {
++                log::warn!("Still socket: no answer; taking a viewfinder frame");
++                self.a13_fallback(location);
++                return;
++            }
++        };
++
++        if self.imp().is_taking_picture.replace(false) {
++            self.emit_picture_done(None);
++        }
++
++        let developing = std::time::Instant::now();
++        match a13_develop(&raw, location).await {
++            Ok(()) => {
++                log::info!(
++                    "a13-still: JPEG in {} ms ({} ms from the shutter)",
++                    developing.elapsed().as_millis(),
++                    started.elapsed().as_millis()
++                );
++                self.emit_picture_done(Some(&gio::File::for_path(location)));
++            }
++            Err(err) => {
++                log::warn!("a13-still: {err}; taking a viewfinder frame");
++                let _ = std::fs::remove_file(&raw);
++                let imp = self.imp();
++                if !imp.is_taking_picture.get()
++                    && imp.is_recording_video.borrow().is_none()
++                    && matches!(self.state(), ViewfinderState::Ready)
++                {
++                    imp.is_taking_picture.set(true);
++                    self.camerabin_capture(location);
++                }
++            }
++        }
++    }
++
++    fn a13_add_developing(&self, delta: i32) {
++        let imp = self.imp();
++        let count = imp.a13_developing.get().saturating_add_signed(delta);
++        imp.a13_developing.set(count);
++        self.notify_a13_developing();
++    }
++
++    /// A13 port: a photo waits for its frame (the still socket's raw frame
++    /// or camerabin's capture): the stream must keep running until then.
++    pub fn a13_frame_pending(&self) -> bool {
++        self.imp().is_taking_picture.get()
++    }
++
++    fn a13_fallback(&self, location: &Path) {
++        let imp = self.imp();
++
++        // cancelled meanwhile (an error of the pipeline)
++        if !imp.is_taking_picture.get() {
++            return;
++        }
++        if imp.is_recording_video.borrow().is_some()
++            || !matches!(self.state(), ViewfinderState::Ready)
++        {
++            imp.is_taking_picture.set(false);
++            self.emit_picture_done(None);
++            return;
++        }
++        self.camerabin_capture(location);
++    }
++
++    /// A13 port: tap to focus. `x`, `y` are a tap in the viewfinder's
++    /// coordinates, as the picture is seen on screen. A tap on the picture
++    /// of a streaming camera asks libcamera's socket for focus at that point
++    /// of the frame and shows a marker there, which tells the result. A tap
++    /// on a letterbox bar, or with no socket, does nothing. A new tap drops
++    /// the marker and the request of the previous one.
++    pub fn a13_focus_at(&self, x: f64, y: f64) {
++        let imp = self.imp();
++
++        let Some(socket) = a13_camera_socket() else {
++            return;
++        };
++        if !matches!(self.state(), ViewfinderState::Ready)
++            || imp.camerabin().current_state() != gst::State::Playing
++            || imp.is_taking_picture.get()
++            || imp.is_recording_video.borrow().is_some()
++        {
++            return;
++        }
++        let Some((frame_x, frame_y)) = self.a13_frame_point(x, y) else {
++            return;
++        };
++
++        self.a13_drop_focus();
++        let serial = imp.a13_focus_serial.get();
++
++        imp.a13_focus.replace(Some(A13FocusMarker {
++            x: x as f32,
++            y: y as f32,
++            shown: self.a13_now(),
++            result: None,
++        }));
++        self.a13_start_tick();
++        self.queue_draw();
++
++        let request = glib::spawn_future_local(glib::clone!(
++            #[weak(rename_to = obj)]
++            self,
++            async move {
++                let reply = glib::future_with_timeout(
++                    std::time::Duration::from_secs(A13_FOCUS_TIMEOUT),
++                    a13_request_focus(&socket, frame_x, frame_y),
++                )
++                .await;
++                let result = match reply {
++                    Ok(Ok(result)) => result,
++                    Ok(Err(err)) => {
++                        log::info!("Focus socket: {err}");
++                        A13Focus::Error
++                    }
++                    Err(_) => {
++                        log::warn!("Focus socket: no answer");
++                        A13Focus::Error
++                    }
++                };
++                obj.a13_focus_done(serial, result);
++            }
++        ));
++        imp.a13_focus_request.replace(Some(request));
++    }
++
++    /// The point of the frame under a tap, (0..1, 0..1) from the top left
++    /// of the upright, unmirrored frame; None off the visible picture. This
++    /// undoes what is done to show the frame: the mirror of snapshot() for
++    /// a front camera (the whole widget, around its width), then the
++    /// GtkPicture's placement of the frame by its content fit (centred;
++    /// letterboxed for contain and scale-down, cropped for cover).
++    fn a13_frame_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
++        let imp = self.imp();
++        let picture = &imp.picture;
++        let paintable = picture.paintable()?;
++
++        let bounds = picture.compute_bounds(self)?;
++        let (bx, by) = (f64::from(bounds.x()), f64::from(bounds.y()));
++        let (bw, bh) = (f64::from(bounds.width()), f64::from(bounds.height()));
++        if bw < 1.0 || bh < 1.0 {
++            return None;
++        }
++
++        let x = if imp.is_front_camera.get() {
++            f64::from(self.width()) - x
++        } else {
++            x
++        };
++        // only what is shown: cover crops the frame to the picture's box
++        if x < bx || y < by || x > bx + bw || y > by + bh {
++            return None;
++        }
++
++        let ratio = paintable.intrinsic_aspect_ratio();
++        let fit = picture.content_fit();
++        let (cw, ch) = if ratio <= 0.0 || fit == gtk::ContentFit::Fill {
++            (bw, bh)
++        } else {
++            let (iw, ih) = (
++                f64::from(paintable.intrinsic_width()),
++                f64::from(paintable.intrinsic_height()),
++            );
++            let wider = ratio > bw / bh;
++            if fit == gtk::ContentFit::ScaleDown && iw > 0.0 && bw >= iw && bh >= ih {
++                (iw, ih)
++            } else if wider == (fit == gtk::ContentFit::Cover) {
++                (bh * ratio, bh)
++            } else {
++                (bw, bw / ratio)
++            }
++        };
++
++        let u = (x - (bx + (bw - cw) / 2.0)) / cw;
++        let v = (y - (by + (bh - ch) / 2.0)) / ch;
++        ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some((u, v))
++    }
++
++    /// The reply: the marker of the same tap takes its colour.
++    fn a13_focus_done(&self, serial: u64, result: A13Focus) {
++        let imp = self.imp();
++        if serial != imp.a13_focus_serial.get() {
++            return;
++        }
++        imp.a13_focus_request.take();
++        let now = self.a13_now();
++        if let Some(marker) = imp.a13_focus.borrow_mut().as_mut() {
++            marker.result = Some((result, now));
++        }
++        self.queue_draw();
++    }
++
++    /// Drops the marker and makes a pending reply count for nothing.
++    fn a13_drop_focus(&self) {
++        let imp = self.imp();
++        imp.a13_focus_serial.set(imp.a13_focus_serial.get().wrapping_add(1));
++        if let Some(request) = imp.a13_focus_request.take() {
++            request.abort();
++        }
++        if let Some(tick) = imp.a13_focus_tick.take() {
++            tick.remove();
++        }
++        if imp.a13_focus.take().is_some() {
++            self.queue_draw();
++        }
++    }
++
++    fn a13_now(&self) -> i64 {
++        self.frame_clock()
++            .map_or_else(glib::monotonic_time, |clock| clock.frame_time())
++    }
++
++    /// Redraws on every frame while the marker moves; ends with it.
++    fn a13_start_tick(&self) {
++        let imp = self.imp();
++        if imp.a13_focus_tick.borrow().is_some() {
++            return;
++        }
++        let tick = self.add_tick_callback(|obj, clock| {
++            let imp = obj.imp();
++            let now = clock.frame_time();
++            obj.queue_draw();
++            let shown = imp
++                .a13_focus
++                .borrow()
++                .as_ref()
++                .is_some_and(|marker| marker.look(now).is_some());
++            if shown {
++                glib::ControlFlow::Continue
++            } else {
++                imp.a13_focus.take();
++                imp.a13_focus_tick.take();
++                glib::ControlFlow::Break
++            }
++        });
++        imp.a13_focus_tick.replace(Some(tick));
++    }
++
++    fn a13_draw_focus(&self, snapshot: &gtk::Snapshot) {
++        let imp = self.imp();
++        let marker = imp.a13_focus.borrow();
++        let Some(marker) = marker.as_ref() else {
++            return;
++        };
++        let Some(look) = marker.look(self.a13_now()) else {
++            return;
++        };
++
++        // the whole square on the widget, even at its edges
++        let half = A13_MARKER_SIZE / 2.0;
++        let keep_in = |at: f32, size: f32| {
++            if size > A13_MARKER_SIZE {
++                at.clamp(half, size - half)
++            } else {
++                size / 2.0
++            }
++        };
++        let x = keep_in(marker.x, self.width() as f32);
++        let y = keep_in(marker.y, self.height() as f32);
++
++        let side = A13_MARKER_SIZE * look.scale;
++        let square = graphene::Rect::new(x - side / 2.0, y - side / 2.0, side, side);
++        let mut color = look.color;
++        color.set_alpha(color.alpha() * look.alpha);
++        // a faint dark edge on both sides keeps it seen on a white wall
++        let shade = gdk::RGBA::new(0.0, 0.0, 0.0, 0.25 * look.alpha);
++
++        snapshot.append_border(
++            &gsk::RoundedRect::from_rect(square.inset_r(-1.0, -1.0), 7.0),
++            &[1.0; 4],
++            &[shade; 4],
++        );
++        snapshot.append_border(
++            &gsk::RoundedRect::from_rect(square, 6.0),
++            &[look.width; 4],
++            &[color; 4],
++        );
++        snapshot.append_border(
++            &gsk::RoundedRect::from_rect(
++                square.inset_r(look.width, look.width),
++                6.0 - look.width,
++            ),
++            &[1.0; 4],
++            &[shade; 4],
++        );
+     }
+ 
+     /// Starts recording a video.
+@@ -636,6 +1198,9 @@ impl Viewfinder {
+             return Err(crate::CaptureError::RecordingInProgress);
+         }
+ 
++        // A13 port: no focus marker over a recording
++        self.a13_drop_focus();
++
+         // Set after we cannot fail anymore.
+         if imp
+             .is_recording_video
+@@ -787,6 +1352,7 @@ impl Viewfinder {
+     ///
+     /// A black frame will be shown after this methods has been called.
+     pub fn stop_stream(&self) {
++        self.a13_drop_focus();
+         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
+             log::error!("Could not pause camerabin: {err}");
+             self.imp().set_state(ViewfinderState::Error);
+@@ -853,6 +1419,8 @@ impl Viewfinder {
+     fn cancel_current_operation(&self) {
+         let imp = self.imp();
+ 
++        self.a13_drop_focus();
++
+         if imp.is_taking_picture.replace(false) {
+             self.emit_picture_done(None);
+         }
+@@ -921,6 +1489,15 @@ impl Viewfinder {
+             .item(
+                 ElementPropertiesMapItem::builder("openh264enc")
+                     .field("bitrate", DEFAULT_BITRATE * 1024)
++                    // A13 port: the bitrate as set (rate-control "bitrate"),
++                    // threads with a slice each (slice-mode "n-slices"),
++                    // complexity "low", a key frame every second
++                    .field("rate-control", 1)
++                    .field("multi-thread", A13_OPENH264_THREADS)
++                    .field("slice-mode", 1)
++                    .field("num-slices", A13_OPENH264_THREADS)
++                    .field("complexity", 0)
++                    .field("gop-size", 30u32)
+                     .build(),
+             )
+             .item(
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index fbff524..222be0b 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -210,6 +210,32 @@ mod imp {
+ 
+             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
+ 
++            // a13: tap to focus. The layouts of the controls lie over the
++            // whole viewfinder, so the tap is caught on the overlay that
++            // holds both: a tap on a button is the button's (it claims the
++            // press), a drag or a swipe is no click at all.
++            if let Some(overlay) = self.flash_bin.parent() {
++                let click = gtk::GestureClick::new();
++                click.connect_released(glib::clone!(
++                    #[weak]
++                    obj,
++                    move |click, _, x, y| {
++                        let imp = obj.imp();
++                        let Some(widget) = click.widget() else {
++                            return;
++                        };
++                        if let Some(point) = widget.compute_point(
++                            &*imp.viewfinder,
++                            &gtk::graphene::Point::new(x as f32, y as f32),
++                        ) {
++                            imp.viewfinder
++                                .a13_focus_at(f64::from(point.x()), f64::from(point.y()));
++                        }
++                    }
++                ));
++                overlay.add_controller(click);
++            }
++
+             // a13: the words (Photo, Video) and the QR button set the mode
+             self.camera_mode_toggles.connect_active_notify(glib::clone!(
+                 #[weak]
+@@ -573,14 +599,31 @@ impl Camera {
+             #[weak(rename_to = obj)]
+             self,
+             move |_, file| {
+-                let window = obj.root().and_downcast::<crate::Window>().unwrap();
++                // a13: the window may be closing (hidden, waiting for this
++                // photo's frame) or gone
++                let Some(window) = obj.root().and_downcast::<crate::Window>() else {
++                    return;
++                };
+                 window.set_shutter_enabled(true);
+                 // TODO Maybe report error via toast on None
+-                if let Some(file) = file {
++                if let Some(file) = file
++                    && window.is_visible()
++                {
+                     gallery.add_image(file);
++                    window.a13_picture_added();
+                 }
+             }
+         ));
++        // a13: a spinner on the gallery button while a photo is being made
++        imp.viewfinder.connect_a13_developing_notify(glib::clone!(
++            #[weak(rename_to = obj)]
++            self,
++            move |viewfinder| {
++                obj.imp()
++                    .camera_controls
++                    .set_a13_developing(viewfinder.a13_developing() > 0);
++            }
++        ));
+         imp.viewfinder.connect_recording_done(glib::clone!(
+             #[weak]
+             gallery,
+@@ -610,6 +653,16 @@ impl Camera {
+             .set_draw_guidelines(!imp.guidelines.draw_guidelines());
+     }
+ 
++    /// a13: a photo waits for its frame (the stream must run until then).
++    pub fn a13_frame_pending(&self) -> bool {
++        self.imp().viewfinder.a13_frame_pending()
++    }
++
++    /// a13: photos whose JPEG is not written yet.
++    pub fn a13_developing(&self) -> bool {
++        self.imp().viewfinder.a13_developing() > 0
++    }
++
+     pub fn is_recording_active(&self) -> bool {
+         self.imp().viewfinder.is_recording()
+     }
+diff --git a/src/widgets/camera_controls.rs b/src/widgets/camera_controls.rs
+index 45cba8f..607135f 100644
+--- a/src/widgets/camera_controls.rs
++++ b/src/widgets/camera_controls.rs
+@@ -241,9 +241,19 @@ impl CameraControls {
+         }
+     }
+ 
++    /// a13: a photo is being made: a spinner on the gallery button (shown
++    /// even before the first photo of the gallery).
++    pub fn set_a13_developing(&self, busy: bool) {
++        let imp = self.imp();
++        imp.gallery_button.set_a13_busy(busy);
++        if let Some(gallery) = imp.gallery_button.gallery() {
++            self.update_gallery_button(&gallery);
++        }
++    }
++
+     fn update_gallery_button(&self, gallery: &crate::Gallery) {
+         let imp = self.imp();
+-        if gallery.items().is_empty() {
++        if gallery.items().is_empty() && !imp.gallery_button.a13_busy() {
+             imp.gallery_button_stack
+                 .set_visible_child(&imp.fake_gallery_button.get());
+         } else {
+diff --git a/src/widgets/gallery_button.rs b/src/widgets/gallery_button.rs
+index 24eeeb0..2ce37f3 100644
+--- a/src/widgets/gallery_button.rs
++++ b/src/widgets/gallery_button.rs
+@@ -22,6 +22,12 @@ mod imp {
+         pub hover_ani: OnceCell<adw::TimedAnimation>,
+ 
+         pub foreground_bindings: OnceCell<glib::SignalGroup>,
++
++        // a13: a photo is being made (a13-still develops it): a spinner
++        // over a dimmed thumbnail, faded in and out (0..1)
++        pub a13_busy: std::cell::Cell<bool>,
++        pub a13_spinner: OnceCell<adw::Spinner>,
++        pub a13_busy_ani: OnceCell<adw::TimedAnimation>,
+     }
+ 
+     #[glib::object_subclass]
+@@ -72,6 +78,32 @@ mod imp {
+             ));
+             let hover_ani = adw::TimedAnimation::new(&*widget, 1.0, HOVER_SCALE, 125, hover_target);
+             self.hover_ani.set(hover_ani).unwrap();
++
++            // a13: the spinner while a photo develops
++            let spinner = adw::Spinner::new();
++            spinner.set_size_request(22, 22);
++            spinner.set_halign(gtk::Align::Center);
++            spinner.set_valign(gtk::Align::Center);
++            spinner.set_can_target(false);
++            spinner.set_visible(false);
++            spinner.set_opacity(0.0);
++            widget.set_child(Some(&spinner));
++            let busy_target = adw::CallbackAnimationTarget::new(glib::clone!(
++                #[weak]
++                widget,
++                move |value| {
++                    let imp = widget.imp();
++                    if let Some(spinner) = imp.a13_spinner.get() {
++                        spinner.set_opacity(value);
++                        spinner.set_visible(value > 0.0 || imp.a13_busy.get());
++                    }
++                    widget.queue_draw();
++                }
++            ));
++            let busy_ani = adw::TimedAnimation::new(&*widget, 0.0, 1.0, 220, busy_target);
++            busy_ani.set_easing(adw::Easing::EaseOutCubic);
++            self.a13_spinner.set(spinner).unwrap();
++            self.a13_busy_ani.set(busy_ani).unwrap();
+         }
+     }
+ 
+@@ -91,6 +123,11 @@ mod imp {
+             };
+             let items = gallery.items();
+             let Some(foreground) = items.first().and_then(|x| x.thumbnail()) else {
++                // a13: the first photo is being made: the spinner alone
++                if widget.a13_busy_value() > 0.0 {
++                    widget.a13_draw_veil(snapshot, width, height, size);
++                    self.parent_snapshot(snapshot);
++                }
+                 return;
+             };
+ 
+@@ -113,6 +150,7 @@ mod imp {
+ 
+             widget.draw_texture(snapshot, &foreground, width, height, foreground_radius);
+             widget.draw_border(snapshot, width, height, border_radius);
++            widget.a13_draw_veil(snapshot, width, height, size);
+ 
+             self.parent_snapshot(snapshot);
+         }
+@@ -239,6 +277,58 @@ impl GalleryButton {
+         self.imp().gallery.replace(Some(gallery.downgrade()));
+     }
+ 
++    /// a13: shows a spinner over the thumbnail while a photo is being made.
++    pub fn set_a13_busy(&self, busy: bool) {
++        let imp = self.imp();
++        if imp.a13_busy.replace(busy) == busy {
++            return;
++        }
++        let ani = imp.a13_busy_ani.get().unwrap();
++        let current = ani.value();
++        ani.pause();
++        ani.set_value_from(current);
++        ani.set_value_to(if busy { 1.0 } else { 0.0 });
++        if busy && let Some(spinner) = imp.a13_spinner.get() {
++            spinner.set_visible(true);
++        }
++        ani.play();
++    }
++
++    pub fn a13_busy(&self) -> bool {
++        self.imp().a13_busy.get()
++    }
++
++    fn a13_busy_value(&self) -> f32 {
++        let imp = self.imp();
++        let ani = imp.a13_busy_ani.get().unwrap();
++        if matches!(ani.state(), adw::AnimationState::Playing) {
++            ani.value() as f32
++        } else if imp.a13_busy.get() {
++            1.0
++        } else {
++            0.0
++        }
++    }
++
++    /// The thumbnail dimmed under the spinner.
++    fn a13_draw_veil(&self, snapshot: &gtk::Snapshot, width: f32, height: f32, size: f32) {
++        let value = self.a13_busy_value();
++        if value <= 0.0 {
++            return;
++        }
++        let x = (width - size) / 2.0;
++        let y = (height - size) / 2.0;
++        let rect = graphene::Rect::new(x, y, size, size);
++        let s = graphene::Size::new(size / 2.0, size / 2.0);
++        snapshot.push_rounded_clip(&gsk::RoundedRect::new(rect, s, s, s, s));
++        snapshot.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.45 * value), &rect);
++        snapshot.pop();
++    }
++
++    pub fn gallery(&self) -> Option<crate::Gallery> {
++        self.imp().gallery.borrow().as_ref().and_then(|weak| weak.upgrade())
++    }
++
+     fn animation(&self) -> &adw::TimedAnimation {
+         self.imp().size_ani.get().unwrap()
+     }
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index eb0345e..cfc929a 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -38,6 +38,16 @@ mod imp {
+         pub is_active_handle: RefCell<Option<glib::SignalHandlerId>>,
+ 
+         pub inhibit_cookie: Cell<Option<u32>>,
++
++        // a13: closing while a photo waits for its frame: hidden at once,
++        // closed when the frame is in
++        pub a13_closing: Cell<bool>,
++        // a13: Shotwell was started from the thumbnail: further taps are
++        // ignored until this time, or until Shotwell takes the focus
++        pub a13_shotwell_until: Cell<Option<std::time::Instant>>,
++        // a13: the thumbnail was tapped while the photo developed: open it
++        // when it is in the gallery
++        pub a13_open_when_added: Cell<bool>,
+     }
+ 
+     impl Default for Window {
+@@ -54,6 +64,10 @@ mod imp {
+                 countdown_timer_id: Default::default(),
+                 is_active_handle: Default::default(),
+ 
++                a13_closing: Default::default(),
++                a13_shotwell_until: Default::default(),
++                a13_open_when_added: Default::default(),
++
+                 inhibit_cookie: Default::default(),
+             }
+         }
+@@ -65,6 +79,11 @@ mod imp {
+         fn on_camera_page_hidden(&self) {
+             let obj = self.obj();
+ 
++            // a13: closing, hidden: the photo's frame is still awaited
++            if self.a13_closing.get() {
++                return;
++            }
++
+             if self.camera.is_recording_active() {
+                 self.camera.stop_recording();
+             }
+@@ -136,19 +155,7 @@ mod imp {
+             // plays none itself) or a failed start opens Snapshot's own
+             // viewer, which plays videos and swipes to the older shots.
+             klass.install_action("win.open-latest", None, |window, _, _| {
+-                let imp = window.imp();
+-                let newest = imp.gallery.items().first().cloned();
+-                // while a video records, Shotwell would cover it: stay in Snapshot
+-                if let Some(item) = newest
+-                    && item.is_picture()
+-                    && !imp.camera.is_recording_active()
+-                {
+-                    match utils::show_in_shotwell(&item.file(), &WidgetExt::display(window)) {
+-                        Ok(()) => return,
+-                        Err(err) => log::warn!("Could not open Shotwell: {err}"),
+-                    }
+-                }
+-                let _ = WidgetExt::activate_action(window, "win.toggle-gallery", None);
++                window.a13_open_latest();
+             });
+             klass.install_action("win.toggle-guidelines", None, |window, _, _| {
+                 let imp = window.imp();
+@@ -202,6 +209,10 @@ mod imp {
+ 
+             obj.connect_suspended_notify(|window| {
+                 let imp = window.imp();
++                // a13: closing, hidden: the photo's frame is still awaited
++                if imp.a13_closing.get() {
++                    return;
++                }
+                 if window.is_suspended() && !imp.camera.is_recording_active() {
+                     log::debug!("Window suspended: stopping stream");
+                     imp.camera.stop_stream();
+@@ -223,6 +234,14 @@ mod imp {
+ 
+             self.camera.set_gallery(self.gallery.get());
+ 
++            // a13: Shotwell (or anything) took the focus: the thumbnail
++            // may start it again
++            obj.connect_is_active_notify(|obj| {
++                if !obj.is_active() {
++                    obj.imp().a13_shotwell_until.set(None);
++                }
++            });
++
+             // We start the camera only after the window is active.
+             let is_active_handle = obj.connect_is_active_notify(|obj| {
+                 if !obj.is_active() {
+@@ -249,12 +268,20 @@ mod imp {
+         fn close_request(&self) -> glib::Propagation {
+             let window = self.obj();
+ 
++            if self.a13_closing.get() {
++                return self.parent_close_request();
++            }
++
+             if let Err(err) = window.save_window_size() {
+                 log::warn!("Failed to save window state, {err:?}");
+             }
+ 
+-            // Pass close request on to the parent
+-            self.parent_close_request()
++            // a13: the window goes at once, whatever the camera does: it is
++            // hidden now and closed for real once the camera has stopped
++            // (after the frame of a photo still pending; a13-still finishes
++            // the JPEG on its own)
++            window.a13_close_hidden();
++            glib::Propagation::Stop
+         }
+     }
+ 
+@@ -273,6 +300,111 @@ impl Window {
+         glib::Object::builder().property("application", app).build()
+     }
+ 
++    /// a13: the camera's thumbnail. The newest picture opens in Shotwell, the
++    /// phone's gallery; a video (Shotwell's library plays none itself) or a
++    /// failed start opens Snapshot's own viewer, which plays videos and
++    /// swipes to the older shots. A tap while the photo develops opens it
++    /// once it is in; one start of Shotwell per tap at most: further taps
++    /// wait until Shotwell has the focus (or A13_SHOTWELL_GUARD has passed).
++    fn a13_open_latest(&self) {
++        const A13_SHOTWELL_GUARD: std::time::Duration = std::time::Duration::from_secs(20);
++
++        let imp = self.imp();
++        let recording = imp.camera.is_recording_active();
++
++        if imp.camera.a13_developing() && !recording {
++            log::info!("Thumbnail: the photo is being made; it opens when it is in");
++            imp.a13_open_when_added.set(true);
++            return;
++        }
++
++        let newest = imp.gallery.items().first().cloned();
++        // while a video records, Shotwell would cover it: stay in Snapshot
++        if let Some(item) = newest
++            && item.is_picture()
++            && !recording
++        {
++            if imp
++                .a13_shotwell_until
++                .get()
++                .is_some_and(|until| std::time::Instant::now() < until)
++            {
++                log::info!("Thumbnail: Shotwell is starting; tap ignored");
++                return;
++            }
++            match utils::show_in_shotwell(&item.file(), &WidgetExt::display(self)) {
++                Ok(()) => {
++                    imp.a13_shotwell_until
++                        .set(Some(std::time::Instant::now() + A13_SHOTWELL_GUARD));
++                    return;
++                }
++                Err(err) => log::warn!("Could not open Shotwell: {err}"),
++            }
++        }
++        let _ = WidgetExt::activate_action(self, "win.toggle-gallery", None);
++    }
++
++    /// a13: a new photo is in the gallery.
++    pub fn a13_picture_added(&self) {
++        let imp = self.imp();
++        if imp.a13_open_when_added.take()
++            && self.is_active()
++            && imp
++                .navigation_view
++                .visible_page()
++                .is_some_and(|page| page == *imp.camera_page)
++        {
++            // the gallery item is added now; its texture loads after
++            glib::idle_add_local_once(glib::clone!(
++                #[weak(rename_to = window)]
++                self,
++                move || window.a13_open_latest()
++            ));
++        }
++    }
++
++    /// a13: the close request. The window is hidden at once (the unmap
++    /// flushed to the compositor before anything else), so a camera that
++    /// is slow to stop never holds it on screen. A photo waiting for its
++    /// frame (at most ~3 s: the autofocus scan it waits for) gets it first,
++    /// with the stream running on, hidden (A13_CLOSE_WAIT at most); then the
++    /// recording and the stream stop and the window closes for real.
++    fn a13_close_hidden(&self) {
++        const A13_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
++
++        let imp = self.imp();
++        imp.a13_closing.set(true);
++        imp.a13_open_when_added.set(false);
++        self.set_visible(false);
++        WidgetExt::display(self).flush();
++        let hold = self.application().map(|app| app.hold());
++        let window = self.clone();
++        glib::spawn_future_local(async move {
++            let started = std::time::Instant::now();
++            if window.imp().camera.a13_frame_pending() {
++                while window.imp().camera.a13_frame_pending()
++                    && started.elapsed() < A13_CLOSE_WAIT
++                {
++                    glib::timeout_future(std::time::Duration::from_millis(50)).await;
++                }
++                log::info!(
++                    "Closed with a photo pending: its frame came after {} ms",
++                    started.elapsed().as_millis()
++                );
++            } else {
++                // the unmap reaches the compositor before the camera stops
++                glib::timeout_future(std::time::Duration::from_millis(1)).await;
++            }
++            let camera = &window.imp().camera;
++            if camera.is_recording_active() {
++                camera.stop_recording();
++            }
++            camera.stop_stream();
++            drop(hold);
++            window.close();
++        });
++    }
++
+     fn setup_gactions(&self) {
+         let imp = self.imp();
+ 

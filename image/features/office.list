@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Feature "office" of the release image: one package a13-feature-office of our apt
+# repo, installed from Settings (Extras). Lines: a Debian package name (a
+# dependency of a13-feature-office), or an absolute path (/...): our file in the
+# image tree (image/overlay or made by image/build-rootfs.sh) that the
+# feature package carries; A13_PROFILE=release leaves every such path out
+# of the image. "# postinst:" lines are the steps its maintainer script
+# takes; other lines starting with # are notes. The owner profile has all of
+# it in the image.
+# LibreOffice Writer, Calc and Impress (ubuntu-desktop's recommends), ~350 MB
+libreoffice-writer
+libreoffice-calc
+libreoffice-impress
+libreoffice-gnome
+libreoffice-style-yaru
+# with the feature lang-ru also: libreoffice-l10n-ru libreoffice-help-ru mythes-ru
+# (packages-desktop.txt has them for the owner)
+# our defaults for a narrow touch screen
+/usr/lib/libreoffice/share/registry/a13-phone.xcd
+# the grid: the start centre, Draw and Math hidden (NoDisplay copies in
+# /usr/local/share/applications, as image/build-rootfs.sh makes them)

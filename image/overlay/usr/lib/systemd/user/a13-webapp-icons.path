@@ -1,0 +1,11 @@
+# Round the icons of Chrome's web apps (a13-webapp-icons) whenever Chrome
+# installs, updates or removes one: it rewrites the launchers then.
+[Unit]
+Description=Round the icons of Chrome's web apps
+
+[Path]
+PathChanged=%h/.local/share/applications
+Unit=a13-webapp-icons.service
+
+[Install]
+WantedBy=default.target

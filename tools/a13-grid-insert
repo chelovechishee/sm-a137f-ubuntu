@@ -1,0 +1,48 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""a13-grid-insert: puts an app into the user's app grid next to another,
+in GNOME Shell's own layout setting (org.gnome.shell app-picker-layout:
+pages of {id: {'position': n}}). GNOME puts an app installed later at the
+end of the last page; this places it where it belongs once, the person can
+move it after. Run as the user, in the session (gsettings of that user):
+
+    a13-grid-insert APP.desktop AFTER.desktop
+
+The app is taken out of wherever it is and put right after AFTER (on
+AFTER's page; at the end of the first page if AFTER is not in the layout),
+the positions of that page counted again. The extension (appGrid.js) moves
+apps forward to fill the pages as it always does.
+"""
+import sys
+
+from gi.repository import Gio, GLib
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    app, after = sys.argv[1:]
+    s = Gio.Settings.new('org.gnome.shell')
+    pages = [sorted(p.items(), key=lambda kv: kv[1].get('position', 0))
+             for p in s.get_value('app-picker-layout').unpack()]
+    pages = [[k for k, _ in p if k != app] for p in pages]
+    if not pages:
+        pages = [[]]
+    for page in pages:
+        if after in page:
+            page.insert(page.index(after) + 1, app)
+            break
+    else:
+        pages[0].append(app)
+    pages = [p for p in pages if p]
+    value = GLib.Variant('aa{sv}', [
+        {k: GLib.Variant('a{sv}', {'position': GLib.Variant('i', i)}) for i, k in enumerate(p)}
+        for p in pages])
+    s.set_value('app-picker-layout', value)
+    Gio.Settings.sync()
+    print(f'{app}: page {next(n for n, p in enumerate(pages) if app in p) + 1}, '
+          f'after {after if any(after in p for p in pages) else "the first page"}')
+
+
+if __name__ == '__main__':
+    main()

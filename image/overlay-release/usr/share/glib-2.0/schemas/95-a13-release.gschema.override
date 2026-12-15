@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The release image (A13_PROFILE=release), over 90-a13.gschema.override and
+# the rest: neutral defaults, chosen by the person at the first run.
+
+# the text at its own size; the first run offers 1.2, 1.4 and 1.6 with a
+# preview (a13-first-run), the quick settings' slider changes it later
+[org.gnome.desktop.interface]
+text-scaling-factor=1.0
+
+# English first; the first run adds the Russian layout when Russian is the
+# language (a13-first-run)
+[org.gnome.desktop.input-sources]
+sources=[('xkb', 'us')]
+
+# the lock screen's still picture: ours (image/build-rootfs.sh makes it with
+# tools/a13-make-still.py); a moving one is chosen in Settings
+[org.gnome.desktop.screensaver]
+picture-uri='file:///usr/share/backgrounds/a13/a13-still.png'
+
+# (Ubuntu's session: 90-a13.gschema.override)
+[org.gnome.desktop.screensaver:ubuntu]
+picture-uri='file:///usr/share/backgrounds/a13/a13-still.png'
+
+# the dash: the browser is GNOME Web
+[org.gnome.shell]
+favorite-apps=['org.gnome.Epiphany.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'org.gnome.Calculator.desktop', 'org.gnome.Settings.desktop']
+
+[org.gnome.shell:ubuntu]
+favorite-apps=['org.gnome.Epiphany.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'org.gnome.Calculator.desktop', 'org.gnome.Settings.desktop']

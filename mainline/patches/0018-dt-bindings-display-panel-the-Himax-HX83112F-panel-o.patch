@@ -1,0 +1,100 @@
+From 98635060ce79c763af027410c4e976d9f54c27d0 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:32 +0000
+Subject: [PATCH 18/84] dt-bindings: display: panel: the Himax HX83112F panel
+ of the Galaxy A13
+
+The HX83112F drives an LCD panel over DSI and senses touch through its
+own SPI port. The BOE panel of the Samsung Galaxy A13 (SM-A137F) on it is
+1080x2408, in video mode on four lanes, powered by VDDI (1.8 V) and a
++5.5 V / -5.5 V bias.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../display/panel/himax,hx83112f.yaml         | 74 +++++++++++++++++++
+ 1 file changed, 74 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/display/panel/himax,hx83112f.yaml
+
+diff --git a/Documentation/devicetree/bindings/display/panel/himax,hx83112f.yaml b/Documentation/devicetree/bindings/display/panel/himax,hx83112f.yaml
+new file mode 100644
+index 000000000..558479039
+--- /dev/null
++++ b/Documentation/devicetree/bindings/display/panel/himax,hx83112f.yaml
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/display/panel/himax,hx83112f.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Himax HX83112F-based DSI display panels
++
++maintainers:
++  - chelovechishee <261262090+chelovechishee@users.noreply.github.com>
++
++description:
++  The Himax HX83112F drives an LCD panel over DSI and senses touch
++  through its own SPI port. The BOE panel of the Samsung Galaxy A13
++  (SM-A137F) is 1080x2408, in video mode on four lanes.
++
++allOf:
++  - $ref: panel-common.yaml#
++
++properties:
++  compatible:
++    const: samsung,a13ve-boe-hx83112f
++
++  reg:
++    maxItems: 1
++
++  vddi-supply:
++    description: I/O voltage rail (1.8 V)
++
++  vsp-supply:
++    description: Positive source voltage rail
++
++  vsn-supply:
++    description: Negative source voltage rail
++
++required:
++  - compatible
++  - reg
++  - reset-gpios
++  - vddi-supply
++  - vsp-supply
++  - vsn-supply
++  - port
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    dsi {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        panel@0 {
++            compatible = "samsung,a13ve-boe-hx83112f";
++            reg = <0>;
++
++            reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
++            backlight = <&backlight>;
++
++            vddi-supply = <&lcd_vddi>;
++            vsp-supply = <&lcd_vsp>;
++            vsn-supply = <&lcd_vsn>;
++
++            port {
++                panel_in: endpoint {
++                    remote-endpoint = <&dsi0_out>;
++                };
++            };
++        };
++    };
++
++...
+-- 
+2.53.0
+

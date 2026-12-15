@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+Package: a13-feature-voice
+Depends: a13-asr (= @VERSION@)
+X-A13-RAM: 500
+X-A13-Background: no
+X-A13-Estimate: 2 5
+Description: Voice input (optional feature)
+ Dictation on the keyboard's microphone key, and speech for the
+ assistant: speech recognition on the phone with an AI model you add.
+ Add the speech model file (a ggml file, .bin) in Settings >
+ Extras > Speech recognition; until then the microphone keys say so.

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The SM-A137F port's own packages: the phone's system (a13-support), its
+# kernel (a13-kernel), the optional features (Settings › Extras) and our
+# builds of a few Ubuntu apps; Ubuntu's packages come from Ubuntu
+# (ubuntu.sources). Signed with the project's key
+# (/usr/share/keyrings/a13-archive-keyring.asc); made and published by
+# tools/a13-repo. The package a13-archive-keyring carries this file.
+Enabled: yes
+Types: deb
+URIs: https://chelovechishee.github.io/sm-a137f-ubuntu-apt
+Suites: resolute
+Components: main
+Architectures: arm64
+Signed-By: /usr/share/keyrings/a13-archive-keyring.asc

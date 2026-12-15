@@ -1,0 +1,85 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-webapp-icons: give the sites installed as apps from Chrome the shape
+# of the phone's other app icons. Chrome writes their icons as full squares
+# (Госуслуги and Сбер white, Кинопоиск black), which stood out as raw tiles
+# next to GNOME's rounded ones in the dash and the app grid (D4#20).
+# For every ~/.local/share/applications/chrome-*.desktop it takes the PNGs
+# Chrome wrote for that app id under ~/.local/share/icons/hicolor/*/apps/,
+# shrinks the picture to 84 % of the canvas (GNOME icons keep a margin) and
+# cuts it to a rounded square (corner radius 22 % of the side), in place.
+# A done icon carries the PNG text key "a13-rounded", so it is never shrunk
+# twice; Chrome's rewrite of an icon (an update, a reinstall) drops the key
+# and the icon is done again. Run by a13-webapp-icons.path (systemd --user)
+# when Chrome changes the launchers or the icons; by hand: a13-webapp-icons.
+import glob, os, sys
+import gi
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import GdkPixbuf, GLib
+
+SCALE = 0.84
+RADIUS = 0.22
+KEY = 'tEXt::a13-rounded'
+home = os.path.expanduser('~')
+
+
+def inside(x, y, x0, y0, side, r):
+    """Is pixel centre (x, y) inside the rounded square at (x0, y0)?"""
+    px, py = x + 0.5 - x0, y + 0.5 - y0
+    if px < 0 or py < 0 or px > side or py > side:
+        return 0.0
+    cx = min(max(px, r), side - r)
+    cy = min(max(py, r), side - r)
+    d = ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+    # one pixel of soft edge
+    return max(0.0, min(1.0, r - d + 0.5)) if d > r - 0.5 else 1.0
+
+
+def round_icon(path):
+    src = GdkPixbuf.Pixbuf.new_from_file(path)
+    if src.get_option(KEY) == '1':
+        return False
+    n = min(src.get_width(), src.get_height())
+    side = max(1, round(n * SCALE))
+    x0 = (n - side) // 2
+    pic = src.scale_simple(side, side, GdkPixbuf.InterpType.HYPER)
+    if not pic.get_has_alpha():
+        pic = pic.add_alpha(False, 0, 0, 0)
+    w, rs, ch = pic.get_width(), pic.get_rowstride(), pic.get_n_channels()
+    data = bytearray(pic.get_pixels())
+    r = side * RADIUS
+    out = bytearray(n * n * 4)
+    for y in range(side):
+        for x in range(side):
+            a = inside(x, y, 0, 0, side, r)
+            if a <= 0.0:
+                continue
+            i = y * rs + x * ch
+            o = ((y + x0) * n + (x + x0)) * 4
+            out[o:o + 3] = data[i:i + 3]
+            out[o + 3] = int(data[i + 3] * a)
+    dst = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(out)),
+                                          GdkPixbuf.Colorspace.RGB, True, 8, n, n, n * 4)
+    tmp = path + '.a13tmp'
+    dst.savev(tmp, 'png', [KEY], ['1'])
+    os.replace(tmp, path)
+    return True
+
+
+def main():
+    apps = glob.glob(os.path.join(home, '.local/share/applications/chrome-*.desktop'))
+    done = 0
+    for desk in apps:
+        name = os.path.basename(desk)[:-len('.desktop')]
+        for png in glob.glob(os.path.join(home, '.local/share/icons/hicolor/*/apps', name + '.png')):
+            try:
+                done += round_icon(png)
+            except Exception as e:  # a broken PNG is Chrome's to rewrite
+                print('%s: %s' % (png, e), file=sys.stderr)
+    if done:
+        # the Shell and GTK reread the hicolor theme when its directory changes
+        os.utime(os.path.join(home, '.local/share/icons/hicolor'))
+    print('%d icon(s) rounded' % done)
+
+
+main()

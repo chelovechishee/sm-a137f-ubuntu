@@ -1,0 +1,19 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        { "header": "sec-ch-ua-mobile", "operation": "set", "value": "?1" },
+        { "header": "sec-ch-ua-platform", "operation": "set", "value": "\"Android\"" },
+        { "header": "sec-ch-ua-platform-version", "operation": "set", "value": "\"14.0.0\"" },
+        { "header": "sec-ch-ua-form-factors", "operation": "set", "value": "\"Mobile\"" }
+      ]
+    },
+    "condition": {
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest", "script", "stylesheet", "image",
+        "font", "media", "websocket", "ping", "csp_report", "object", "webtransport", "webbundle", "other"]
+    }
+  }
+]

@@ -1,0 +1,761 @@
+Description: Shotwell's library window on a phone's narrow portrait screen
+ On a monitor whose shorter side is under 600 logical pixels (a phone;
+ SHOTWELL_A13_NARROW=0/1 overrides) the library window fits 540 points.
+ What set its minimum width (717 points, measured on 140 % text): the menu
+ bar 742, the page stack's request 560 (largest thumbnail + gutters) and the
+ sidebar 156 beside it. Here:
+ - The page stack has no minimum width; the menu bar is replaced by a header
+   bar: back (photo page), sidebar, and the page's menu in a menu button (the
+   same menu model). The title is the page's name.
+ - The sidebar starts hidden, opens from its button or Вид > Боковая
+   панель (300 points wide), and closes once an entry is picked; its state
+   is not saved. A tap on a row picks it (the tree view's own selection did
+   not follow taps).
+ - Thumbnails fill the width: three columns in portrait, one per ~180
+   points wider, gutters 8 (rows 12); no zoom slider. A tap opens a photo,
+   a long press selects (then taps toggle the selection). Back from a
+   photo, it keeps the cursor, not a selection, and is scrolled into view
+   once the page has its size.
+ - Toolbars show bigger icons only, with the overflow arrow; the photo
+   page's zoom slider is left out, so the previous/next arrows stay
+   visible. A sideways swipe on the photo moves to the next/previous one
+   (at fit zoom, no tool open; no drag and drop of the photo; not from the
+   screen's side strips, the system's back gesture). Alt+Left
+   (the system's back gesture) closes the menu, leaves the photo, or closes
+   the sidebar.
+ - File choosers use the portal (main sets GTK_USE_PORTAL=1 unless set; on
+   any screen: GTK 3 decides once, before the display is known): GTK's own
+   is 1077 points wide. «Импортировать из папки» has no extra
+   widget then (it forced GTK's own); «Recurse into subfolders» is a choice.
+ - Dialogs: long labels wrap to the screen, a button row too wide stacks
+   vertically, a message dialog's text taller than 3/5 of the screen scrolls.
+ - An empty page's message stays centred (the layout kept an older width).
+ - A finger drag moves the thumbnails exactly with the finger. GDK 3 on
+   Wayland gives a touch event its window coordinates when it queues it;
+   while a slow redraw lets touch events pile up, the scrolled grid's window
+   moves in between and the grid ran ahead of the finger (worse the slower
+   the redraw, as each step feeds the next). Before GTK handles a pointer or
+   touch event, its window coordinates are made again from the surface ones
+   and where the window is now.
+ Apart from the portal chooser nothing changes on a wider monitor. No new
+ strings.
+Author: A13 port
+Forwarded: no
+Last-Update: 2026-12-02
+
+diff -ruN a/src/AppWindow.vala b/src/AppWindow.vala
+--- a/src/AppWindow.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/AppWindow.vala	2026-12-02 15:12:39.890179483 +0000
+@@ -398,6 +398,192 @@
+ // notifications Page is expecting when switching back and forth.
+ public abstract class AppWindow : PageWindow {
+     public const int DND_ICON_SCALE = 128;
++
++    // a13: a phone (the monitor's shorter side under 600 logical pixels)
++    // gets the narrow layout; SHOTWELL_A13_NARROW=0/1 overrides
++    private static int a13_narrow_state = -1;
++
++    public static bool a13_narrow() {
++        if (a13_narrow_state < 0) {
++            string? env = Environment.get_variable("SHOTWELL_A13_NARROW");
++            if (env != null) {
++                a13_narrow_state = (env == "1") ? 1 : 0;
++            } else {
++                Gdk.Rectangle geometry = a13_monitor_geometry();
++                a13_narrow_state = (geometry.width > 0
++                    && int.min(geometry.width, geometry.height) < 600) ? 1 : 0;
++            }
++        }
++        return a13_narrow_state == 1;
++    }
++
++    private static Gdk.Rectangle a13_monitor_geometry() {
++        Gdk.Rectangle geometry = { 0, 0, 0, 0 };
++        Gdk.Display? display = Gdk.Display.get_default();
++        if (display == null)
++            return geometry;
++        Gdk.Monitor? monitor = display.get_primary_monitor();
++        if (monitor == null && display.get_n_monitors() > 0)
++            monitor = display.get_monitor(0);
++        if (monitor != null)
++            geometry = monitor.get_geometry();
++        return geometry;
++    }
++
++    // a13: GDK 3 on Wayland turns a pointer or touch event's surface
++    // coordinates into its window's coordinates when the event is queued,
++    // not when GTK handles it. When a slow redraw lets touch events pile up,
++    // the scrolled thumbnails' window moves in between, so the scrolled
++    // window's drag sees the finger further on than it is and the grid runs
++    // ahead of the finger (the slower the redraw, the further; it feeds on
++    // itself). Before GTK handles such an event its window coordinates are
++    // made again from the surface ones (x_root/y_root) and the window's
++    // place now.
++    private static bool a13_event_fix_installed = false;
++
++    public static void a13_install_event_fix() {
++        if (!a13_narrow() || a13_event_fix_installed)
++            return;
++        a13_event_fix_installed = true;
++        Gdk.Event.handler_set((event) => {
++            a13_refresh_event_coords(event);
++            Gtk.main_do_event(event);
++        });
++    }
++
++    private static void a13_refresh_event_coords(Gdk.Event event) {
++        switch (event.type) {
++            case Gdk.EventType.TOUCH_BEGIN:
++            case Gdk.EventType.TOUCH_UPDATE:
++            case Gdk.EventType.TOUCH_END:
++            case Gdk.EventType.TOUCH_CANCEL:
++            case Gdk.EventType.BUTTON_PRESS:
++            case Gdk.EventType.2BUTTON_PRESS:
++            case Gdk.EventType.3BUTTON_PRESS:
++            case Gdk.EventType.BUTTON_RELEASE:
++            case Gdk.EventType.MOTION_NOTIFY:
++                break;
++
++            default:
++                return;
++        }
++
++        Gdk.Window? window = event.get_window();
++        if (window == null || window.is_destroyed())
++            return;
++        Gdk.Window toplevel = window.get_effective_toplevel();
++        if (toplevel == window)
++            return;
++
++        double x = 0, y = 0, x_root = 0, y_root = 0;
++        if (!event.get_coords(out x, out y))
++            return;
++        if (!event.get_root_coords(out x_root, out y_root))
++            return;
++        int origin_x, origin_y, top_x, top_y;
++        window.get_root_coords(0, 0, out origin_x, out origin_y);
++        toplevel.get_root_coords(0, 0, out top_x, out top_y);
++        double dx = a13_window_moved(x_root - origin_x - x, x_root - top_x);
++        double dy = a13_window_moved(y_root - origin_y - y, y_root - top_y);
++        if (dx == 0 && dy == 0)
++            return;
++
++        switch (event.type) {
++            case Gdk.EventType.TOUCH_BEGIN:
++            case Gdk.EventType.TOUCH_UPDATE:
++            case Gdk.EventType.TOUCH_END:
++            case Gdk.EventType.TOUCH_CANCEL:
++                event.touch.x += dx;
++                event.touch.y += dy;
++                break;
++
++            case Gdk.EventType.MOTION_NOTIFY:
++                event.motion.x += dx;
++                event.motion.y += dy;
++                break;
++
++            default:
++                event.button.x += dx;
++                event.button.y += dy;
++                break;
++        }
++    }
++
++    // how far the window moved (whole pixels) since the event was queued:
++    // "moved" is that less the fraction of the surface position, as root
++    // coordinates are whole pixels cut toward zero ("surface" gives its sign)
++    private static double a13_window_moved(double moved, double surface) {
++        return (surface >= 0) ? Math.ceil(moved - 0.001) : Math.floor(moved + 0.001);
++    }
++
++    // a13: every dialog, when it is shown on a narrow screen: long labels
++    // wrap, a button row too wide stacks, a message too tall scrolls
++    public static void a13_install_dialog_fit() {
++        if (!a13_narrow())
++            return;
++        GLib.Signal.add_emission_hook(GLib.Signal.lookup("show", typeof(Gtk.Widget)), 0,
++            (hint, values) => {
++                Gtk.Dialog? dialog = values[0].get_object() as Gtk.Dialog;
++                if (dialog != null && dialog.get_data<string>("a13-fit") == null) {
++                    dialog.set_data<string>("a13-fit", "1");
++                    a13_fit_dialog(dialog);
++                }
++                return true;
++            });
++    }
++
++    private static void a13_fit_dialog(Gtk.Dialog dialog) {
++        Gdk.Rectangle screen = a13_monitor_geometry();
++        int avail = screen.width - 48;
++        Pango.FontMetrics metrics = dialog.get_pango_context().get_metrics(null, null);
++        int char_width = int.max(1, metrics.get_approximate_char_width() / Pango.SCALE);
++        a13_wrap_labels(dialog, int.max(16, (avail - 96) / char_width));
++
++        Gtk.MessageDialog? message = dialog as Gtk.MessageDialog;
++        Gtk.Widget? area = (message != null) ? message.get_message_area() : null;
++        Gtk.Box? parent = (area != null) ? area.get_parent() as Gtk.Box : null;
++        int max_height = screen.height * 3 / 5;
++        int min_height = 0, natural_height = 0;
++        if (parent != null)
++            area.get_preferred_height_for_width(avail - 96, out min_height, out natural_height);
++        if (parent != null && natural_height > max_height) {
++            parent.remove(area);
++            Gtk.ScrolledWindow scrolled = new Gtk.ScrolledWindow(null, null);
++            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
++            scrolled.propagate_natural_height = true;
++            scrolled.propagate_natural_width = true;
++            scrolled.min_content_height = max_height;
++            scrolled.max_content_height = max_height;
++            scrolled.add(area);
++            scrolled.show();
++            parent.pack_start(scrolled, true, true, 0);
++        }
++
++        Gtk.ButtonBox? buttons = dialog.get_action_area() as Gtk.ButtonBox;
++        if (buttons != null) {
++            int min_width, natural_width;
++            buttons.get_preferred_width(out min_width, out natural_width);
++            if (min_width > avail) {
++                buttons.set_orientation(Gtk.Orientation.VERTICAL);
++                buttons.set_layout(Gtk.ButtonBoxStyle.EXPAND);
++            }
++        }
++    }
++
++    private static void a13_wrap_labels(Gtk.Widget widget, int chars) {
++        Gtk.Label? label = widget as Gtk.Label;
++        if (label != null && label.get_text().char_count() > chars) {
++            label.set_line_wrap(true);
++            label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
++            if (label.max_width_chars < 0 || label.max_width_chars > chars)
++                label.max_width_chars = chars;
++            if (label.width_chars > chars)
++                label.width_chars = chars;
++        }
++        Gtk.Container? container = widget as Gtk.Container;
++        if (container != null)
++            container.forall((child) => a13_wrap_labels(child, chars));
++    }
+     
+     protected static AppWindow instance = null;
+     
+diff -ruN a/src/CheckerboardLayout.vala b/src/CheckerboardLayout.vala
+--- a/src/CheckerboardLayout.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/CheckerboardLayout.vala	2026-12-02 15:12:39.890662281 +0000
+@@ -7,10 +7,19 @@
+ public class CheckerboardLayout : Gtk.DrawingArea {
+     public const int TOP_PADDING = 16;
+     public const int BOTTOM_PADDING = 16;
+-    public const int ROW_GUTTER_PADDING = 24;
++    // a13: narrower gutters on a phone
++    public static int ROW_GUTTER_PADDING {
++        get {
++            return AppWindow.a13_narrow() ? 12 : 24;
++        }
++    }
+ 
+     // the following are minimums, as the pads and gutters expand to fill up the window width
+-    public const int COLUMN_GUTTER_PADDING = 24;
++    public static int COLUMN_GUTTER_PADDING {
++        get {
++            return AppWindow.a13_narrow() ? 8 : 24;
++        }
++    }
+     
+     // For a 40% alpha channel
+     private const double SELECTION_ALPHA = 0.40;
+@@ -154,6 +163,10 @@
+         // it to do_reflow (bgo#766864)
+         if (req.height != 0) {
+             set_size_request(parent_allocation.width - SCROLLBAR_PLACEHOLDER_WIDTH, req.height);
++        } else if (AppWindow.a13_narrow()) {
++            // a13: an empty page must not keep an older, wider width (its message
++            // was centred off screen)
++            set_size_request(parent_allocation.width - SCROLLBAR_PLACEHOLDER_WIDTH, -1);
+         }
+ 
+         // possible for this widget's size_allocate not to be called, so need to update the page
+diff -ruN a/src/CheckerboardPage.vala b/src/CheckerboardPage.vala
+--- a/src/CheckerboardPage.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/CheckerboardPage.vala	2026-12-02 15:12:39.891156769 +0000
+@@ -20,6 +20,9 @@
+     private bool autoscroll_scheduled = false;
+     private CheckerboardItem activated_item = null;
+     private Gee.ArrayList<CheckerboardItem> previously_selected = null;
++    // a13: when the finger went down on an item (narrow screen)
++    private uint32 a13_press_time = 0;
++    private const uint32 A13_LONG_PRESS_MSEC = 450;
+ 
+     public enum Activator {
+         KEYBOARD,
+@@ -189,7 +192,25 @@
+             CheckerboardItem? item = (CheckerboardItem?) get_view().get_selected_at(0);
+ 
+             // if item is in any way out of view, scroll to it
+-            scroll_to_item(item);
++            if (AppWindow.a13_narrow() && item != null) {
++                // a13: on a phone the photo just viewed keeps only the cursor:
++                // a selection left from the photo page would turn the next tap
++                // into a select instead of an open. The scroll waits until the
++                // page has its size and its thumbnails' scale (at the switch
++                // it has neither, and the photo went out of view)
++                get_view().unselect_all();
++                anchor = item;
++                cursor = item;
++                layout.set_cursor(item);
++                CheckerboardItem shown = item;
++                Timeout.add(200, () => {
++                    if (in_view && get_view().contains(shown))
++                        scroll_to_item(shown);
++                    return false;
++                });
++            } else {
++                scroll_to_item(item);
++            }
+         }
+ 
+         base.switched_to();
+@@ -352,6 +373,17 @@
+             if (layout.handle_left_click(item, event.x, event.y, event.state))
+                 return true;
+ 
++            // a13: on a phone a tap opens the item and a long press selects it;
++            // both are decided when the finger lifts
++            if (AppWindow.a13_narrow() && state == 0) {
++                a13_press_time = event.time;
++                anchor = item;
++                cursor = item;
++                layout.set_cursor(item);
++
++                return true;
++            }
++
+             switch (state) {
+                 case Gdk.ModifierType.CONTROL_MASK:
+                     // with only Ctrl pressed, multiple selections are possible ... chosen item
+@@ -447,6 +479,24 @@
+         if ((event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)) != 0)
+             return false;
+ 
++        if (AppWindow.a13_narrow()) {
++            CheckerboardItem? hit = get_item_at_pixel(event.x, event.y);
++            if (hit == null || hit != cursor)
++                return true;
++
++            // a long press, or a tap while something is selected: toggle the
++            // selection; else a tap opens the item
++            if (event.time - a13_press_time >= A13_LONG_PRESS_MSEC
++                || get_view().get_selected_count() > 0) {
++                get_view().toggle_marked(get_view().mark(hit));
++            } else {
++                get_view().select_marked(get_view().mark(hit));
++                on_item_activated(hit, Activator.MOUSE, KeyboardModifiers(this));
++            }
++
++            return true;
++        }
++
+         // if the item was activated in the double-click, report it now
+         if (activated_item != null) {
+             on_item_activated(activated_item, Activator.MOUSE, KeyboardModifiers(this));
+diff -ruN a/src/CollectionPage.vala b/src/CollectionPage.vala
+--- a/src/CollectionPage.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/CollectionPage.vala	2026-12-02 15:12:39.891794357 +0000
+@@ -59,10 +59,12 @@
+             
+             get_toolbar().insert(drawn_separator, -1);
+             
+-            // zoom slider assembly
+-            MediaPage.ZoomSliderAssembly zoom_slider_assembly = create_zoom_slider_assembly();
+-            connect_slider(zoom_slider_assembly);
+-            get_toolbar().insert(zoom_slider_assembly, -1);
++            // zoom slider assembly (a13: not on a phone, the thumbnails fit the width)
++            if (!AppWindow.a13_narrow()) {
++                MediaPage.ZoomSliderAssembly zoom_slider_assembly = create_zoom_slider_assembly();
++                connect_slider(zoom_slider_assembly);
++                get_toolbar().insert(zoom_slider_assembly, -1);
++            }
+ 
+             Gtk.ToolButton? rotate_button = this.builder.get_object ("ToolRotate") as Gtk.ToolButton;
+             unowned Gtk.BindingSet binding_set = Gtk.BindingSet.by_class(rotate_button.get_class());
+diff -ruN a/src/library/LibraryWindow.vala b/src/library/LibraryWindow.vala
+--- a/src/library/LibraryWindow.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/library/LibraryWindow.vala	2026-12-02 15:12:39.896069821 +0000
+@@ -141,6 +141,12 @@
+     private Gtk.Box layout = new Gtk.Box(Gtk.Orientation.VERTICAL, 0);
+     private Gtk.Box right_vbox;
+     private Gtk.Revealer toolbar_revealer = new Gtk.Revealer ();
++
++    // a13: the narrow layout's header: back, the sidebar, the page's menu
++    private Gtk.HeaderBar? a13_header = null;
++    private Gtk.Button? a13_back_button = null;
++    private Gtk.ToggleButton? a13_sidebar_button = null;
++    private Gtk.MenuButton? a13_menu_button = null;
+     
+     public LibraryWindow(ProgressMonitor progress_monitor) {
+         base();
+@@ -176,6 +182,11 @@
+         
+         // settings that should persist between sessions
+         load_configuration();
++
++        if (a13_narrow())
++            a13_setup_narrow();
++        a13_install_dialog_fit();
++        a13_install_event_fix();
+         
+         foreach (MediaSourceCollection media_sources in MediaCollectionRegistry.get_instance().get_all()) {
+             media_sources.trashcan_contents_altered.connect(on_trashcan_contents_altered);
+@@ -284,7 +295,8 @@
+         this.add_action_entries (search_actions.get_actions (), search_actions);
+ 
+         lookup_action ("CommonDisplaySearchbar").change_state (Config.Facade.get_instance().get_display_search_bar());
+-        lookup_action ("CommonDisplaySidebar").change_state (is_sidebar_visible ());
++        // a13: on a phone the sidebar starts hidden
++        lookup_action ("CommonDisplaySidebar").change_state (!a13_narrow() && is_sidebar_visible ());
+         lookup_action ("CommonDisplayToolbar").change_state (is_toolbar_visible ());
+     }
+ 
+@@ -344,8 +356,11 @@
+ 
+         toggle_search_bar(should_show_search_bar(), current_page);
+ 
+-        // Sidebar
+-        set_sidebar_visible(is_sidebar_visible());
++        // Sidebar (a13: on a phone as its action says, hidden at the start)
++        if (a13_narrow())
++            set_sidebar_visible(lookup_action("CommonDisplaySidebar").get_state().get_boolean());
++        else
++            set_sidebar_visible(is_sidebar_visible());
+     }
+ 
+     public static LibraryWindow get_app() {
+@@ -509,9 +524,21 @@
+ 
+         var recursive = new Gtk.CheckButton.with_label(_("Recurse Into Subfolders"));
+         recursive.active = import_recursive;
+-        import_dialog.set_extra_widget(recursive);
++        // a13: on a phone no extra widget (it forces GTK's own chooser, 1077
++        // points wide): the portal's chooser shows the option as a choice
++        if (a13_narrow()) {
++            import_dialog.add_choice("recursive", _("Recurse Into Subfolders"), null, null);
++            import_dialog.set_choice("recursive", import_recursive ? "true" : "false");
++        } else {
++            import_dialog.set_extra_widget(recursive);
++        }
+         
+         int response = import_dialog.run();
++        if (a13_narrow()) {
++            string? choice = import_dialog.get_choice("recursive");
++            if (choice != null)
++                recursive.active = (choice == "true");
++        }
+         
+         if (response == Gtk.ResponseType.ACCEPT) {
+             import_dialog.hide();
+@@ -714,7 +741,104 @@
+ 
+     private void set_sidebar_visible(bool visible) {
+         sidebar_paned.set_visible(visible);
+-        Config.Facade.get_instance().set_display_sidebar(visible);
++        // a13: the phone's sidebar is a drawer, its state is not kept
++        if (!a13_narrow())
++            Config.Facade.get_instance().set_display_sidebar(visible);
++    }
++
++    // a13: the header of the narrow layout; the menu bar moves into a menu
++    // button, the sidebar opens from a button and closes once an entry is
++    // picked, a back button leaves the photo
++    private void a13_setup_narrow() {
++        a13_header = new Gtk.HeaderBar();
++        a13_header.show_close_button = true;
++        a13_header.title = Resources.APP_TITLE;
++
++        a13_back_button = new Gtk.Button.from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON);
++        a13_back_button.clicked.connect(() => { a13_back(); });
++        a13_back_button.no_show_all = true;
++        a13_header.pack_start(a13_back_button);
++
++        a13_sidebar_button = new Gtk.ToggleButton();
++        a13_sidebar_button.image = new Gtk.Image.from_icon_name("sidebar-show-symbolic",
++            Gtk.IconSize.BUTTON);
++        a13_sidebar_button.action_name = "win.CommonDisplaySidebar";
++        a13_sidebar_button.no_show_all = true;
++        a13_sidebar_button.show();
++        a13_header.pack_start(a13_sidebar_button);
++
++        a13_menu_button = new Gtk.MenuButton();
++        a13_menu_button.image = new Gtk.Image.from_icon_name("open-menu-symbolic",
++            Gtk.IconSize.BUTTON);
++        a13_header.pack_end(a13_menu_button);
++
++        a13_header.show_all();
++        set_titlebar(a13_header);
++        set_show_menubar(false);
++        if (get_current_page() != null)
++            a13_update_header(get_current_page());
++
++        // a drawer wide enough for the names; a tap on a row picks it (the
++        // tree view's own selection does not follow taps on the touchscreen)
++        client_paned.set_position(300);
++        sidebar_tree.button_release_event.connect(a13_on_sidebar_released);
++    }
++
++    private bool a13_on_sidebar_released(Gdk.EventButton event) {
++        if (event.button != 1)
++            return false;
++        int x = (int) event.x, y = (int) event.y;
++        if (event.window != sidebar_tree.get_bin_window())
++            sidebar_tree.convert_widget_to_bin_window_coords(x, y, out x, out y);
++        Gtk.TreePath? path = null;
++        if (!sidebar_tree.get_path_at_pos(x, y, out path, null, null, null) || path == null)
++            return false;
++        Gtk.TreePath? selected = null;
++        sidebar_tree.get_cursor(out selected, null);
++        if (selected != null && selected.compare(path) == 0)
++            return false;
++        sidebar_tree.set_cursor(path, null, false);
++        sidebar_tree.get_cursor(out selected, null);
++        bool picked = selected != null && selected.compare(path) == 0;
++        Gtk.TreeIter iter = Gtk.TreeIter();
++        if (!picked && sidebar_tree.model.get_iter(out iter, path)
++            && sidebar_tree.model.iter_has_child(iter)) {
++            if (sidebar_tree.is_row_expanded(path))
++                sidebar_tree.collapse_row(path);
++            else
++                sidebar_tree.expand_row(path, false);
++        }
++        return false;
++    }
++
++    private void a13_update_header(Page page) {
++        if (a13_header == null)
++            return;
++        bool photo = page is LibraryPhotoPage;
++        // "" not null: a null title lets the header centre the end buttons
++        a13_header.title = photo ? "" : page.get_page_name();
++        a13_back_button.visible = photo;
++        a13_sidebar_button.visible = !photo;
++        a13_menu_button.menu_model = page.get_menubar();
++    }
++
++    // a13: one step back (the header's button, the system's back = Alt+Left)
++    private bool a13_back() {
++        if (a13_menu_button != null && a13_menu_button.active) {
++            a13_menu_button.active = false;
++            return true;
++        }
++        LibraryPhotoPage? photo_page = get_current_page() as LibraryPhotoPage;
++        if (photo_page != null) {
++            photo_page.return_to_collection();
++            return true;
++        }
++        var sidebar = lookup_action("CommonDisplaySidebar");
++        if (sidebar.get_state().get_boolean()) {
++            sidebar.change_state(false);
++            return true;
++        }
++        return false;
+     }
+     
+     private bool is_sidebar_visible() {
+@@ -1089,7 +1213,8 @@
+         client_paned.pack2(right_vbox, true, false);
+         client_paned.set_position(Config.Facade.get_instance().get_sidebar_position());
+         // TODO: Calc according to layout's size, to give sidebar a maximum width
+-        stack.set_size_request(PAGE_MIN_WIDTH, -1);
++        // a13: no minimum on a phone (the thumbnails fit the width there)
++        stack.set_size_request(a13_narrow() ? -1 : PAGE_MIN_WIDTH, -1);
+         var scrolled = new Gtk.ScrolledWindow(null, null);
+         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC);
+         scrolled.add(extended_properties);
+@@ -1199,13 +1324,20 @@
+         page.switched_to();
+ 
+         Application.set_menubar (page.get_menubar ());
+-        set_show_menubar (true);
++        set_show_menubar (!a13_narrow());
++        a13_update_header(page);
+         var old = get_settings().gtk_shell_shows_menubar;
+         get_settings().gtk_shell_shows_menubar = !old;
+         get_settings().gtk_shell_shows_menubar = old;
+         
+         Gtk.Toolbar toolbar = page.get_toolbar();
+         if (toolbar != null) {
++            // a13: icons only on a phone; what does not fit goes into the overflow menu
++            if (a13_narrow()) {
++                toolbar.set_style(Gtk.ToolbarStyle.ICONS);
++                toolbar.set_icon_size(Gtk.IconSize.LARGE_TOOLBAR);
++                toolbar.set_show_arrow(true);
++            }
+             toolbar_revealer.add(toolbar);
+             toolbar.show_all();
+             toolbar_revealer.set_reveal_child (this.is_toolbar_visible ());
+@@ -1258,6 +1390,10 @@
+         Sidebar.PageRepresentative? page_rep = selectable as Sidebar.PageRepresentative;
+         if (page_rep != null)
+             switch_to_page(page_rep.get_page());
++
++        // a13: the phone's sidebar closes once an entry is picked
++        if (a13_narrow())
++            lookup_action("CommonDisplaySidebar").change_state(false);
+     }
+     
+     private void on_sidebar_selected_entry_removed(Sidebar.SelectableEntry selectable) {
+@@ -1359,6 +1495,13 @@
+     }
+     
+     public override bool key_press_event(Gdk.EventKey event) {
++        // a13: the system's back gesture sends Alt+Left
++        if (a13_narrow() && (event.state & Gdk.ModifierType.MOD1_MASK) != 0
++            && (event.keyval == Gdk.Key.Left || event.keyval == Gdk.Key.KP_Left)) {
++            a13_back();
++            return true;
++        }
++
+         if (sidebar_tree.has_focus && sidebar_tree.is_keypress_interpreted(event)
+             && sidebar_tree.key_press_event(event)) {
+             return true;
+diff -ruN a/src/main.vala b/src/main.vala
+--- a/src/main.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/main.vala	2026-12-02 15:12:39.896229770 +0000
+@@ -422,6 +422,10 @@
+ void main(string[] args) {
+     Application.timezone = new TimeZone.local();
+ 
++    // a13: GTK 3 uses the portal's file chooser (it fits a phone; GTK's own
++    // is 1077 points wide) only when asked to, and decides once, early
++    Environment.set_variable("GTK_USE_PORTAL", "1", false);
++
+     // Call AppDirs init *before* calling Gtk.init_with_args, as it will strip the
+     // exec file from the array
+     AppDirs.init(args[0]);
+diff -ruN a/src/MediaPage.vala b/src/MediaPage.vala
+--- a/src/MediaPage.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/MediaPage.vala	2026-12-02 15:12:39.891636277 +0000
+@@ -165,6 +165,9 @@
+         
+         get_view().items_altered.connect(on_media_altered);
+ 
++        if (AppWindow.a13_narrow())
++            size_allocate.connect(a13_fit_thumbnails);
++
+         get_view().freeze_notifications();
+         get_view().set_property(CheckerboardItem.PROP_SHOW_TITLES, 
+             Config.Facade.get_instance().get_display_photo_titles());
+@@ -376,6 +379,27 @@
+         return false;
+     }
+     
++    // a13: on a phone the thumbnails fill the page's width: three columns in
++    // portrait, one per ~180 points wider; no zoom slider
++    private int a13_fit_width = 0;
++
++    private void a13_fit_thumbnails(Gtk.Allocation allocation) {
++        if (allocation.width == a13_fit_width || allocation.width < 120)
++            return;
++        int width = allocation.width;
++        Idle.add(() => {
++            if (!is_in_view())
++                return false;
++            a13_fit_width = width;
++            int gutter = CheckerboardLayout.COLUMN_GUTTER_PADDING;
++            int columns = int.max(3, width / 180);
++            int scale = (width - 8 - gutter * (columns + 1)) / columns
++                - CheckerboardItem.get_max_width(0) - 2 * CheckerboardItem.BORDER_WIDTH;
++            set_thumb_size(scale.clamp(Thumbnail.MIN_SCALE, Thumbnail.MAX_SCALE));
++            return false;
++        });
++    }
++
+     public ZoomSliderAssembly create_zoom_slider_assembly() {
+         return new ZoomSliderAssembly();
+     }
+@@ -483,6 +507,13 @@
+ 
+     public override void switched_to() {
+         base.switched_to();
++
++        if (AppWindow.a13_narrow()) {
++            Gtk.Allocation allocation;
++            get_allocation(out allocation);
++            a13_fit_width = 0;
++            a13_fit_thumbnails(allocation);
++        }
+         
+         // set display options to match Configuration toggles (which can change while switched away)
+         get_view().freeze_notifications();
+diff -ruN a/src/PhotoPage.vala b/src/PhotoPage.vala
+--- a/src/PhotoPage.vala	2025-06-08 11:07:01.000000000 +0000
++++ b/src/PhotoPage.vala	2026-12-02 15:12:39.893186702 +0000
+@@ -543,7 +543,9 @@
+         Gtk.ToolItem group_wrapper = new Gtk.ToolItem();
+         group_wrapper.add(zoom_group);
+ 
+-        toolbar.insert(group_wrapper, -1);
++        // a13: on a phone the toolbar keeps its room for the tools and the arrows
++        if (!AppWindow.a13_narrow())
++            toolbar.insert(group_wrapper, -1);
+ 
+         separator = new Gtk.SeparatorToolItem();
+         separator.set_draw(false);
+@@ -1587,6 +1589,20 @@
+ 
+         // default behavior when photo isn't zoomed -- return false to start DnD operation
+         if (current_tool == null) {
++            // a13: on a phone no DnD; a sideways swipe moves between photos
++            if (AppWindow.a13_narrow()) {
++                a13_swipe_x = event.x;
++                a13_swipe_y = event.y;
++                a13_swipe_time = event.time;
++                // a touch that starts at the screen's side belongs to the
++                // system's back gesture (a strip 3 mm wide): no photo swipe
++                Gdk.Rectangle area = event.window.get_display().get_monitor_at_point(
++                    (int) event.x_root, (int) event.y_root).get_geometry();
++                a13_swipe_armed = event.x_root >= area.x + A13_SIDE
++                    && event.x_root < area.x + area.width - A13_SIDE;
++
++                return true;
++            }
+             return false;
+         }
+ 
+@@ -1601,7 +1617,29 @@
+         return true;
+     }
+     
++    // a13: where and when a touch began on the photo (narrow screen)
++    private bool a13_swipe_armed = false;
++    private double a13_swipe_x = 0;
++    private double a13_swipe_y = 0;
++    private uint32 a13_swipe_time = 0;
++    private const double A13_SIDE = 32;
++
+     protected override bool on_left_released(Gdk.EventButton event) {
++        if (a13_swipe_armed) {
++            a13_swipe_armed = false;
++            double dx = event.x - a13_swipe_x;
++            double dy = event.y - a13_swipe_y;
++            if (current_tool == null && Math.fabs(dx) > 48 && Math.fabs(dx) > 1.5 * Math.fabs(dy)
++                && event.time - a13_swipe_time < 800) {
++                if (dx < 0)
++                    on_next_photo();
++                else
++                    on_previous_photo();
++
++                return true;
++            }
++        }
++
+         if (is_pan_in_progress) {
+             Gdk.Point viewport_center = get_zoom_state().get_viewport_center();
+             int delta_x = ((int) event.x) - zoom_pan_start_point.x;
+@@ -2890,7 +2928,7 @@
+         return true;
+     }
+ 
+-    private void return_to_collection() {
++    public void return_to_collection() {
+         // Return to the previous page if it exists.
+         if (null != return_page)
+             LibraryWindow.get_app().switch_to_page(return_page);

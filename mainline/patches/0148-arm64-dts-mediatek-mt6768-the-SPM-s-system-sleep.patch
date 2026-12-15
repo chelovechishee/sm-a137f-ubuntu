@@ -1,0 +1,35 @@
+From b5117d04855e53e1c6f48f6922b3589a8cac615a Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 00:12:53 +0000
+Subject: [PATCH 148/151] arm64: dts: mediatek: mt6768: the SPM's system sleep
+
+A child of the SPM's syscon for mt6768-spm-sleep, which hands the
+secure world the sleep's flags and takes its registers from the parent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6768.dtsi | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dtsi b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+index 6a0e0f3bc..28efa33d3 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6768.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6768.dtsi
+@@ -630,6 +630,14 @@ power-domain@MT6768_POWER_DOMAIN_MFG_CORE1 {
+ 					};
+ 				};
+ 			};
++
++			/*
++			 * system sleep: the secure world programs the SPM, from
++			 * the flags the kernel hands it
++			 */
++			sleep {
++				compatible = "mediatek,mt6768-spm-sleep";
++			};
+ 		};
+ 
+ 		/* LK leaves it running: the kernel keeps it fed until userspace does */
+-- 
+2.53.0
+

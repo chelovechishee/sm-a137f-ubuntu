@@ -1,0 +1,11 @@
+# The torch (the SM5714's white:flash LED) for the person at the phone: the
+# quick settings' «Фонарик» (a13-phone@a13, torch.js) writes its brightness
+# (0 off, 1-8 the steps). The person's account is in plugdev (Ubuntu's
+# accountsservice puts every new account there). After 72-feedbackd.rules,
+# which takes every "*:flash" LED as a notification light (FEEDBACKD_TYPE=led,
+# the pattern trigger, group feedbackd; again at every change event): the
+# torch is not one. The property is cleared and that rule's commands are
+# replaced (RUN=), so feedbackd never blinks the 225 mA torch (its default
+# theme blinks a light for a missed call, a missed message, a low battery).
+ACTION!="remove", SUBSYSTEM=="leds", KERNEL=="white:flash", ENV{FEEDBACKD_TYPE}="", \
+  RUN="/bin/chgrp plugdev /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"

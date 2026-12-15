@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# systemd-shutdown's hook ($1 = poweroff|reboot|halt|kexec), after the file
+# systems are unmounted or read-only: at a power-off the RTC powers the
+# phone on a few minutes before the next alarm of Clocks
+exec /usr/sbin/a13-poweroff-alarm arm "$1"

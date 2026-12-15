@@ -1,0 +1,539 @@
+# The SM-A137F's mainline kernel, on top of allnoconfig:
+#   make allnoconfig KCONFIG_ALLCONFIG=<this file>
+# The phone's image also has a13.fragment.waydroid after this one
+# (mainline/build-kernel.sh adds it; WAYDROID=0 leaves it out).
+# Stage 0: the cores, the console on LK's framebuffer and in ramoops, an
+# initramfs. Nothing of the SoC's own blocks yet.
+CONFIG_LOCALVERSION="-a13"
+CONFIG_ARCH_MEDIATEK=y
+CONFIG_SMP=y
+CONFIG_NR_CPUS=8
+CONFIG_ARM64_VA_BITS_39=y
+CONFIG_RANDOMIZE_BASE=n
+CONFIG_PREEMPT=y
+CONFIG_NO_HZ_IDLE=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_LOG_BUF_SHIFT=18
+CONFIG_PRINTK=y
+CONFIG_PRINTK_TIME=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_MULTIUSER=y
+CONFIG_FUTEX=y
+CONFIG_EPOLL=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_EVENTFD=y
+CONFIG_SHMEM=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TTY=y
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
+CONFIG_UNIX98_PTYS=y
+CONFIG_MAGIC_SYSRQ=y
+# a panic restarts the phone after 20 s, into Samsung's kernel, which then
+# shows this one's console in /sys/fs/pstore
+CONFIG_PANIC_TIMEOUT=20
+
+# errata of the cores: Cortex-A55 r1p0 (cpu0-5), Cortex-A75 r3p1 (cpu6-7)
+CONFIG_ARM64_ERRATUM_1024718=y
+CONFIG_ARM64_ERRATUM_1530923=y
+
+# the screen: LK's framebuffer, through simpledrm (a DRM device for GDM and
+# mutter, which draw in software), a console with a large font (1080 pixels)
+CONFIG_DRM=y
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FB=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_FONTS=y
+CONFIG_FONT_TER16x32=y
+
+# the console in ramoops, where Samsung's kernel keeps its own
+CONFIG_MISC_FILESYSTEMS=y
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+
+# MediaTek's watchdog (TOPRGU): LK leaves it running, and without a driver
+# it resets the phone some seconds into the kernel
+CONFIG_WATCHDOG=y
+CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
+CONFIG_MEDIATEK_WATCHDOG=y
+
+# stage 1: the clocks (our MT6768 driver; MediaTek's clock code reads its
+# registers through syscon regmaps)
+CONFIG_MFD_SYSCON=y
+CONFIG_COMMON_CLK_MT6768=y
+
+# the eMMC: MediaTek's MSDC, the pins and its supply as LK left them
+CONFIG_PINCTRL=y
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+CONFIG_BLOCK=y
+CONFIG_MMC=y
+CONFIG_MMC_BLOCK=y
+CONFIG_MMC_MTK=y
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_EFI_PARTITION=y
+CONFIG_EXT4_FS=y
+
+# the USB port: MediaTek's MUSB and T-PHY, a configfs gadget with RNDIS
+# and an ACM console, as on Samsung's kernel; dual role (a device by
+# default, a host for USB OTG: see the SM5714's Type-C port below)
+CONFIG_USB_SUPPORT=y
+CONFIG_USB_GADGET=y
+CONFIG_NOP_USB_XCEIV=y
+CONFIG_USB_MUSB_HDRC=y
+CONFIG_USB_MUSB_DUAL_ROLE=y
+CONFIG_USB_MUSB_MEDIATEK=y
+CONFIG_MUSB_PIO_ONLY=y
+CONFIG_PHY_MTK_TPHY=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_RNDIS=y
+CONFIG_USB_CONFIGFS_ACM=y
+# FunctionFS: the MTP function (umtp-responder) that a13-mtp adds to that
+# gadget while the person lets a PC see the photos
+CONFIG_USB_CONFIGFS_F_FS=y
+CONFIG_NET=y
+CONFIG_INET=y
+CONFIG_UNIX=y
+CONFIG_PACKET=y
+
+# Ubuntu 24.04 on userdata: what systemd and the desktop need of a kernel
+CONFIG_CGROUPS=y
+CONFIG_MEMCG=y
+CONFIG_BLK_CGROUP=y
+CONFIG_CGROUP_SCHED=y
+CONFIG_FAIR_GROUP_SCHED=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CGROUP_FREEZER=y
+CONFIG_CPUSETS=y
+CONFIG_CGROUP_DEVICE=y
+CONFIG_CGROUP_CPUACCT=y
+CONFIG_CGROUP_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+CONFIG_PSI=y
+CONFIG_NAMESPACES=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+CONFIG_FHANDLE=y
+CONFIG_AUTOFS_FS=y
+CONFIG_INOTIFY_USER=y
+CONFIG_FANOTIFY=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+CONFIG_KEYS=y
+CONFIG_AIO=y
+CONFIG_IO_URING=y
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_MQUEUE=y
+CONFIG_CRYPTO=y
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_USER_API_SKCIPHER=y
+CONFIG_FW_LOADER=y
+CONFIG_IPV6=y
+CONFIG_NETDEVICES=y
+CONFIG_CONFIGFS_FS=y
+CONFIG_SCHED_AUTOGROUP=y
+CONFIG_SCHED_MC=y
+CONFIG_CHECKPOINT_RESTORE=y
+CONFIG_SWAP=y
+CONFIG_BLK_DEV=y
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_MQ_IOSCHED_DEADLINE=y
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_FB_DEVICE=y
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+
+# stage 2: our MT6768 pin controller (pins, GPIOs, external interrupts),
+# debugfs to compare its view of the pins with Samsung's kernel
+CONFIG_PINCTRL_MT6768=y
+CONFIG_GPIOLIB=y
+CONFIG_GPIO_CDEV=y
+CONFIG_DEBUG_FS=y
+# the PMIC (MT6358) behind MediaTek's PMIC wrapper: its RTC, regulators
+# (read only: none is described, so none is switched), Power and Volume
+# Down; Volume Up on the SoC's keypad
+CONFIG_RESET_CONTROLLER=y
+CONFIG_MTK_PMIC_WRAP=y
+CONFIG_MFD_MT6397=y
+CONFIG_REGULATOR_MT6358=y
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_DRV_MT6397=y
+CONFIG_INPUT_KEYBOARD=y
+CONFIG_KEYBOARD_MTK_PMIC=y
+CONFIG_KEYBOARD_MT6779=y
+CONFIG_RTC_HCTOSYS=y
+CONFIG_RTC_INTF_SYSFS=y
+CONFIG_RTC_INTF_PROC=y
+CONFIG_RTC_INTF_DEV=y
+# /dev/mem for reading registers by hand, but only I/O memory no driver
+# holds (/proc/iomem): never RAM, never a driver's registers. No program
+# of the image uses /dev/mem.
+CONFIG_DEVMEM=y
+CONFIG_STRICT_DEVMEM=y
+CONFIG_IO_STRICT_DEVMEM=y
+# the touchscreen: Himax HX83112F on SPI4 (our driver), its firmware from
+# /lib/firmware
+CONFIG_SPI=y
+CONFIG_SPI_MASTER=y
+CONFIG_SPI_MT65XX=y
+# spi-mt65xx gates its clock after probe and ungates it through runtime
+# PM only: without PM no transfer ever starts
+CONFIG_PM=y
+CONFIG_INPUT_TOUCHSCREEN=y
+CONFIG_TOUCHSCREEN_HIMAX_HX83112F=y
+# I2C: the SoC's controllers (i2c-mt65xx), and /dev/i2c-* for bringing
+# the SM5714 up
+CONFIG_I2C=y
+CONFIG_I2C_MT65XX=y
+CONFIG_I2C_CHARDEV=y
+# the SM5714's charger and fuel gauge (our drivers): the battery in UPower
+CONFIG_POWER_SUPPLY=y
+CONFIG_CHARGER_SM5714=y
+CONFIG_BATTERY_SM5714=y
+# the backlight: the KTZ8864 on I2C2 (an LM36274 to the TI LMU drivers),
+# its LED current as a backlight device (the panel driver below drives it)
+CONFIG_NEW_LEDS=y
+CONFIG_LEDS_CLASS=y
+CONFIG_MFD_TI_LMU=y
+CONFIG_LEDS_LM36274=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_BACKLIGHT_LED=y
+# GPU: Mali-G52 MC2 on Panfrost, its power domains (SCPSYS), clock gate
+# (MFGCFG), the MT6358's VGPU/VSRAM_GPU coupled by MediaTek's coupler
+CONFIG_MTK_SCPSYS_PM_DOMAINS=y
+CONFIG_COMMON_CLK_MT6768_MFGCFG=y
+CONFIG_MTK_REGULATOR_COUPLER=y
+CONFIG_PM_DEVFREQ=y
+CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y
+CONFIG_DRM_PANFROST=y
+# sleep: suspend to idle (s2idle). The cores stay in WFI (no cpuidle driver
+# yet), the devices are suspended, the PMIC's power key (pwrap EINT 144) and
+# the RTC alarm wake the phone. ATF also offers PSCI SYSTEM_SUSPEND ("deep"
+# in /sys/power/mem_sleep), never used by Samsung's kernel and untested
+# here: mem_sleep_default=s2idle on the command line and MemorySleepMode=
+# s2idle in systemd keep it out of the way. PM_SLEEP brings CPU hotplug
+# (PSCI CPU_OFF) along. PM_DEBUG: /sys/power/pm_test, pm_print_times
+CONFIG_SUSPEND=y
+CONFIG_PM_DEBUG=y
+# Sound: the MT6768's audio front end (the MT8183's driver), the MT6358
+# codec, the AW88230 speaker amplifier on I2C6, the machine driver
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_MEDIATEK=y
+CONFIG_SND_SOC_MT8183=y
+CONFIG_SND_SOC_MT6768_MT6358=y
+CONFIG_SND_SOC_MT6358=y
+CONFIG_SND_SOC_AW88230=y
+CONFIG_COMMON_CLK_MT6768_AUDSYS=y
+CONFIG_SND_PCM_TIMER=y
+CONFIG_SND_HRTIMER=y
+CONFIG_SND_DYNAMIC_MINORS=y
+CONFIG_SND_PROC_FS=y
+CONFIG_SND_VERBOSE_PROCFS=y
+CONFIG_SND_CTL_FAST_LOOKUP=y
+# CONNSYS (Wi-Fi/Bluetooth): our driver; the SPM's power domains
+# (CONFIG_MTK_SCPSYS_PM_DOMAINS) are above
+CONFIG_MTK_CONNSYS=y
+# GNSS over CONNSYS: the GPS channel (STP 2) as /dev/stpgps for Samsung's
+# mnld run from /vendor (tools/gnss)
+CONFIG_MTK_CONNSYS_GPS=y
+# System sleep through the SPM: probe and LK's DRAM type only at boot; the
+# firmware starts only by hand (debugfs fw_start), mode 0 by default
+CONFIG_MTK_MT6768_SPM_SLEEP=y
+# Samsung's vendor partition, mapped out of super (a13-lpmap, dmsetup) and
+# mounted read-only at /vendor: the firmware of CONNSYS and its configs
+CONFIG_MD=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_F2FS_FS=y
+# the display: mediatek-drm built in, taking the screen over from
+# simpledrm at boot (MMSYS clocks, the DIS power domain, the display
+# mutex, OVL0/RDMA0/DSI0, the MIPI D-PHY, the BOE/HX83112F panel and its
+# brightness). Buffers come from contiguous memory while no IOMMU driver
+# is there. To boot with simpledrm only: initcall_blacklist=mtk_drm_init
+CONFIG_MTK_MMSYS=y
+CONFIG_COMMON_CLK_MT6768_MMSYS=y
+CONFIG_CMA=y
+CONFIG_DMA_CMA=y
+CONFIG_CMA_SIZE_MBYTES=128
+CONFIG_DRM_MEDIATEK=y
+CONFIG_PHY_MTK_MIPI_DSI=y
+CONFIG_DRM_PANEL_HIMAX_HX83112F=y
+# a CPU stuck on a hung bus (a hard lockup) panics with nmi_watchdog=panic
+# (make-boot.sh; BOOTPARAM_HARDLOCKUP_PANIC below makes it the default) and
+# the phone restarts, its trace in ramoops; without the detector it would
+# hang while the other CPUs keep the watchdog fed
+CONFIG_DEBUG_KERNEL=y
+CONFIG_SOFTLOCKUP_DETECTOR=y
+CONFIG_HARDLOCKUP_DETECTOR=y
+CONFIG_DETECT_HUNG_TASK=y
+# Wi-Fi: cfg80211/mac80211 and mt76's MT7615/MT7663 driver with the MT6768
+# glue (MT7615E needs the PCI core, though the SoC has no PCIe). Its
+# firmware and calibration come from the phone at run time
+# (a13-wifi-mainline)
+CONFIG_WIRELESS=y
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_WLAN=y
+CONFIG_WLAN_VENDOR_MEDIATEK=y
+CONFIG_PCI=y
+CONFIG_MT7615E=y
+CONFIG_MT6768_WMAC=y
+# Bluetooth over CONNSYS: BlueZ's kernel side and our HCI driver. rfkill:
+# the core registers hci0 with it; GNOME's Bluetooth switch and airplane
+# mode (gsd-rfkill) and systemd-rfkill work through /dev/rfkill
+CONFIG_BT=y
+CONFIG_BT_BREDR=y
+CONFIG_BT_LE=y
+CONFIG_BT_RFCOMM=y
+CONFIG_BT_RFCOMM_TTY=y
+CONFIG_BT_BNEP=y
+CONFIG_BT_DEBUGFS=y
+CONFIG_BT_MTKCONNSYS=y
+CONFIG_RFKILL=y
+# the cellular modem, MD1: our CCCI driver (drivers/soc/mediatek/ccci);
+# a13-mdinit starts it and serves its NVRAM, a13-ril runs the calls
+CONFIG_MTK_CCCI_MT6768=y
+# thermal: the core, OF zones, emulation, the GPU's devfreq cooling, LK's
+# efuse table, the AUXADC, the thermal controller and the board NTC
+CONFIG_THERMAL=y
+CONFIG_THERMAL_OF=y
+# the power allocator (IPA) holds the zones at their targets with the
+# devices' energy models; step_wise stays available through sysfs
+CONFIG_ENERGY_MODEL=y
+CONFIG_THERMAL_GOV_POWER_ALLOCATOR=y
+CONFIG_THERMAL_GOV_STEP_WISE=y
+CONFIG_THERMAL_DEFAULT_GOV_POWER_ALLOCATOR=y
+CONFIG_THERMAL_EMULATION=y
+# a critical trip powers off in order; if that hangs, force it after 10 s
+CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=10000
+CONFIG_DEVFREQ_THERMAL=y
+CONFIG_NVMEM=y
+CONFIG_NVMEM_SYSFS=y
+# the efuse reads as zeros from Linux: LK's copy of it instead, from LK's
+# DTB that the boot wrapper keeps (built in: it uses libfdt)
+CONFIG_NVMEM_MTK_LK_DEVINFO=y
+CONFIG_IIO=y
+CONFIG_MEDIATEK_MT6577_AUXADC=y
+CONFIG_MTK_THERMAL=y
+CONFIG_MTK_SOC_THERMAL=y
+CONFIG_GENERIC_ADC_THERMAL=y
+# the MT6358's own ADC: the PMIC's temperature (a thermal zone), the
+# battery's voltage and more
+CONFIG_MEDIATEK_MT6359_AUXADC=y
+# CPU frequency scaling, schedutil by default: the core, the governors,
+# the stats and the CPU cooling devices; the MCUSYS muxes. The daily caps
+# (little 1.5 GHz, big 1.8 GHz) are set at boot by tmpfiles.d
+CONFIG_CPU_FREQ=y
+CONFIG_CPU_FREQ_STAT=y
+CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
+CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
+CONFIG_CPU_FREQ_GOV_POWERSAVE=y
+CONFIG_CPU_FREQ_GOV_USERSPACE=y
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
+CONFIG_CPU_THERMAL=y
+CONFIG_CPU_FREQ_THERMAL=y
+CONFIG_ARM_MEDIATEK_CPUFREQ=y
+CONFIG_COMMON_CLK_MT6768_MCUSYS=y
+
+# memory: compressed swap in RAM (zram, zstd by default, lz4 to choose),
+# compaction for the contiguous buffers of the display and the GPU, the
+# multi-generational LRU, which reclaims better under pressure; systemd-oomd
+# needs PSI and the memory cgroup, both above. The zram device itself comes
+# from systemd-zram-generator. memtest=1 on the command line tests the free
+# memory once at boot.
+CONFIG_COMPACTION=y
+CONFIG_ZSMALLOC=y
+CONFIG_ZRAM=y
+CONFIG_ZRAM_BACKEND_LZ4=y
+CONFIG_ZRAM_BACKEND_ZSTD=y
+CONFIG_ZRAM_DEF_COMP_ZSTD=y
+CONFIG_CRYPTO_LZ4=y
+CONFIG_CRYPTO_ZSTD=y
+CONFIG_LRU_GEN=y
+CONFIG_LRU_GEN_ENABLED=y
+CONFIG_MEMTEST=y
+
+# snaps: squashfs images on loop devices with every compressor snaps use,
+# FUSE (the document portal, gvfs, sshfs, squashfuse), overlayfs. AppArmor
+# as the major LSM, with Ubuntu's profiles and snapd's confinement;
+# Landlock (localsearch's extractors, other sandboxes) and Yama (ptrace
+# scope) beside it. AppArmor brings audit, SECURITYFS and the path and
+# network hooks.
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XATTR=y
+CONFIG_SQUASHFS_ZLIB=y
+CONFIG_SQUASHFS_LZ4=y
+CONFIG_SQUASHFS_LZO=y
+CONFIG_SQUASHFS_XZ=y
+CONFIG_SQUASHFS_ZSTD=y
+CONFIG_FUSE_FS=y
+CONFIG_OVERLAY_FS=y
+CONFIG_SECURITY=y
+CONFIG_SECURITYFS=y
+CONFIG_SECURITY_NETWORK=y
+CONFIG_SECURITY_PATH=y
+CONFIG_AUDIT=y
+CONFIG_SECURITY_APPARMOR=y
+CONFIG_SECURITY_APPARMOR_INTROSPECT_POLICY=y
+CONFIG_SECURITY_APPARMOR_HASH=y
+CONFIG_SECURITY_APPARMOR_HASH_DEFAULT=y
+CONFIG_SECURITY_APPARMOR_PARANOID_LOAD=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_SECURITY_YAMA=y
+CONFIG_DEFAULT_SECURITY_APPARMOR=y
+CONFIG_LSM="landlock,yama,apparmor"
+
+# a hard lockup panics by default (the buddy detector: each CPU watches the
+# next one's timer interrupts); nmi_watchdog=panic on the command line says
+# the same, nmi_watchdog=nopanic turns it off for one boot
+CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
+# the watchdog's state in /sys/class/watchdog/watchdog0 (timeout, timeleft,
+# state), to check systemd's RuntimeWatchdogSec without wdctl
+CONFIG_WATCHDOG_SYSFS=y
+
+# input from user space and HID: uinput (BlueZ turns the AVRCP buttons of a
+# headset into key presses through it; synthetic touches for tests), the HID
+# core with the generic driver, uhid (BlueZ's HID over GATT: BLE keyboards,
+# mice, remotes), HIDP (classic Bluetooth keyboards and mice) and the USB
+# HID transport (keyboards and mice through a USB OTG adapter), hidraw, and
+# the HID drivers of common USB keyboards, mice and receivers (Logitech's
+# Unifying ones among them) whose quirks the generic driver lacks.
+CONFIG_INPUT_MISC=y
+CONFIG_INPUT_UINPUT=y
+# the vibrator: the motor on the MT6358's VIBR LDO as a force-feedback
+# rumble device
+CONFIG_INPUT_REGULATOR_HAPTIC=y
+CONFIG_HID_SUPPORT=y
+CONFIG_HID=y
+CONFIG_HID_GENERIC=y
+CONFIG_UHID=y
+CONFIG_BT_HIDP=y
+CONFIG_USB=y
+CONFIG_USB_HID=y
+CONFIG_HIDRAW=y
+CONFIG_LEDS_CLASS_MULTICOLOR=y
+CONFIG_HID_A4TECH=y
+CONFIG_HID_APPLE=y
+CONFIG_HID_CHERRY=y
+CONFIG_HID_CHICONY=y
+CONFIG_HID_KENSINGTON=y
+CONFIG_HID_LOGITECH=y
+CONFIG_HID_LOGITECH_DJ=y
+CONFIG_HID_LOGITECH_HIDPP=y
+CONFIG_HID_MICROSOFT=y
+CONFIG_HID_MULTITOUCH=y
+
+# USB OTG: the SM5714's Type-C port (CC only, our driver) sets the MUSB's
+# role and the charger's VBUS out; USB flash drives and disks (SCSI disks
+# over usb-storage), NTFS too (ntfs3; FAT and exFAT below)
+CONFIG_TYPEC=y
+CONFIG_TYPEC_SM5714=y
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+# as the OTG kernel was configured (olddefconfig's defaults): /dev/bsg and
+# /proc/scsi
+CONFIG_BLK_DEV_BSG=y
+CONFIG_SCSI_PROC_FS=y
+CONFIG_USB_STORAGE=y
+CONFIG_NTFS3_FS=y
+
+# CPU idle: PSCI CPU_SUSPEND into the cores' power-down state (the DT's
+# idle-states), the menu governor (teo through cpuidle.governor=teo).
+# The arch timer stops in it: the SoC's system timer (timer-mediatek,
+# MTK_TIMER, built in with ARCH_MEDIATEK) is the broadcast timer then.
+CONFIG_CPU_IDLE=y
+CONFIG_CPU_IDLE_GOV_MENU=y
+CONFIG_CPU_IDLE_GOV_TEO=y
+CONFIG_ARM_PSCI_CPUIDLE=y
+
+# the accelerometer for screen rotation (iio-sensor-proxy): ST's sensor
+# drivers on SPI (the A13's LIS2DLC12, a LIS2DS12 to them), on GPIO13-16
+# bit-banged (spi-gpio), while SPI5 on the same pins reads nothing.
+# spidev only to bind by hand (driver_override) while it is brought up.
+# It and the magnetometer are disabled in the DT for now (only zeros back).
+CONFIG_IIO_ST_ACCEL_3AXIS=y
+CONFIG_IIO_ST_ACCEL_SPI_3AXIS=y
+CONFIG_SPI_GPIO=y
+CONFIG_SPI_SPIDEV=y
+# the magnetometer (AK09918C on I2C7) for iio-sensor-proxy's compass
+CONFIG_AK8975=y
+
+# event tracing (tracefs in /sys/kernel/tracing): the kernel's tracepoints
+# only, no function tracer. For measuring wake-up costs on the phone: the
+# GPU's runtime resume (rpm events), the cores' idle states and clock
+# changes (power events), who wakes whom (sched events). Nothing runs until
+# an event is switched on; the ring buffer is allocated on first use.
+CONFIG_FTRACE=y
+CONFIG_ENABLE_DEFAULT_TRACERS=y
+
+# utilization clamping: a task's or a cgroup's minimum (and maximum) CPU
+# utilization as the scheduler sees it. With schedutil and the energy-aware
+# scheduler a minimum makes the clock rise at once when the task wakes and
+# places it on a core big enough for it: cpu.uclamp.min=50 on GNOME Shell's
+# cgroup puts its threads on the A75 cores at 1.3 GHz or more while it runs,
+# instead of an A55 at 500 MHz that ramps up over tens of milliseconds.
+CONFIG_UCLAMP_TASK=y
+CONFIG_UCLAMP_TASK_GROUP=y
+
+# the cameras: the CAM power domain's clock gates, the S2MPB03 camera power
+# chip, the front S5K4HAYX and the rear S5KJN1 (our drivers; the rear's I2C
+# bit-banged on GPIO), and our SENINF + CAMSV raw capture driver, a media
+# controller device with V4L2 subdevices for libcamera
+CONFIG_COMMON_CLK_MT6768_CAMSYS=y
+CONFIG_I2C_GPIO=y
+CONFIG_REGULATOR_S2MPB03=y
+CONFIG_MEDIA_SUPPORT=y
+CONFIG_MEDIA_SUPPORT_FILTER=y
+CONFIG_MEDIA_CAMERA_SUPPORT=y
+CONFIG_MEDIA_PLATFORM_SUPPORT=y
+CONFIG_MEDIA_CONTROLLER=y
+CONFIG_VIDEO_V4L2_SUBDEV_API=y
+CONFIG_VIDEO_CAMERA_SENSOR=y
+CONFIG_VIDEO_S5K4HAYX=y
+CONFIG_VIDEO_S5KJN1=y
+CONFIG_MEDIA_PLATFORM_DRIVERS=y
+CONFIG_V4L_PLATFORM_DRIVERS=y
+CONFIG_VIDEO_MEDIATEK_CAM_MT6768=y
+# as the camera kernels were configured (olddefconfig's defaults): the
+# media drivers' autoselect, the lens drivers' menu, the I2C muxes
+CONFIG_MEDIA_SUBDRV_AUTOSELECT=y
+CONFIG_MEDIA_HIDE_ANCILLARY_SUBDRV=y
+CONFIG_VIDEO_CAMERA_LENS=y
+# the rear camera's focus motor: our Fitipower FP5529 voice coil driver
+CONFIG_VIDEO_FP5529=y
+CONFIG_I2C_MUX=y
+
+# FAT and exFAT, for a microSD card (MSDC1) and USB drives (OTG): the
+# names in UTF-8, the code pages of old cards (437, and 866 for Russian
+# short names)
+CONFIG_VFAT_FS=y
+CONFIG_MSDOS_FS=y
+CONFIG_FAT_DEFAULT_IOCHARSET="utf8"
+CONFIG_EXFAT_FS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_CODEPAGE_866=y
+CONFIG_NLS_ISO8859_1=y
+CONFIG_NLS_UTF8=y

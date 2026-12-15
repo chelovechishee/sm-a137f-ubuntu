@@ -1,0 +1,85 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# a13-ssh-home: ssh takes the password (the lock screen PIN) only while the
+# phone is on a home Wi-Fi network; elsewhere keys only
+# (/etc/ssh/sshd_config.d/20-a13-home-password.conf).
+#
+#   a13-ssh-home              which networks are home, and the state now
+#   a13-ssh-home add          the Wi-Fi network the phone is on now is home
+#   a13-ssh-home remove [UUID]  that one (or the current one) is not
+#   a13-ssh-home refresh      (NetworkManager's dispatcher, at every change)
+#
+# A network is NetworkManager's connection (its UUID), not its name: a
+# WPA network the phone joins with its saved key, so another network that
+# only takes the same name is not home.
+set -u
+LIST=/etc/a13/ssh-home
+RUN=/run/sshd-a13-home.conf
+
+[ "$(id -u)" = 0 ] || { echo "a13-ssh-home: run it as root (sudo)" >&2; exit 1; }
+
+wifi_now() {	# "UUID DEVICE NAME" of each active Wi-Fi connection
+	nmcli -t -f UUID,TYPE,DEVICE,NAME con show --active 2>/dev/null |
+		awk -F: '$2 == "802-11-wireless" { n = $4; for (i = 5; i <= NF; i++) n = n ":" $i; print $1, $3, n }'
+}
+
+is_home() { grep -qxF "$1" "$LIST" 2>/dev/null; }
+
+refresh() {
+	local addrs="" uuid dev name a want have
+	while read -r uuid dev name; do
+		[ -n "$uuid" ] && is_home "$uuid" || continue
+		for a in $(ip -o addr show dev "$dev" scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}'); do
+			addrs="${addrs:+$addrs,}$a"
+		done
+	done < <(wifi_now)
+	want=""
+	[ -n "$addrs" ] && want=$(printf '# a13-ssh-home: the phone is on a home Wi-Fi network\nMatch LocalAddress %s\n\tPasswordAuthentication yes' "$addrs")
+	have=$(cat "$RUN" 2>/dev/null)
+	[ "$want" = "$have" ] && return 0
+	if [ -n "$want" ]; then
+		printf '%s\n' "$want" > "$RUN.new" && mv -f "$RUN.new" "$RUN"
+	else
+		rm -f "$RUN"
+	fi
+	if ! sshd -t 2>/dev/null; then	# never leave ssh unable to start
+		rm -f "$RUN"
+		logger -t a13-ssh-home "sshd -t failed: password over ssh stays off"
+	fi
+	systemctl try-reload-or-restart ssh.service
+	if [ -f "$RUN" ]; then
+		logger -t a13-ssh-home "home Wi-Fi: ssh takes the password on $addrs"
+	else
+		logger -t a13-ssh-home "not on a home Wi-Fi: ssh takes keys only"
+	fi
+}
+
+case "${1:-}" in
+"")
+	echo "home networks:"
+	[ -s "$LIST" ] || echo "  none"
+	while read -r u; do
+		[ -n "$u" ] && echo "  $u $(nmcli -g connection.id con show "$u" 2>/dev/null)"
+	done < <(cat "$LIST" 2>/dev/null)
+	if [ -f "$RUN" ]; then
+		echo "now: on a home Wi-Fi, ssh takes the password ($(sed -n 's/^Match LocalAddress //p' "$RUN"))"
+	else
+		echo "now: ssh takes keys only"
+	fi ;;
+add)
+	read -r uuid _ name < <(wifi_now)
+	[ -n "${uuid:-}" ] || { echo "a13-ssh-home: not on a Wi-Fi network now" >&2; exit 1; }
+	mkdir -p "$(dirname "$LIST")"
+	is_home "$uuid" || echo "$uuid" >> "$LIST"
+	echo "home: $name ($uuid)"
+	refresh ;;
+remove)
+	uuid=${2:-}
+	[ -n "$uuid" ] || read -r uuid _ < <(wifi_now)
+	[ -n "${uuid:-}" ] || { echo "a13-ssh-home: which network? (a13-ssh-home lists them)" >&2; exit 1; }
+	[ -f "$LIST" ] && { grep -vxF "$uuid" "$LIST" > "$LIST.new"; mv -f "$LIST.new" "$LIST"; }
+	echo "not home: $uuid"
+	refresh ;;
+refresh) refresh ;;
+*) echo "usage: a13-ssh-home [add | remove [UUID] | refresh]" >&2; exit 2 ;;
+esac

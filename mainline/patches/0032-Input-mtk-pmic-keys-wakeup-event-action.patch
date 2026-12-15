@@ -1,0 +1,104 @@
+From 8fca6e84f44ad04c4a1cf3d9ffc51a4e6a8f310f Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:10:34 +0000
+Subject: [PATCH 32/84] Input: mtk-pmic-keys: wakeup-event-action
+
+A key with a release interrupt of its own (the MT6358's) may now wake the
+system on its press only, or on its release only, as gpio-keys allows:
+"wakeup-event-action" arms only that interrupt for wake-up. A key with
+one interrupt for both still wakes on either.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/keyboard/mtk-pmic-keys.c | 42 +++++++++++++++++---------
+ 1 file changed, 28 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
+index 6921d977a..33548ee6e 100644
+--- a/drivers/input/keyboard/mtk-pmic-keys.c
++++ b/drivers/input/keyboard/mtk-pmic-keys.c
+@@ -20,6 +20,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <dt-bindings/input/gpio-keys.h>
+ 
+ #define MTK_PMIC_RST_DU_MASK	GENMASK(9, 8)
+ #define MTK_PMIC_PWRKEY_RST	BIT(6)
+@@ -146,6 +147,7 @@ struct mtk_pmic_keys_info {
+ 	int irq;
+ 	int irq_r; /* optional: release irq if different */
+ 	bool wakeup:1;
++	u32 wakeup_event_action; /* EV_ACT_*: press, release or both */
+ };
+ 
+ struct mtk_pmic_keys {
+@@ -267,18 +269,31 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
+ 	return 0;
+ }
+ 
++/*
++ * A key with a release interrupt of its own may wake the system on the
++ * press only, or on the release only; one with a single interrupt for both
++ * wakes on either.
++ */
++static void mtk_pmic_keys_set_wake(struct mtk_pmic_keys_info *info, bool on)
++{
++	bool has_irq_r = info->irq_r > 0;
++
++	if (!info->wakeup)
++		return;
++
++	if (!has_irq_r || info->wakeup_event_action != EV_ACT_DEASSERTED)
++		irq_set_irq_wake(info->irq, on);
++	if (has_irq_r && info->wakeup_event_action != EV_ACT_ASSERTED)
++		irq_set_irq_wake(info->irq_r, on);
++}
++
+ static int mtk_pmic_keys_suspend(struct device *dev)
+ {
+ 	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
+ 	int index;
+ 
+-	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
+-		if (keys->keys[index].wakeup) {
+-			enable_irq_wake(keys->keys[index].irq);
+-			if (keys->keys[index].irq_r > 0)
+-				enable_irq_wake(keys->keys[index].irq_r);
+-		}
+-	}
++	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++)
++		mtk_pmic_keys_set_wake(&keys->keys[index], true);
+ 
+ 	return 0;
+ }
+@@ -288,13 +303,8 @@ static int mtk_pmic_keys_resume(struct device *dev)
+ 	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
+ 	int index;
+ 
+-	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
+-		if (keys->keys[index].wakeup) {
+-			disable_irq_wake(keys->keys[index].irq);
+-			if (keys->keys[index].irq_r > 0)
+-				disable_irq_wake(keys->keys[index].irq_r);
+-		}
+-	}
++	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++)
++		mtk_pmic_keys_set_wake(&keys->keys[index], false);
+ 
+ 	return 0;
+ }
+@@ -396,6 +406,10 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
+ 		if (of_property_read_bool(child, "wakeup-source"))
+ 			keys->keys[index].wakeup = true;
+ 
++		keys->keys[index].wakeup_event_action = EV_ACT_ANY;
++		of_property_read_u32(child, "wakeup-event-action",
++				     &keys->keys[index].wakeup_event_action);
++
+ 		error = mtk_pmic_key_setup(keys, &keys->keys[index]);
+ 		if (error)
+ 			return error;
+-- 
+2.53.0
+

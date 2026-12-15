@@ -1,0 +1,110 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""fake-gnss-run: a stand-in for a13-gnss-run for tests on the PC and the
+twin (no receiver there). It takes the same arguments a13-location gives
+(-t 0 --nmea-out PATH; --stop) and writes a MADE-UP track to the FIFO in
+$A13_GNSS_NMEA_FIFO (the real one writes it inside its Android root): first
+FAKE_SEARCH seconds (default 20) of sentences without a fix, then GGA + RMC
+once a second on a 150 m circle around a public place far from anyone here
+(the Greenwich meridian line, FAKE_LAT/FAKE_LON to move it). It never reads
+a receiver and holds no real position. Each start and stop is appended to
+$FAKE_DIR/events (default /run/fake-gnss), so that a test can see when the
+"receiver" was on.
+"""
+import math
+import os
+import signal
+import sys
+import time
+
+D = os.environ.get('FAKE_DIR', '/run/fake-gnss')
+PIDFILE = os.path.join(D, 'pid')
+
+
+def event(what):
+    os.makedirs(D, exist_ok=True)
+    with open(os.path.join(D, 'events'), 'a') as f:
+        f.write(f'{time.time():.1f} {what}\n')
+
+
+def nmea(body):
+    cs = 0
+    for ch in body.encode():
+        cs ^= ch
+    return f'${body}*{cs:02X}'
+
+
+def ddmm(v, pos, neg, width):
+    h = pos if v >= 0 else neg
+    v = abs(v)
+    d = int(v)
+    return f'{d:0{width}d}{(v - d) * 60:07.4f}', h
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ['--stop']:
+        try:
+            os.kill(int(open(PIDFILE).read()), signal.SIGTERM)
+            print('fake-gnss-run: asked to stop')
+        except (OSError, ValueError):
+            pass
+        return 0
+    out = args[args.index('--nmea-out') + 1] if '--nmea-out' in args else None
+    fifo = os.environ.get('A13_GNSS_NMEA_FIFO') or out
+    os.makedirs(D, exist_ok=True)
+    if os.path.exists(PIDFILE):
+        try:
+            os.kill(int(open(PIDFILE).read()), 0)
+            print('fake-gnss-run: a session is running', file=sys.stderr)
+            return 1
+        except (OSError, ValueError):
+            pass
+    with open(PIDFILE, 'w') as f:
+        f.write(str(os.getpid()))
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *a: stop.append(1))
+    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    event('on')
+    search = float(os.environ.get('FAKE_SEARCH', '20'))
+    lat0 = float(os.environ.get('FAKE_LAT', '51.4779'))
+    lon0 = float(os.environ.get('FAKE_LON', '-0.0015'))
+    t0 = time.time()
+    fixed = False
+    while not stop:
+        now = time.time()
+        tm = time.gmtime(now)
+        hms = time.strftime('%H%M%S', tm) + '.00'
+        date = time.strftime('%d%m%y', tm)
+        lines = [nmea('GPGSV,1,1,04,05,40,083,38,13,62,201,41,15,22,305,35,24,11,040,33')]
+        if now - t0 < search:
+            lines += [nmea(f'GPGGA,{hms},,,,,0,00,99.9,,M,,M,,'),
+                      nmea(f'GPRMC,{hms},V,,,,,,,{date},,,N')]
+        else:
+            if not fixed:
+                fixed = True
+                event('fix')
+            a = (now - t0) / 120 * 2 * math.pi          # once round in 2 min
+            lat = lat0 + 150 / 111320 * math.sin(a)
+            lon = lon0 + 150 / (111320 * math.cos(math.radians(lat0))) * math.cos(a)
+            la, ns = ddmm(lat, 'N', 'S', 2)
+            lo, ew = ddmm(lon, 'E', 'W', 3)
+            course = (math.degrees(-a) + 360) % 360
+            lines += [nmea(f'GPGGA,{hms},{la},{ns},{lo},{ew},1,08,0.9,12.0,M,45.0,M,,'),
+                      nmea(f'GPRMC,{hms},A,{la},{ns},{lo},{ew},0.8,{course:.1f},{date},,,A')]
+        for line in lines:
+            try:
+                os.write(fd, (line + '\r\n').encode())
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                stop.append(1)
+        time.sleep(1)
+    event('off')
+    os.unlink(PIDFILE)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

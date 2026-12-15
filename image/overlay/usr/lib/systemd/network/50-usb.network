@@ -1,0 +1,15 @@
+# The USB network to the PC (RNDIS gadget set up by the initramfs): the
+# phone is 172.16.42.1 and gives the PC an address.
+[Match]
+Name=rndis0
+
+[Network]
+Address=172.16.42.1/24
+DHCPServer=yes
+IPv6AcceptRA=no
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=20
+EmitDNS=no
+EmitRouter=no

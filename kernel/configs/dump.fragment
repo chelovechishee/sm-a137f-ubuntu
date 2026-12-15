@@ -1,0 +1,8 @@
+# The kernel of the raw-partition dump (boot/initramfs): Samsung's
+# a13ve_defconfig as it is, plus what a busybox init needs.
+
+# /dev filled by the kernel: Samsung's config has no devtmpfs (ueventd did it)
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+# Samsung's DEFEX checks root processes against Android's rules
+# CONFIG_SECURITY_DEFEX is not set
