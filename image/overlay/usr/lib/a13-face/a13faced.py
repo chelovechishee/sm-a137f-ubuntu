@@ -51,24 +51,14 @@
 #       (text: what to do, a key the Shell words in the person's language:
 #       'wink', 'turn', 'look', 'dark', 'closer'; logic.py HINT_*), then
 #       the result.
-#       While it runs, in a dark room (light.py), also Status('fill', '{"level": ..}'):
-#       the Shell lights the face with the screen until the result comes;
-#       and in a dim or dark room Status('light', '{"id", "stops", "hold",
-#       "hold_max", "glide", "level", "band"}'): the Shell lays a luminous
-#       band along the screen's edge at the first stop and calls LightAt
-#       when it painted it there; a13-faced answers Status('light-next',
-#       '{"id", "k"}') once the camera gave LIGHT_FRAMES clean frames of
-#       stop k, and the band glides on along the edge (or by itself after
-#       hold_max ms). After the last stop the Shell calls LightShown with
-#       all the times. The result's Status ends both, whatever the result.
-#   LightAt(u id, u k, x at) -> ()
-#       the band of sequence `id` was first painted at rest at stop k at
-#       `at` (CLOCK_MONOTONIC microseconds, the Shell's after-paint).
-#   LightShown(u id, a(xx) times) -> ()
-#       for each stop of sequence `id`: when the band was first painted at
-#       rest there and when it was first painted moving on (CLOCK_MONOTONIC
-#       microseconds, the Shell's after-paint); (0, 0) for a stop not shown.
-#       Only from the caller of the Verify that runs (LightAt too).
+#       While it runs, in a dark room (light.py), also Status('fill',
+#       '{"level": ..}'): the Shell lights the face with the screen, ever
+#       brighter up to `level` (the backlight's share of its range at the
+#       brightest), until the camera sees a face; and once per attempt
+#       Status('seen', ''): the camera found a face (the detector's score
+#       0.85 or more: found, not yet recognised, nor alive), with or without
+#       the fill light; the Shell's light holds there. The result's Status
+#       ends the light, whatever the result.
 #   Cancel() -> ()             stops the caller's attempt or enrolment
 #   List(s user) -> (a(ix))    the enrolled faces: slot, when (unix time)
 #   Enroll(s user, i slot, h preview) -> (s result)
@@ -145,7 +135,6 @@ STATE = os.environ.get('A13_FACE_STATE', '/var/lib/a13-face')
 RUN = os.environ.get('A13_FACE_RUN', '/run/a13-face')
 CONF = os.environ.get('A13_FACE_CONF', '/etc/a13-face.conf')
 TEST_FRAMES = os.environ.get('A13_FACE_FRAMES')     # tests: a directory of .ppm frames
-TEST_LIGHT_DUMP = os.environ.get('A13_LIGHT_DUMP')   # tests: each light sequence's input, pickled here
 TEST_BUS = os.environ.get('A13_FACE_TEST_BUS')      # tests: a private bus, no polkit
 ENGINE = os.environ.get('A13_FACE_ENGINE', os.path.join(LIB, 'a13-face-engine'))
 
@@ -181,32 +170,20 @@ WINK_KEYS = ('WINK_SHUT', 'WINK_OPEN', 'WINK_NOISE', 'WINK_BASE', 'WINK_MAX_S', 
              'WINK_LIGHT')
 for _k in WINK_KEYS:
     DEFAULTS[_k] = str(getattr(logic, _k))
-# the screen's light: config lines with light.py's names (LIGHT=auto, ...)
-LIGHT_KEYS = {'LIGHT': ('auto', 'off', 'require'), 'LIGHT_UNKNOWN': ('apply', 'skip'), 'FILL': ('yes', 'no'),
-              'MIRROR': ('auto', 'yes', 'no'),
-              'LIGHT_MAX_LUX': float, 'FILL_LUX': float, 'FILL_FACE': float, 'FILL_LUMA': float,
-              'FILL_WAIT_MS': float, 'CAM_EXP_MAX_MS': float, 'CAM_GAIN_MAX': float, 'LUX_K': float, 'LIGHT_F': float,
-              'LIGHT_RS': float, 'LIGHT_RELIEF': float, 'LIGHT_SNR': float, 'LIGHT_R': float,
-              'LIGHT_STOPS': int, 'LIGHT_FRAMES': int, 'LIGHT_HOLD_MS': int, 'LIGHT_HOLD_MAX_MS': int,
-              'LIGHT_GLIDE_MS': int, 'LIGHT_SETTLE_MS': float, 'LIGHT_LEVEL': float, 'FILL_LEVEL': float,
-              'UPRIGHT_TURN': 'turn', 'CAM_F': float, 'BAND_LEN_MM': float, 'BAND_CORE_MM': float,
-              'BAND_SOFT_MM': float, 'BAND_TAPER_MM': float, 'BAND_DEPTH_MM': float, 'BAND_HALO': float,
-              'BAND_ROUND_MM': float, 'BAND_ENDS_MM': float, 'CORNER_MM': float,
-              # the device's geometry (the tablet: its own screen and camera)
-              'SCREEN_MM': 'pair', 'CAMERA_MM': 'pair'}
+# the screen's fill light: config lines with light.py's names (FILL=yes, ...;
+# the light test's lines of old configs, LIGHT=off and the like, are ignored)
+LIGHT_KEYS = {'FILL': ('yes', 'no'), 'FILL_LUX': float, 'FILL_FACE': float, 'FILL_LUMA': float,
+              'FILL_WAIT_MS': float, 'CAM_EXP_MAX_MS': float, 'CAM_GAIN_MAX': float, 'LUX_K': float,
+              'FILL_LEVEL': float}
 LIGHT_DEFAULTS = {k: getattr(light, k) for k in LIGHT_KEYS}
 for _k in LIGHT_KEYS:
-    DEFAULTS[_k] = (','.join(f'{x:g}' for x in LIGHT_DEFAULTS[_k])
-                    if LIGHT_KEYS[_k] == 'pair' else str(LIGHT_DEFAULTS[_k]))
+    DEFAULTS[_k] = str(LIGHT_DEFAULTS[_k])
 
 XML = f'''
 <node>
   <interface name="{IFACE}">
     <method name="Available"><arg type="s" name="user" direction="in"/><arg type="s" name="state" direction="out"/></method>
     <method name="Verify"><arg type="s" name="user" direction="in"/><arg type="s" name="result" direction="out"/></method>
-    <method name="LightShown"><arg type="u" name="id" direction="in"/><arg type="a(xx)" name="times" direction="in"/></method>
-    <method name="LightAt"><arg type="u" name="id" direction="in"/><arg type="u" name="k" direction="in"/>
-      <arg type="x" name="at" direction="in"/></method>
     <method name="Cancel"/>
     <method name="List"><arg type="s" name="user" direction="in"/><arg type="a(ix)" name="faces" direction="out"/></method>
     <method name="Enroll"><arg type="s" name="user" direction="in"/><arg type="i" name="slot" direction="in"/>
@@ -253,21 +230,7 @@ def apply_conf(conf):
             log(f'{CONF}: {key}={conf.get(key)!r} is not a number: kept {getattr(logic, name)}')
     for key, kind in LIGHT_KEYS.items():
         v = conf.get(key, str(LIGHT_DEFAULTS[key]))
-        if kind == 'turn':
-            # auto, or the engine's turn (0, 90, 180, 270)
-            if v != 'auto' and v not in ('0', '90', '180', '270'):
-                log(f'{CONF}: {key}={v!r}: auto, 0, 90, 180 or 270; kept {LIGHT_DEFAULTS[key]}')
-                v = LIGHT_DEFAULTS[key]
-            setattr(light, key, v)
-        elif kind == 'pair':
-            # two numbers, mm: "136,217" (or 136x217)
-            try:
-                a, b = (float(x) for x in v.replace('x', ',').split(','))
-                setattr(light, key, (a, b))
-            except ValueError:
-                log(f'{CONF}: {key}={v!r}: two numbers, mm (a,b); kept {LIGHT_DEFAULTS[key]}')
-                setattr(light, key, LIGHT_DEFAULTS[key])
-        elif isinstance(kind, tuple):
+        if isinstance(kind, tuple):
             if v not in kind:
                 log(f'{CONF}: {key}={v!r}: {", ".join(kind)}; kept {LIGHT_DEFAULTS[key]}')
                 v = LIGHT_DEFAULTS[key]
@@ -591,11 +554,7 @@ class Camera:
 
 class FakeCamera:
     """tests: the .ppm frames of A13_FACE_FRAMES, at ~15 frames a second
-    (a file 'busy' there: the camera is busy). The light's sequence: with a
-    directory lit/<stop> there and A13_FACE_LIGHTSTATE naming a file that
-    holds the stop the test's stand-in for the Shell shows now, the frames
-    come from that stop's directory (lit/dark: the screen dark or moving).
-    The exposure numbers: none (as a camera without them), or from a file
+    (a file 'busy' there: the camera is busy). The exposure numbers: none (as a camera without them), or from a file
     'ae' there: a line per read, 'exposure-ms gain' (the last one holds on;
     a line '-': none for that read), as the soft IPA would report them."""
 
@@ -607,7 +566,6 @@ class FakeCamera:
         self.size = size
         self.files = sorted(f for f in os.listdir(TEST_FRAMES) if f.endswith('.ppm'))
         self.i = 0
-        self.lit = {}
         self.started = time.monotonic()
         self.meta = {}
         self.reads = 0
@@ -617,27 +575,6 @@ class FakeCamera:
                 self.ae = [line.split() for line in f if line.strip()]
         except OSError:
             pass
-
-    def _lit_file(self):
-        state = os.environ.get('A13_FACE_LIGHTSTATE')
-        if not state or not os.path.isdir(os.path.join(TEST_FRAMES, 'lit')):
-            return None
-        try:
-            with open(state) as f:
-                stop = f.read().strip()
-        except OSError:
-            return None
-        if not stop:
-            return None
-        d = os.path.join(TEST_FRAMES, 'lit', stop)
-        if not os.path.isdir(d):
-            return None
-        files = sorted(f for f in os.listdir(d) if f.endswith('.ppm'))
-        if not files:
-            return None
-        n = self.lit.get(stop, 0)
-        self.lit[stop] = n + 1
-        return os.path.join(d, files[n % len(files)])
 
     def _marker(self, name):
         return os.path.exists(os.path.join(TEST_FRAMES, name))
@@ -658,11 +595,8 @@ class FakeCamera:
         self.skipped = 0
         if not self.files:
             raise CameraError('no frames')
-        path = self._lit_file()
-        if not path:
-            # (the face's own frames go on where they were before the glow)
-            path = os.path.join(TEST_FRAMES, self.files[min(self.i, len(self.files) - 1)])
-            self.i += 1
+        path = os.path.join(TEST_FRAMES, self.files[min(self.i, len(self.files) - 1)])
+        self.i += 1
         # (an instant exposure at the read: no rolling shutter here)
         self.meta = {'ts': time.monotonic_ns(), 'exp': 0.0, 'gain': None, 'period': 0.001}
         if self.ae:
@@ -965,9 +899,6 @@ class Job:
         self.sender = sender
         self.user = user
         self.cancelled = threading.Event()
-        self.shown = {}                     # LightShown: sequence id -> times
-        self.light_at = {}                  # LightAt: (sequence id, stop) -> us
-        self.shown_event = threading.Event()
         self.cam = None                     # its camera while on (the watchdog may kill it)
         self.done = threading.Event()       # its thread has ended
         self._answered = False
@@ -985,10 +916,8 @@ class Job:
 
 
 class LightRun:
-    """the screen's light in one Verify (light.py): the room's light, the
-    fill light, the glow's sequences and their answer"""
-
-    SEQ_ID = 0
+    """the screen's light in one Verify (light.py): the room's light and the
+    fill light"""
 
     def __init__(self):
         self.lux = None             # rough lux, from the first face (None: not known)
@@ -997,11 +926,6 @@ class LightRun:
         self.measured = False
         self.fill = False
         self.judge = light.FillJudge()  # the fill light: frame by frame until it decides
-        self.need = False
-        self.runs = 0
-        self.seq = None             # the running sequence: dict
-        self.result = None          # light.evaluate()'s dict of the last sequence
-        self.stops = []
 
     def measure(self, r, meta):
         """the room's light from a frame with a face (once)"""
@@ -1014,73 +938,8 @@ class LightRun:
         self.measured = True
         return True
 
-    def start(self, geo, now):
-        LightRun.SEQ_ID = (LightRun.SEQ_ID + 1) % 0xffffffff
-        self.stops = light.make_plan()
-        n = len(self.stops)
-        # the longest it may take: every stop at its longest, every glide, the fades
-        dur = (n * (light.LIGHT_HOLD_MAX_MS + light.LIGHT_GLIDE_MS + 150) + 600) / 1000
-        self.seq = {'id': LightRun.SEQ_ID, 'geo': geo, 'frames': [], 't0': now, 'deadline': now + dur + 1.0,
-                    'k': 0, 'count': 0, 'next': {}, 'read': 0, 'skipped': 0, 'eng': [], 'lag': []}
-        self.runs += 1
-        return {'id': LightRun.SEQ_ID, 'stops': self.stops, 'hold': light.LIGHT_HOLD_MS,
-                'hold_max': light.LIGHT_HOLD_MAX_MS, 'glide': light.LIGHT_GLIDE_MS,
-                'level': light.LIGHT_LEVEL, 'band': light.band_plan()}
-
-    def frame(self, f, light_at, period):
-        """a frame of the sequence (dict: ts, exp, cells): counted for the
-        stop the band rests at; the stop k whose frames are all there, or None"""
-        seq = self.seq
-        seq['frames'].append(f)
-        # (the Shell moved on by itself after hold_max: the stop it rests at now)
-        while (seq['id'], seq['k'] + 1) in light_at:
-            seq['k'] += 1
-            seq['count'] = 0
-        k = seq['k']
-        if k >= len(self.stops) or k in seq['next']:
-            return None
-        arrive = light_at.get((seq['id'], k))
-        if arrive is None or not f.get('cells'):
-            return None
-        if light.clean_after(f, arrive, period):
-            seq['count'] += 1
-        if seq['count'] >= light.LIGHT_FRAMES:
-            seq['next'][k] = time.monotonic_ns() // 1000 - arrive
-            seq['count'] = 0
-            return k
-        return None
-
-    def finish(self, times, period):
-        """the answer of the running sequence (times: the Shell's, or None)"""
-        seq, self.seq = self.seq, None
-        shown = [(a or None, b or None) for a, b in (times or [])]
-        shown += [(None, None)] * (len(self.stops) - len(shown))
-        per = light.assign(seq['frames'], shown[:len(self.stops)], period)
-        t = time.monotonic()
-        self.result = light.evaluate(self.stops, per, seq['geo'])
-        self.result['ms'] = (time.monotonic() - t) * 1000
-        # the sequence's timing: each stop's rest as painted (ms), the frames
-        # read (and skipped as too old), the engine's time per frame, how old
-        # a frame was when read, the camera's frame period
-        holds = '/'.join(f'{(b - a) / 1000:.0f}' if a and b else '-' for a, b in shown[:len(self.stops)])
-        eng = sorted(seq['eng'])
-        lag = sorted(seq['lag'])
-        self.timing = (f'holds {holds} ms, read {seq["read"]} skipped {seq["skipped"]}, engine '
-                       f'{eng[len(eng) // 2] if eng else 0:.0f} ms, lag {lag[len(lag) // 2] if lag else 0:.0f} ms, '
-                       f'period {period * 1000:.1f} ms')
-        if TEST_LIGHT_DUMP:
-            import pickle
-            with open(os.path.join(TEST_LIGHT_DUMP, f'daemon-{seq["id"]:03d}.pickle'), 'wb') as f:
-                pickle.dump({'name': f'daemon: sequence {seq["id"]}', 'stops': self.stops, 'per': per,
-                             'geo': vars(seq['geo'])}, f)
-        if times is None:
-            self.result['fit'] = 'no times from the Shell'
-        return self.result['decision']
-
     def summary(self):
-        return light.summary(self.result if self.runs else None, self.lux, self.fill,
-                             self.stops if self.runs else [], self.exp, self.gain, self.face,
-                             getattr(self, 'timing', ''), self.judge.describe())
+        return light.summary(self.lux, self.fill, self.exp, self.gain, self.face, self.judge.describe())
 
 
 class Service:
@@ -1180,19 +1039,6 @@ class Service:
             return
         faces = load_faces(user)
         inv.return_value(GLib.Variant('(a(ix))', ([(k, int(v.get('added', 0))) for k, v in sorted(faces.items())],)))
-
-    def m_LightShown(self, sender, inv, seq_id, times):
-        job = self.job
-        if job and job.kind == 'verify' and job.sender == sender:
-            job.shown[seq_id] = [(int(a), int(b)) for a, b in times]
-            job.shown_event.set()
-        inv.return_value(None)
-
-    def m_LightAt(self, sender, inv, seq_id, k, at):
-        job = self.job
-        if job and job.kind == 'verify' and job.sender == sender:
-            job.light_at[(seq_id, k)] = int(at)
-        inv.return_value(None)
 
     def m_Presence(self, sender, inv):
         def allowed(ok):
@@ -1468,7 +1314,7 @@ class Service:
         t0 = time.monotonic()
         watch = self._watch(job, inv, VERIFY_ANSWER_S, status=True)
         # (the attempt ends with what it knows before the Shell stops
-        # waiting: a long light sequence, frames that come slowly)
+        # waiting: frames that come slowly)
         hard = t0 + VERIFY_ANSWER_S - 1.0
         result, info = 'failed', ''
         cam = None
@@ -1478,7 +1324,7 @@ class Service:
         last = None
         locked_turn = None
         frames = 0
-        last_full = None            # (engine answer, upright size) of the last frame with a face
+        seen = False                # Status 'seen' sent
         try:
             # an attempt that replaced another one waits for it to let the
             # camera go
@@ -1494,45 +1340,6 @@ class Service:
                     result = 'failed' if v.seen else 'no-face'
                     v.reason = v.reason or 'out of time'
                     break
-                if lt.seq:
-                    # the glow's sequence: every frame, fast (no detection,
-                    # no description): the face's cells, carried along
-                    period = cam.meta.get('period') or 1 / 30
-                    frame = cam.read(newest=False, max_lag=2.5 * period)
-                    meta = dict(cam.meta)
-                    frames += 1
-                    seq = lt.seq
-                    seq['read'] += 1
-                    seq['skipped'] += getattr(cam, 'skipped', 0)
-                    seq['lag'].append((time.monotonic_ns() - meta['ts']) / 1e6)
-                    r = self.engine.frame(frame, str(locked_turn), 16 | 256 | 512)
-                    if r.get('ms'):
-                        seq['eng'].append(r['ms'][0])
-                    done_k = lt.frame({'ts': meta['ts'], 'exp': meta.get('exp'), 'cells': r.get('cells')},
-                                      job.light_at, meta.get('period') or period)
-                    if done_k is not None:
-                        # this stop's frames are in: the band moves on
-                        self._signal_json(job, 'light-next', {'id': seq['id'], 'k': done_k})
-                    sid = seq['id']
-                    if sid in job.shown or time.monotonic() > seq['deadline']:
-                        took = time.monotonic() - lt.seq['t0']
-                        decision = lt.finish(job.shown.get(sid), meta.get('period') or 1 / 30)
-                        v.extra_s += took
-                        v.light_busy = False
-                        # the following starts anew: its points went through
-                        # the glow's changing light
-                        reset = True
-                        if decision in ('frames', 'weak', 'none') and lt.runs < 2:
-                            # the stops were not seen (the Shell late, the
-                            # face lost), the relief hardly above the noise,
-                            # or no answer (the face moved, a blink): once
-                            # more, with stops drawn anew
-                            g = lt.result
-                            log(f'{job.user}: light again ({decision}: '
-                                f'{g["fit"] or "frames " + str(g["frames"])})')
-                        else:
-                            v.light = decision
-                    continue
                 frame = cam.read()
                 meta = dict(cam.meta)
                 first = first or time.monotonic()
@@ -1547,12 +1354,14 @@ class Service:
                 face = r.get('face')
                 if face and face['score'] >= 0.85 and locked_turn is None:
                     locked_turn = self.turn = r['rot']
-                # the room's light: fill the face, run the glow?
+                if face and face['score'] >= 0.85 and not seen:
+                    # a face found (not yet recognised): the Shell's fill
+                    # light, if it is on, stops growing brighter
+                    seen = True
+                    self._signal(job.sender, 'Status', GLib.Variant('(ss)', ('seen', '')))
+                # the room's light (the journal's numbers)
                 if face and face['score'] >= 0.85 and r.get('cells') and not lt.measured:
                     lt.measure(r, meta)
-                    # (a face found only with the fill light on: a dark room)
-                    lt.need = light.wants_light(0.0 if lt.fill else lt.lux)
-                    v.light_need = lt.need
                 # the fill light: decided over the first frames, as the
                 # camera's exposure finds the room's light (light.FillJudge)
                 if lt.judge.decision is None:
@@ -1562,19 +1371,8 @@ class Service:
                                      r.get('luma')) == 'fill':
                         lt.fill = True
                         self._signal_json(job, 'fill', {'level': light.FILL_LEVEL})
-                if face and r.get('cellgeo'):
-                    up = (frame[0], frame[1]) if r['rot'] in (0, 180) else (frame[1], frame[0])
-                    last_full = (r, up)
                 state, text = v.feed(r)
                 reset = v.reset_motion
-                if state not in ('ok', 'failed', 'no-face') and lt.need and v.light is None and \
-                        lt.seq is None and lt.runs < 2 and face and face['score'] >= 0.85 and \
-                        r.get('cellgeo') and not reset and locked_turn is not None:
-                    geo = light.Geometry(r['cellgeo'], last_full[1], locked_turn)
-                    plan = lt.start(geo, time.monotonic())
-                    v.light_busy = True
-                    self._signal_json(job, 'light', plan)
-                    state, text = ('looking', '')
                 if (state, text) != last and state in ('looking', 'hint'):
                     self._signal(job.sender, 'Status', GLib.Variant('(ss)', (state, text)))
                 last = (state, text)
@@ -1611,12 +1409,12 @@ class Service:
         # these numbers): each eye's open level, its lowest score and their
         # share, the frames judged, the result, the best match
         log(f'{job.user}: eyes {v.eyes_summary()}, match {v.best:.2f}')
-        # the screen's light: the room's light, the answer per face region,
-        # the models' scores, the decision (for tuning light.py's numbers)
+        # the screen's light: the room's light, the fill's decision (for
+        # tuning light.py's numbers)
         log(f'{job.user}: light {lt.summary()}, verify {result}')
         if not answer:
             return
-        # (this Status ends the fill light and the glow in the Shell, too)
+        # (this Status ends the fill light in the Shell, too)
         self._signal(job.sender, 'Status', GLib.Variant('(ss)', (result, '')))
         GLib.idle_add(lambda: inv.return_value(GLib.Variant('(s)', (result,))) and False)
 

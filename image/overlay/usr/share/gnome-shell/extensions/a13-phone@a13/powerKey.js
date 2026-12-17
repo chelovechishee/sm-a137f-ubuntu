@@ -47,6 +47,7 @@ import {startSos, sosOpen, destroySos} from './sos.js';
 import {PressCounter} from './sosPresses.js';
 import {shellExiting} from './keyboard.js';
 import {has} from './device.js';
+import {unlocking} from './curtain.js';
 
 const KEY = 'XF86PowerOff';
 const LONG_PRESS_MS = 800;
@@ -300,7 +301,9 @@ export class PowerKey {
         const shield = Main.screenShield;
         if (Main.sessionMode.isGreeter || !shield) {
             note('screen off');
-        } else if (!Main.sessionMode.isLocked) {
+        } else if (!Main.sessionMode.isLocked || unlocking(shield)) {
+            // (an unlock under way, the pad sliding away: it ends and the
+            // lock follows, curtain.js)
             note('lock, screen off');
             // at once: the lock screen and its black curtain without
             // animations (the panel goes off anyway)

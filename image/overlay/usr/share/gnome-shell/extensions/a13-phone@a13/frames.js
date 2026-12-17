@@ -422,14 +422,15 @@ class Meter {
 
 // The watch: always on (unless $XDG_RUNTIME_DIR/a13-phone-noslow exists at
 // login), one journal line per slow stretch, nothing else:
-//   a13-phone: slow: <label> <T> ms, <M>/<N> missed, worst <W> ms[, first
-//   frame <F> ms]
+//   a13-phone: slow: <label> <T> ms, <M>/<N> missed, worst <W> ms at <A>
+//   ms[, first frame <F> ms]
 // for a stretch (the same labels as the meter's) with more than SLOW_SHARE
 // of its frames missed (at least two) or a frame over SLOW_FRAME_MS, or,
 // begun by a touch (the gesture code's marks), a first frame later than
 // SLOW_FIRST_MS after it. T: from the mark to the last frame; missed and
 // worst as the meter's (the time between two paints; a pause over PAUSE_MS
-// is left out). At most a line a second: the ones in between are counted
+// is left out); A: when the worst frame was painted, from the mark (to
+// line it up with the journal's other lines: what ran then). At most a line a second: the ones in between are counted
 // and one line says how many, and of what.
 // Its cost: idle, nothing (GNOME's signals it listens to fire only when
 // something moves; no stage signal, no timer); while a stretch is open, a
@@ -479,7 +480,8 @@ class Watch {
             return;
         }
         const t = now();
-        const fresh = {label, touch, start: t, ended: null, frames: 0, missed: 0, worst: 0, prev: 0, first: -1, last: t};
+        const fresh = {label, touch, start: t, ended: null, frames: 0, missed: 0, worst: 0, worstAt: 0, prev: 0,
+            first: -1, last: t};
         this._open.set(label, fresh);
         this._list.push(fresh);
         this._paint(true);
@@ -548,8 +550,10 @@ class Watch {
             if (s.prev) {
                 const d = t - s.prev;
                 if (d <= PAUSE_MS) {
-                    if (d > s.worst)
+                    if (d > s.worst) {
                         s.worst = d;
+                        s.worstAt = t - s.start;
+                    }
                     if (d > late)
                         s.missed++;
                 }
@@ -609,7 +613,7 @@ class Watch {
         if (!jank && !late)
             return;
         this._line(s.label, `a13-phone: slow: ${s.label} ${Math.round(s.last - s.start)} ms, ` +
-            `${s.missed}/${s.frames} missed, worst ${Math.round(s.worst)} ms` +
+            `${s.missed}/${s.frames} missed, worst ${Math.round(s.worst)} ms at ${Math.round(s.worstAt)} ms` +
             `${s.touch ? `, first frame ${Math.round(s.first)} ms` : ''}`);
     }
 

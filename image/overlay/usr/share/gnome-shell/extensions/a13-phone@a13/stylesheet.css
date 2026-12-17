@@ -1025,6 +1025,101 @@
   font-size: 10pt;
   color: rgba(255, 255, 255, 0.88);
 }
+/* the face badge's ink (faceUnlock.js reads it for its Cairo strokes) */
+.a13-face-badge {
+  color: #ffffff;
+}
+
+/* Face unlock's light in the dark (faceLight.js): the pad's page warm
+ * white, its ink dark (#171c2b; 6:1 on the page at its dimmest, 15:1 at its
+ * brightest), the same on every part of the pad; the top bar's icons and
+ * the bottom bar's marks dark too, no curtain shadow on the page (it
+ * crossfades: the curtain lies over faceLight.js's veil). */
+.a13-pin-screen.a13-pin-lit .a13-pin-clock,
+.a13-pin-screen.a13-pin-lit .a13-pin-plain,
+.a13-pin-screen.a13-pin-lit .a13-pin-digit,
+.a13-pin-screen.a13-pin-lit .a13-pin-ok-label,
+.a13-pin-screen.a13-pin-lit .a13-pin-fn-icon,
+.a13-pin-screen.a13-pin-lit .a13-face-badge {
+  color: #171c2b;
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-question,
+.a13-pin-screen.a13-pin-lit .a13-pin-message {
+  color: rgba(23, 28, 43, 0.92);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-cancel,
+.a13-pin-screen.a13-pin-lit .a13-pin-face-text {
+  color: rgba(23, 28, 43, 0.88);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-cancel:active {
+  background-color: rgba(23, 28, 43, 0.12);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-switch {
+  border-color: rgba(23, 28, 43, 0.55);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-dot {
+  background-color: #171c2b;
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-key {
+  background-color: rgba(23, 28, 43, 0.1);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-key:active {
+  background-color: rgba(23, 28, 43, 0.24);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-key.a13-pin-fn {
+  background-color: transparent;
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-key.a13-pin-fn:active {
+  background-color: rgba(23, 28, 43, 0.14);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-entry {
+  color: #171c2b;
+  caret-color: #171c2b;
+  selected-color: #ffffff;
+  selection-background-color: rgba(23, 28, 43, 0.85);
+  background-color: rgba(23, 28, 43, 0.08);
+  border-color: rgba(23, 28, 43, 0.4);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-entry:focus {
+  border-color: rgba(23, 28, 43, 0.85);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-entry StIcon.peek-password {
+  color: rgba(23, 28, 43, 0.85);
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-face-icon {
+  border-color: rgba(23, 28, 43, 0.45);
+  color: #171c2b;
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-face:ok .a13-pin-face-icon {
+  border-color: #26a269;
+}
+.a13-pin-screen.a13-pin-lit .a13-pin-face:failed .a13-pin-face-icon {
+  border-color: #e01b24;
+}
+#panel.unlock-screen.a13-face-lit .panel-button {
+  color: #171c2b;
+}
+#lockDialogGroup.a13-face-lit {
+  box-shadow: none;
+  transition-duration: 260ms;
+}
+#lockDialogGroup.a13-face-unlit {
+  transition-duration: 260ms;
+}
+.a13-home-handle.a13-face-lit {
+  background-color: rgba(23, 28, 43, 0.55);
+  box-shadow: none;
+}
+.a13-home-handle.a13-face-lit:active {
+  background-color: rgba(23, 28, 43, 0.95);
+}
+.a13-bar-mark.a13-face-lit {
+  border-color: rgba(23, 28, 43, 0.55);
+}
+.a13-bar-mark.a13-face-lit:active,
+.a13-bar-keys.a13-bar-on.a13-face-lit {
+  border-color: rgba(23, 28, 43, 0.95);
+}
 
 /* The turn by a button (rotateButton.js): a dark disc with a white
  * glyph, readable over light and dark apps alike; a soft shadow lifts it

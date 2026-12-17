@@ -45,14 +45,10 @@
 #
 # 'either': a wink, a blink or a turn.
 #
-# The screen's light (light.py, LIGHT in /etc/a13-face.conf) is a second
-# sign on top of these where it works (a dim room): the daemon decides from
-# the room's light whether it is needed (light_need), runs the glow's
-# sequence and puts its decision into `light`; then 'ok' needs both the
-# sign of LIVE and a 'live' answer to the light, and any other answer
-# ('flat', 'none', 'weak') fails the attempt at once (the daemon runs a
-# second sequence first when the first one saw too few frames or a 'weak'
-# answer).
+# (The screen's light was a second sign once: a band running along the
+# screen's edge, whose light the face's relief had to answer. It failed real
+# faces in the dark on the phone and went on 2026-12-17; light.py keeps the
+# screen as a fill light only.)
 #
 # What passes anyway: a video of the person winking or turning their head,
 # played on another screen, a good mask; for 'wink' also a photo whose eye
@@ -293,10 +289,6 @@ class Verify:
         self.eyes = Eyes()       # the wink test of the current face
         self.eyes_log = None     # the face whose eyes go to the journal
         self.live_by = ''
-        self.light_need = False  # the screen's light must answer (set by the daemon)
-        self.light = None        # its decision: None (not yet), 'live', 'flat', 'none', 'weak'
-        self.light_busy = False  # the sequence runs (no hint meanwhile)
-        self.extra_s = 0.0       # the time the sequences took (the timeout waits that much longer)
 
     def _new_face(self):
         self.track = []
@@ -353,20 +345,12 @@ class Verify:
                 self.reset_motion = True
             matched = [e for e in self.track if e[0] >= MATCH]
             live = self._live()
-            if self.light_need and self.light not in (None, 'live'):
-                # the light's answer was not a face's: no use waiting
-                self.reason = f'light-{self.light}'
-                self.state = ('failed', '')
-                return self.state
-            if len(self.track) >= 3 and len(matched) >= 2 and live and \
-                    (not self.light_need or self.light == 'live'):
+            if len(self.track) >= 3 and len(matched) >= 2 and live:
                 self.matched_slot = slot
-                self.live_by = live + (' + light' if self.light_need else '')
+                self.live_by = live
                 self.state = ('ok', '')
                 return self.state
-            if self.light_busy:
-                pass
-            elif matched and not live and t >= HINT_AFTER_S + self.extra_s:
+            if matched and not live and t >= HINT_AFTER_S:
                 self.state = ('hint', HINT_TURN if LIVE == 'turn' else HINT_WINK)
             elif r.get('frame_w') and w < MIN_FACE * r['frame_w']:
                 self.state = ('hint', HINT_CLOSER)
@@ -379,14 +363,12 @@ class Verify:
                 self.state = ('hint', HINT_DARK)
             elif t >= LOOK_HINT_S and (self.last_face is None or t - self.last_face >= LOOK_HINT_S):
                 self.state = ('hint', HINT_LOOK)
-        if t >= TIMEOUT_S + self.extra_s:
+        if t >= TIMEOUT_S:
             if not self.seen:
                 self.reason = 'no-face'
                 self.state = ('no-face', '')
             else:
                 self.reason = 'not-live' if self.best >= MATCH else 'no-match'
-                if self.best >= MATCH and self.light_need and self.light is None:
-                    self.reason = 'not-live (no light answer)'
                 self.state = ('failed', '')
         return self.state
 

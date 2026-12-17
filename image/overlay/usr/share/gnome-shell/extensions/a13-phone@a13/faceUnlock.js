@@ -25,20 +25,21 @@
 //   badge's disc and glow were painted once, unseen, while the camera
 //   looked (St draws a rounded background and a shadow on the CPU at
 //   their first paint), and the screen's light stays as it is until the
-//   session is open (its fade and the backlight's ramp came on the
-//   check's first frames).
+//   session is open and the stage still (its fade and the backlight's
+//   ramp came on the check's first frames, then on the pad's slide and
+//   GNOME's unlock: faceLight.js waits for a still stage; the lit page
+//   itself slides away with the pad).
 // - Not recognised, or not alive: the slot shakes softly and says so; a
 //   tap on the face tries again (while a13-faced allows it).
-// - The screen's light (faceLight.js): in a dim room a13-faced asks for a
-//   luminous band that runs along the screen's edge through stops it drew
-//   at random (Status 'light'); this file has it painted, tells each
-//   arrival at once (LightAt), moves it on when a13-faced saw enough of a
-//   stop (Status 'light-next') and gives all the times back (LightShown).
-//   In the dark it asks for the fill light (Status 'fill'): the screen's
-//   edges glow white and the backlight eases up to its full range. Both end
-//   with the attempt, however it ends: a result, the pad closing (a PIN,
-//   «Отмена»), a cancel, an error, the screen off, the extension off; the
-//   backlight eases back to the person's level at once.
+// - The screen's light (faceLight.js): in the dark a13-faced asks for the
+//   fill light (Status 'fill'): the pad's page turns warm white, its ink
+//   dark, and the page and the backlight grow ever brighter until the
+//   camera finds a face (Status 'seen': found, not yet recognised), where
+//   they hold. It ends with the attempt, however it ends: a result, the
+//   pad closing (a PIN, «Отмена»), a cancel, an error, the screen off, the
+//   extension off; the page and the backlight go back to the person's
+//   lock screen once nothing else moves (at once when the screen goes off
+//   or the extension does).
 // The camera starts only when the pad is up, not when the screen wakes: a
 // glance at the clock or the notifications costs nothing.
 // The slot is pinPad.js's (.a13-pin-face): this file puts its own face in
@@ -57,7 +58,6 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {FaceLight} from './faceLight.js';
 import * as Frames from './frames.js';
 import {tick} from './haptics.js';
-import {getTransform} from './rotate.js';
 import {Spring} from './unfold.js';
 import {_} from './i18n.js';
 
@@ -121,11 +121,14 @@ const EYES = [[-0.30, -0.22], [0.30, -0.22]];
 
 // The face of the slot: a ring with a face that becomes a check on a green
 // disc. Its parts are actors moved by their transforms (the disc, the glow,
-// the arc) and one small Cairo glyph repainted only while it morphs.
+// the arc) and one small Cairo glyph repainted only while it morphs. Its
+// ink is the theme's colour (.a13-face-badge: white, dark on the face
+// light's page), the check white on its disc.
 const FaceBadge = GObject.registerClass(
 class FaceBadge extends St.Widget {
     _init() {
         super._init({
+            style_class: 'a13-face-badge',
             layout_manager: new Clutter.BinLayout(),
             reactive: true,
             accessible_name: _('Face'),
@@ -149,6 +152,9 @@ class FaceBadge extends St.Widget {
         this._arc.connect('repaint', area => this._paintArc(area));
         this._glyph = new St.DrawingArea();
         this._glyph.connect('repaint', area => this._paintGlyph(area));
+        // (the ink changes with the face light: painted anew, once)
+        for (const area of [this._arc, this._glyph])
+            area.connect('style-changed', () => area.queue_repaint());
         // (BinLayout fills a child only when it expands)
         for (const a of [this._glow, this._disc, this._arc, this._glyph]) {
             a.x_expand = a.y_expand = true;
@@ -199,20 +205,28 @@ class FaceBadge extends St.Widget {
         this._disc.set_scale(s * (1 + k), s * (1 - k));
     }
 
+    // the theme's ink of an area: [r, g, b] (0..1)
+    _ink(area) {
+        const c = area.get_theme_node().get_foreground_color();
+        return [c.red / 255, c.green / 255, c.blue / 255];
+    }
+
     _paintArc(area) {
+        const ink = this._ink(area);
         const cr = area.get_context();
         const [w, h] = area.get_surface_size();
         const r = Math.min(w, h) / 2;
         const lw = Math.max(2, r * 0.09);
         cr.setLineWidth(lw);
         cr.setLineCap(1);   // round
-        cr.setSourceRGBA(1, 1, 1, 0.95);
+        cr.setSourceRGBA(ink[0], ink[1], ink[2], 0.95);
         cr.arc(w / 2, h / 2, r - lw / 2 - 0.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 0.55);
         cr.stroke();
         cr.$dispose();
     }
 
     _paintGlyph(area) {
+        const ink = this._ink(area);
         const cr = area.get_context();
         const [w, h] = area.get_surface_size();
         const r = Math.min(w, h) / 2;
@@ -221,7 +235,7 @@ class FaceBadge extends St.Widget {
         const lw = Math.max(2, r * 0.09);
         cr.translate(w / 2, h / 2);
         // the ring fades as the disc covers it
-        const ring = this._tint ?? [1, 1, 1];
+        const ring = this._tint ?? ink;
         cr.setLineWidth(lw);
         cr.setSourceRGBA(ring[0], ring[1], ring[2], (this._tint ? 0.95 : 0.55) * (1 - t));
         cr.arc(0, 0, r - lw / 2 - 0.5, 0, 2 * Math.PI);
@@ -231,7 +245,8 @@ class FaceBadge extends St.Widget {
         cr.setLineWidth(sw);
         cr.setLineCap(1);
         cr.setLineJoin(1);
-        cr.setSourceRGBA(1, 1, 1, 1);
+        // (the face in the ink, the check white on its disc)
+        cr.setSourceRGBA(lerp(ink[0], 1, t), lerp(ink[1], 1, t), lerp(ink[2], 1, t), 1);
         // the eyes melt into the check's first stroke
         const e = clamp01(1 - t * 1.8);
         if (e > 0) {
@@ -551,17 +566,12 @@ export class FaceUnlock {
         if (!this._running || !this._pad)
             return;
         if (state === 'fill') {
-            this._light.fill(this._json(text).level ?? 0.7);
+            this._light.fill(this._json(text).level ?? 1.0);
             return;
         }
-        if (state === 'light') {
-            this._runLight(this._json(text));
-            return;
-        }
-        if (state === 'light-next') {
-            // the camera saw enough of this stop: the band moves on
-            const j = this._json(text);
-            this._light.next(j.id, j.k);
+        if (state === 'seen') {
+            // a face found: the light grows no brighter
+            this._light.seen();
             return;
         }
         if (state === 'ok') {
@@ -588,39 +598,9 @@ export class FaceUnlock {
         }
     }
 
-    // the band's sequence; its times go back to a13-faced (each arrival at
-    // once, all of them after the last stop)
-    async _runLight(plan) {
-        if (!Array.isArray(plan.stops))
-            return;
-        const attempt = this._attempt;
-        let transform = 0;
-        const monitor = Main.layoutManager.primaryMonitor;
-        if (monitor && monitor.width > monitor.height) {
-            try {
-                transform = await getTransform();
-            } catch {
-                transform = 0;
-            }
-        }
-        if (attempt !== this._attempt || !this._running)
-            return;
-        const live = () => attempt === this._attempt && this._running;
-        this._light.run(plan, (id, k, at) => {
-            if (live()) {
-                this._call('LightAt', new GLib.Variant('(uux)', [id, k, at]), null)
-                    .catch(e => console.log(`a13-phone: face light: ${e.message}`));
-            }
-        }, (id, times) => {
-            if (live()) {
-                this._call('LightShown', new GLib.Variant('(ua(xx))', [id, times]), null)
-                    .catch(e => console.log(`a13-phone: face light: ${e.message}`));
-            }
-        }, transform);
-    }
-
     // the screen's light after a match: on until the session is open (the
-    // pad has slid away), LIGHT_AFTER_MS at most, then it eases out
+    // pad has slid away), LIGHT_AFTER_MS at most, then it eases out once the
+    // stage is still (faceLight.js: not in the unlock's frames)
     _lightAfterMatch() {
         this._lightAfterClear();
         const shield = Main.screenShield;

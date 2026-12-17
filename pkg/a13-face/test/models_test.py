@@ -111,7 +111,7 @@ def main():
     os.makedirs(f'{work}/frames/empty')
     models, system = f'{work}/state/models', f'{work}/system'
     with open(f'{work}/a13-face.conf', 'w') as f:
-        f.write(f'SYSTEM_MODELS={system}\nLIGHT=off\n')
+        f.write(f'SYSTEM_MODELS={system}\n')
     write(f'{work}/engine', FAKE_ENGINE.encode())
     os.chmod(f'{work}/engine', 0o755)
     write(f'{work}/in/det.onnx', b'DET' + b'\0' * 1000)

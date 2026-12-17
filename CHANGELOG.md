@@ -9,6 +9,51 @@ and `tools/make-release.sh` take the version from the newest heading here.
 The development before the first release is not listed here; its record
 stays with the maintainer.
 
+## 1.0.1 — the loudspeaker at its full level, a smoother unlock
+
+Fixes to the sound and the lock screen. Two release candidates
+(1.0.1~rc1, 1.0.1~rc2) were tested on the maintainer's phone and never
+published; their changes are in this list.
+
+Sound
+
+- The loudspeaker plays at its full level again. A new install left a
+  hidden volume under everything the loudspeaker plays (music, videos,
+  notifications, the ringtone) at 6 %, about 24 dB quieter, with no
+  slider to raise it; it is now kept at 100 %
+  (`a13-speaker-route.lua` in WirePlumber). The earpiece and the
+  headphones keep their own volume.
+- The ringtone goes through the loudspeaker's own chain, without the
+  extra boost it got while the loudspeaker was too quiet: loud, 3.5 dB
+  over music at full volume, and clean.
+- The ringtone is heard again after the loudspeaker's output was set up
+  anew (at a new login, after a change of the sound card's profile):
+  until then it stayed silent while music and notifications played. The
+  loudspeaker's full level is set before the sound card comes up, so it
+  no longer depends on timing.
+
+Lock screen and face unlock
+
+- The unlock runs smoothly: the face unlock's light no longer shares its
+  frames with the lock screen's motion. It comes only once the curtain
+  and the PIN pad are at rest, and goes only after the unlock has
+  finished.
+- A new light for face unlock in the dark: in place of the glow along
+  the screen's edges, the PIN pad's page turns soft white with dark
+  text, and the page and the backlight grow brighter together until the
+  camera sees a face, then stay there. When it is over the light fades
+  out slowly and evenly (650 ms), with no sudden drop at the end.
+- The lock screen's swipe works again after the power key was pressed
+  right after the PIN (while the unlock was still under way): the unlock
+  now completes first and the phone locks anew.
+- The lock screen's swipe also works after an unlock whose last step was
+  cut short: the lock screen mends itself at the first touch.
+- Face unlock: the light test (a band of light along the screen's edge,
+  off since before 1.0.0) is gone, with its `LIGHT=` setting in
+  `/etc/a13-face.conf` (an old line is ignored); a small turn of the
+  head remains the liveness check. `a13-faced` tells the lock screen once
+  per attempt when the camera has found a face.
+
 ## 1.0.0 — the first release
 
 Ubuntu 26.04 on Linux 7.3 for the Samsung Galaxy A13 (SM-A137F, MediaTek

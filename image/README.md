@@ -240,7 +240,7 @@ the same Ubuntu packages.
   power and sleep), the notification level 80 of 100 for new
   accounts (`etc/skel/.local/state/wireplumber/stream-properties`, GNOME's
   "System sounds" slider; the ringtone always plays at the loudspeaker's
-  full level and with more compression, `a13-ring` in a13-sound.conf), the call's vibration and the
+  full level, 3.5 dB over music at full volume, `a13-ring` in a13-sound.conf), the call's vibration and the
   taps' ticks for new accounts (`etc/skel/.config/feedbackd/themes/a13.json`,
   tuned with `a13-ringtone vibra` / `ticks`), GTK's touch style sheets
   (`usr/share/a13/gtk-*/touch.css`, for new accounts through

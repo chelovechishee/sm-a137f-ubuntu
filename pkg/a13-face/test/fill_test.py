@@ -139,15 +139,14 @@ def main():
 
     # the journal's line: the numbers that decided, the first frame's too
     d, t, j = play([(16.6, 2.19, 0.001, 0.02), (16.6, 16.0, 0.006, 0.04), (16.6, 16.0, 0.006, 0.04)])
-    line = light.summary(None, 2.0, True, [], 0.0166, 2.19, 0.001, '', j.describe())
+    line = light.summary(2.0, True, 0.0166, 2.19, 0.001, j.describe())
     check('the journal line: fill on (why: numbers, frame, time; the first frame)',
           'fill on (dark at the limits: face 0.006 exp 16.6 ms gain 16.00 (limits), frame 3 at 200 ms; '
           'first face 0.001 exp 16.6 ms gain 2.19)' in line, line)
     d, t, j = play([(16.6, 16.0, 0.078, 0.3)])
-    line = light.summary(None, 11.0, False, [], 0.0166, 16.0, 0.078, '', j.describe())
+    line = light.summary(11.0, False, 0.0166, 16.0, 0.078, j.describe())
     check('the journal line: fill off (lit: ...)',
-          'fill off (lit: face 0.078 exp 16.6 ms gain 16.00 (limits), frame 1 at 0 ms), light skipped' in line,
-          line)
+          line.endswith('fill off (lit: face 0.078 exp 16.6 ms gain 16.00 (limits), frame 1 at 0 ms)'), line)
 
     print(f'\n{fails} failed')
     return 1 if fails else 0

@@ -3,15 +3,11 @@
 # private bus (no polkit there: A13_FACE_TEST_BUS), the real engine, a fake
 # camera playing the frame sets of frames.py, the rules with their files in
 # a temporary state and run directory.
-# The screen's light: this test stands in for the Shell. It answers the
-# daemon's Status 'light' by "showing" the stops (it writes the stop shown
-# into the file A13_FACE_LIGHTSTATE, from which the fake camera takes the
-# frames rendered under that stop: light_test.py's lit sets) and calls
-# LightShown with the times; the fill light is a Status 'fill'.
+# The screen's fill light is a Status 'fill', the first face found a
+# Status 'seen' (the Shell's light holds there).
 # Usage: python3 daemon_test.py ENGINE MODELS FRAMES WORKDIR
 #   (MODELS: a directory with detector.onnx and recognizer.onnx)
 #   (A13_FACE_LIBS: the engine's libraries on the PC)
-import json
 import os
 import re
 import shutil
@@ -45,7 +41,7 @@ def main():
     os.makedirs(f'{run}/fail', mode=0o700)
     conf = f'{WORK}/a13-face.conf'
     with open(conf, 'w') as f:
-        f.write(f'MODELS={MODELS}\nHOURS=24\nFAILURES=5\nLIGHT=off\n')
+        f.write(f'MODELS={MODELS}\nHOURS=24\nFAILURES=5\n')
     cur = f'{WORK}/current'
     bus_conf = f'{WORK}/bus.conf'
     with open(bus_conf, 'w') as f:
@@ -66,7 +62,6 @@ def main():
     frames('empty')
     env = dict(os.environ, A13_FACE_TEST_BUS=addr, A13_FACE_FRAMES=cur, A13_FACE_STATE=state,
                A13_FACE_RUN=run, A13_FACE_CONF=conf, A13_FACE_ENGINE=ENGINE,
-               A13_FACE_LIGHTSTATE=f'{WORK}/lightstate',
                LD_LIBRARY_PATH=os.environ.get('A13_FACE_LIBS', ''))
     log = open(f'{WORK}/daemon.log', 'w')
     daemon = subprocess.Popen([sys.executable, '-I', DAEMON], env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -82,69 +77,9 @@ def main():
             time.sleep(0.1)
     signals = []
     loop = GLib.MainLoop()
-    lightstate = f'{WORK}/lightstate'
-    open(lightstate, 'w').close()
-    shell = {'answer': True, 'runs': []}
-
-    def show(stop):
-        with open(lightstate, 'w') as f:
-            f.write(stop)
-
-    def call_bus(method, sig, args):
-        bus.call('org.a13.Face', '/org/a13/Face', 'org.a13.Face1', method, GLib.Variant(sig, args), None,
-                 Gio.DBusCallFlags.NONE, 5000, None, None)
-
-    def run_light(plan):
-        """the Shell's part: the band at the first stop (LightAt), on to the
-        next one when the daemon says (light-next) or after hold_max, then
-        all the times (LightShown)"""
-        stops, glide = plan['stops'], plan['glide']
-        run = {'plan': plan, 'times': [], 'k': -1, 'arrive': 0, 'go': set(), 'moved': False}
-        shell['runs'].append(plan)
-        shell['run'] = run
-        show('dark')
-
-        def arrive(k):
-            if shell.get('run') is not run:
-                return False
-            run['k'], run['arrive'], run['moved'] = k, GLib.get_monotonic_time(), False
-            show(stops[k])
-            if shell['answer']:
-                call_bus('LightAt', '(uux)', (plan['id'], k, run['arrive']))
-            GLib.timeout_add(plan['hold_max'], lambda: leave(k) and False)
-            if k in run['go']:
-                GLib.timeout_add(plan['hold'], lambda: leave(k) and False)
-            return False
-
-        def leave(k):
-            if shell.get('run') is not run or run['k'] != k or run['moved']:
-                return False
-            run['moved'] = True
-            run['times'].append((run['arrive'], GLib.get_monotonic_time()))
-            show('dark')
-            if k + 1 < len(stops):
-                GLib.timeout_add(glide, lambda: arrive(k + 1))
-            else:
-                show('')
-                if shell['answer']:
-                    call_bus('LightShown', '(ua(xx))', (plan['id'], run['times']))
-            return False
-        run['leave'] = leave
-        GLib.timeout_add(150, lambda: arrive(0))
-
     def on_signal(c, s, p, i, n, a):
         args = a.unpack()
         signals.append((n, args))
-        if n == 'Status' and args[0] == 'light':
-            run_light(json.loads(args[1]))
-        if n == 'Status' and args[0] == 'light-next':
-            j = json.loads(args[1])
-            run = shell.get('run')
-            if run and run['plan']['id'] == j['id']:
-                run['go'].add(j['k'])
-                if run['k'] == j['k']:
-                    left = run['plan']['hold'] - (GLib.get_monotonic_time() - run['arrive']) / 1000
-                    GLib.timeout_add(max(int(left), 0), lambda: run['leave'](j['k']) and False)
     bus.signal_subscribe('org.a13.Face', 'org.a13.Face1', None, '/org/a13/Face', None, Gio.DBusSignalFlags.NONE,
                          on_signal)
 
@@ -237,8 +172,6 @@ def main():
     def set_conf(extra=''):
         with open(conf, 'w') as f:
             f.write(f'MODELS={MODELS}\nHOURS=24\nFAILURES=5\n{extra}')
-            if 'LIGHT=' not in extra:
-                f.write('LIGHT=off\n')
 
     res, ms, _ = verify('wink')
     check('no PIN since boot: Verify = pin', res == 'pin', res)
@@ -303,38 +236,19 @@ def main():
     set_conf()
     pin()
 
-    # the screen's light (LIGHT): the stand-in Shell shows the stops, the
-    # fake camera gives the frames lit by them
-    lconf = 'LIVE=turn\nLIGHT_GLIDE_MS=100\n'
-    set_conf(lconf + 'LIGHT=require\n')
-    res, ms, st = verify('light-head')
-    plans = [json.loads(x[1]) for x in st if x[0] == 'light']
-    check('light: a head that answers the glow, turning: ok', res == 'ok' and len(plans) == 1,
-          f'{ms:.0f} ms, plans {[p["stops"] for p in plans]}')
-    nexts = [json.loads(x[1]) for x in st if x[0] == 'light-next']
-    check('light: the band moved on when the camera had its frames (light-next for each stop)',
-          plans and sorted(j['k'] for j in nexts if j['id'] == plans[0]['id']) == [0, 1, 2, 3, 4], nexts)
-    check('light: the plan has 5 stops, both top and bottom, a fresh id',
-          plans and len(plans[0]['stops']) == 5 and {'T', 'TL', 'TR'} & set(plans[0]['stops']) and
-          {'B', 'BL', 'BR'} & set(plans[0]['stops']), plans)
-    res, ms, st = verify('light-photo')
-    check('light: a photo under the glow: failed', res == 'failed', f'{ms:.0f} ms')
-    res, ms, st = verify('live')
-    check('light: a face that does not answer the glow (a screen): failed', res == 'failed', f'{ms:.0f} ms')
-    pin()
-    shell['answer'] = False
-    res, ms, st = verify('light-head')
-    shell['answer'] = True
-    check('light: the Shell never tells its times: failed after two sequences',
-          res == 'failed' and sum(1 for x in st if x[0] == 'light') == 2, f'{ms:.0f} ms, status {[x[0] for x in st]}')
-    set_conf(lconf + 'LIGHT=auto\nLIGHT_UNKNOWN=skip\n')
-    res, ms, st = verify('live')
-    check('light: auto with the room\'s light unknown, skip: no glow, the turn alone: ok',
-          res == 'ok' and not any(x[0] == 'light' for x in st), f'{ms:.0f} ms')
-    set_conf(lconf + 'LIGHT=auto\n')
+    # the screen's fill light and the face found: a dark picture brings the
+    # fill and no 'seen' (no face: no-face); a face brings one 'seen', before
+    # the result; an old config's LIGHT line is ignored
+    set_conf('LIVE=turn\nLIGHT=require\n')
     res, ms, st = verify('dark')
-    check('light: a dark picture: the fill light comes (no face: no-face)',
-          res == 'no-face' and any(x[0] == 'fill' for x in st), f'{ms:.0f} ms, status {[x[0] for x in st]}')
+    check('fill: a dark picture: the fill light comes, nothing seen (no face: no-face)',
+          res == 'no-face' and any(x[0] == 'fill' for x in st) and not any(x[0] == 'seen' for x in st),
+          f'{ms:.0f} ms, status {[x[0] for x in st]}')
+    res, ms, st = verify('live')
+    names = [x[0] for x in st]
+    check('seen: a face: one Status seen, before the result; LIGHT=require ignored: ok',
+          res == 'ok' and names.count('seen') == 1 and names.index('seen') < names.index('ok'),
+          f'{ms:.0f} ms, status {names}')
     set_conf()
     pin()
 
@@ -547,17 +461,14 @@ def main():
     verifies = [ln for ln in text.splitlines() if ': verify ' in ln]
     eyes = [ln for ln in text.splitlines() if ': eyes ' in ln]
     lights = [ln for ln in text.splitlines() if ': light ' in ln and ', verify ' in ln]
-    check('the journal: a light line for every Verify, with the numbers when it ran',
-          len(lights) == len(verifies) and any(' relief ' in ln and ' amp ' in ln and 'light live' in ln for ln in lights),
+    check('the journal: a light line for every Verify, with the fill\'s numbers',
+          len(lights) == len(verifies) and all(' fill o' in ln for ln in lights),
           f'{len(lights)} light lines, {len(verifies)} verifies')
-    check('the journal: the photo failed as flat, the screen as no answer (light-flat, light-none)',
-          any('light-flat' in ln for ln in verifies) and any('light-none' in ln for ln in verifies),
-          [ln.split(', ')[-2] for ln in verifies if 'light-' in ln])
     # every face that was followed (not another person's, not nobody) has
     # its numbers
     bare = [ln for ln in eyes if ' 0 frames, ' in ln and float(re.search(r'match (-?[0-9.]+)', ln)[1]) >= 0.30]
-    # (an attempt the light's answer ended before the eyes had their base
-    # frames has none: WINK_BASE, 3)
+    # (an attempt that ended before the eyes had their base frames has
+    # none: WINK_BASE, 3)
     full = [ln for ln in eyes if int(re.search(r' ([0-9]+) frames, ', ln)[1]) >= 3]
     check('the journal: an eyes line for every Verify, with the numbers',
           len(eyes) == len(verifies) and not bare and all(' base ' in ln and ' low ' in ln for ln in full),
