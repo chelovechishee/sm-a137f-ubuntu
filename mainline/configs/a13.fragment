@@ -203,6 +203,8 @@ CONFIG_SPI_MT65XX=y
 CONFIG_PM=y
 CONFIG_INPUT_TOUCHSCREEN=y
 CONFIG_TOUCHSCREEN_HIMAX_HX83112F=y
+# the phone's other panel (CSOT) has a Novatek NT36672C in its place
+CONFIG_TOUCHSCREEN_NOVATEK_NT36672C=y
 # I2C: the SoC's controllers (i2c-mt65xx), and /dev/i2c-* for bringing
 # the SM5714 up
 CONFIG_I2C=y
@@ -281,6 +283,7 @@ CONFIG_CMA_SIZE_MBYTES=128
 CONFIG_DRM_MEDIATEK=y
 CONFIG_PHY_MTK_MIPI_DSI=y
 CONFIG_DRM_PANEL_HIMAX_HX83112F=y
+CONFIG_DRM_PANEL_NOVATEK_NT36672C=y
 # a CPU stuck on a hung bus (a hard lockup) panics with nmi_watchdog=panic
 # (make-boot.sh; BOOTPARAM_HARDLOCKUP_PANIC below makes it the default) and
 # the phone restarts, its trace in ramoops; without the detector it would

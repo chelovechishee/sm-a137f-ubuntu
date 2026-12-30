@@ -1,0 +1,826 @@
+From 8d4a3bc012534024fa27753209716cbdf45d8681 Mon Sep 17 00:00:00 2001
+From: Henrik <145707117+Henner4746@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:38:56 +0000
+Subject: [PATCH 180/182] Input: add the Novatek NT36672C touchscreen
+
+The NT36672C drives the panel and its touchscreen; the touch part sits on
+SPI and has no flash. At every power-on the driver writes the firmware's
+partitions into the SRAM and gives the chip's boot loader the CRCs of the
+code and the data, which it checks before it starts them. The firmware
+file comes from the device's vendor.
+
+Reports hold ten points of six bytes (ID and state, x and y of 12 bits,
+size) and a byte sum of zero over the first 65 bytes. Reports of 0xfd or
+0xfe tell that the chip's watchdog reset it: after ten of them the
+firmware is loaded again.
+
+As the panel's reset loses the firmware, the driver follows the panel in
+the device tree ("panel"), as the HX83112F's does.
+
+Written for the CSOT panel of the Samsung Galaxy A13 (SM-A137F).
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), drivers/input/touchscreen/novatek/nt36523_spi/
+Signed-off-by: Henrik <145707117+Henner4746@users.noreply.github.com>
+---
+ drivers/input/touchscreen/Kconfig            |  14 +
+ drivers/input/touchscreen/Makefile           |   1 +
+ drivers/input/touchscreen/novatek_nt36672c.c | 755 +++++++++++++++++++
+ 3 files changed, 770 insertions(+)
+ create mode 100644 drivers/input/touchscreen/novatek_nt36672c.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 377bb12..10f66f2 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1430,4 +1430,18 @@ config TOUCHSCREEN_HIMAX_HX83112F
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112f.
+ 
++config TOUCHSCREEN_NOVATEK_NT36672C
++	tristate "Novatek NT36672C touchscreen (SPI)"
++	depends on SPI
++	depends on DRM || !DRM
++	select CRC32
++	select FW_LOADER
++	help
++	  Say Y here to enable support for the touchscreen of the Novatek
++	  NT36672C display driver on SPI, which runs its firmware from
++	  SRAM: it is loaded from a file at every power-on.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called novatek_nt36672c.
++
+ endif
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index 228effd..82c8816 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -120,3 +120,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112F)	+= himax_hx83112f.o
++obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36672C)	+= novatek_nt36672c.o
+diff --git a/drivers/input/touchscreen/novatek_nt36672c.c b/drivers/input/touchscreen/novatek_nt36672c.c
+new file mode 100644
+index 0000000..0744f23
+--- /dev/null
++++ b/drivers/input/touchscreen/novatek_nt36672c.c
+@@ -0,0 +1,755 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Novatek NT36672C touchscreen on SPI.
++ *
++ * The NT36672C drives the panel and senses touch ("in-cell"); its touch
++ * part has no flash of its own: the firmware goes into its SRAM at every
++ * power-on, from one file. The file starts with a table of partitions
++ * (code, data, overlays), each with its place in the SRAM and a CRC. The
++ * chip's boot loader checks code and data against their CRCs, which the
++ * driver tells it, before it starts them.
++ *
++ * On the bus a transfer starts with a 7-bit offset, its top bit set for a
++ * write; a read has one dummy byte before the data. The offset is within
++ * a page of 128 bytes that a write to offset 0x7f selects; addresses go
++ * on past the page's end by themselves. While the firmware runs the page
++ * stays at its event buffer, so that a report is a read from offset 0.
++ *
++ * The chip also drives the panel: when the display driver resets it or
++ * powers it down, the firmware is lost. With a "panel" in the device
++ * tree, the driver follows that panel and loads the firmware again each
++ * time it is powered on. The panel may only appear later (its driver a
++ * module) or not at all, the display staying as the bootloader left it:
++ * until then the touchscreen runs on its own and keeps looking.
++ */
++
++#include <linux/bits.h>
++#include <linux/crc32.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/firmware.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/sizes.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_panel.h>
++
++#define NT_SPI_WRITE		0x80	/* | the offset */
++#define NT_OFFSET		0x7f
++#define NT_SET_PAGE		0x7f
++
++/* the chip's registers */
++#define NT_CHIP_ID		0x1f64e
++#define NT_CHIP_ID_LEN		6
++#define NT_BOOT			0x3f0fe
++#define NT_BOOT_LOADER		0x69	/* stop the firmware */
++#define NT_CRC_CODE		0x3f100	/* 32 bits, what it must be */
++#define NT_CRC_DATA		0x3f104
++#define NT_BOOT_READY		0x3f10d
++#define NT_LEN_CODE		0x3f118	/* 17 bits, the length less 1 */
++#define NT_ADDR_CODE		0x3f128	/* 24 bits */
++#define NT_ADDR_DATA		0x3f12c
++#define NT_LEN_DATA		0x3f130
++#define NT_CRC_EN		0x3f30e
++#define NT_CRC_EN_BOOT		BIT(7)
++#define NT_READ_FAST		0x3f310
++#define NT_ENG_RESET		0x7fff80
++#define NT_ENG_RESET_GO		0x5a
++
++/* the firmware's event buffer */
++#define NT_EVENTS		0x22d00
++#define NT_HOST_CMD		(NT_EVENTS + 0x50)
++#define NT_CMD_CRC		0xae	/* check the overlays' CRCs too */
++#define NT_STATE		(NT_EVENTS + 0x60)
++#define NT_STATE_INIT		0xa0
++#define NT_STATE_BASELINE	0xa1
++#define NT_STATE_MAX		0xaf
++#define NT_FW_INFO		(NT_EVENTS + 0x78)
++#define NT_FW_INFO_LEN		8
++
++/* the firmware file */
++#define NT_FW_HEADER_LEN	0x04	/* where the table ends */
++#define NT_FW_OVERLAYS		0x28
++#define NT_FW_HAS_OVERLAYS	BIT(4)
++#define NT_FW_TABLE		0x30
++#define NT_FW_TABLE_MAX		0x400
++#define NT_FW_ENTRY		16
++#define NT_SRAM_END		0x3f000	/* registers from here on */
++
++/*
++ * a report: 10 points of 6 bytes and 5 more, with a sum of 0; what comes
++ * then (sizes, the firmware's status) is read as Samsung's driver does
++ */
++#define NT_MAX_POINTS		10
++#define NT_POINT_LEN		6
++#define NT_REPORT_SUM		65
++#define NT_REPORT_LEN		108
++#define NT_ID_PAGE		30	/* not a finger: a gesture, an ear */
++#define NT_FINGER_DOWN		1
++#define NT_FINGER_MOVE		2
++#define NT_FINGER_GLOVE		6
++
++#define NT_MAX_WRITE		(SZ_64K - SZ_1K)
++#define NT_MAX_READ		128
++
++struct nt_part {
++	u32 sram;
++	u32 from;	/* in the file */
++	u32 len;
++	u32 crc;
++};
++
++struct nt_ts {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct touchscreen_properties prop;
++	const char *fw_name;
++	struct delayed_work fw_work;
++	int fw_tries;
++	bool identified;
++	bool running;	/* the firmware runs, the interrupt is on */
++	unsigned int resets;	/* reports in a row that tell of a reset */
++	struct drm_panel_follower follower;
++	struct delayed_work follow_work;
++	bool following;
++	bool panel_off;	/* fw_work is disabled */
++	u8 *tx;		/* DMA-safe buffers */
++	u8 *rx;
++};
++
++static int nt_write_offset(struct nt_ts *ts, u8 offset, const void *data,
++			   size_t len)
++{
++	ts->tx[0] = NT_SPI_WRITE | offset;
++	memcpy(&ts->tx[1], data, len);
++
++	return spi_write(ts->spi, ts->tx, len + 1);
++}
++
++static int nt_read_offset(struct nt_ts *ts, u8 offset, void *data, size_t len)
++{
++	struct spi_transfer xfer[2] = {
++		{ .tx_buf = ts->tx, .len = 2 },
++		{ .rx_buf = ts->rx, .len = len },
++	};
++	int ret;
++
++	if (WARN_ON(len > NT_MAX_READ))
++		return -EINVAL;
++
++	ts->tx[0] = offset;
++	ts->tx[1] = 0;
++	ret = spi_sync_transfer(ts->spi, xfer, ARRAY_SIZE(xfer));
++	if (!ret)
++		memcpy(data, ts->rx, len);
++
++	return ret;
++}
++
++static int nt_set_page(struct nt_ts *ts, u32 addr)
++{
++	u8 page[2];
++
++	put_unaligned_be16(addr >> 7, page);
++	return nt_write_offset(ts, NT_SET_PAGE, page, sizeof(page));
++}
++
++static int nt_write(struct nt_ts *ts, u32 addr, const void *data, size_t len)
++{
++	int ret;
++
++	ret = nt_set_page(ts, addr);
++	if (ret)
++		return ret;
++
++	return nt_write_offset(ts, addr & NT_OFFSET, data, len);
++}
++
++static int nt_read(struct nt_ts *ts, u32 addr, void *data, size_t len)
++{
++	int ret;
++
++	ret = nt_set_page(ts, addr);
++	if (ret)
++		return ret;
++
++	return nt_read_offset(ts, addr & NT_OFFSET, data, len);
++}
++
++static int nt_write8(struct nt_ts *ts, u32 addr, u8 val)
++{
++	return nt_write(ts, addr, &val, 1);
++}
++
++/* stop the firmware, if any, and go to the chip's boot loader */
++static int nt_boot_loader(struct nt_ts *ts)
++{
++	int ret;
++
++	ret = nt_write8(ts, NT_BOOT, NT_BOOT_LOADER);
++	if (ret)
++		return ret;
++	msleep(50);
++
++	/* reads with a single dummy byte */
++	return nt_write8(ts, NT_READ_FAST, 0);
++}
++
++static int nt_identify(struct nt_ts *ts)
++{
++	u8 id[NT_CHIP_ID_LEN];
++	int i, ret;
++
++	ret = nt_write8(ts, NT_ENG_RESET, NT_ENG_RESET_GO);
++	if (ret)
++		return ret;
++	usleep_range(10000, 11000);
++
++	for (i = 0; i < 5; i++) {
++		ret = nt_boot_loader(ts);
++		if (ret)
++			return ret;
++		ret = nt_read(ts, NT_CHIP_ID, id, sizeof(id));
++		if (ret)
++			return ret;
++		/* a revision, two bytes of no meaning here, 0x036672 */
++		if (id[0] == 0x0c && get_unaligned_le24(id + 3) == 0x036672) {
++			ts->identified = true;
++			return 0;
++		}
++		usleep_range(10000, 11000);
++	}
++
++	dev_err(&ts->spi->dev, "not an NT36672C (id %*ph)\n", (int)sizeof(id), id);
++	return -ENODEV;
++}
++
++/* one partition into the SRAM, in pieces a transfer can hold */
++static int nt_write_part(struct nt_ts *ts, const u8 *data,
++			 const struct nt_part *part)
++{
++	u32 done, n;
++	int ret;
++
++	for (done = 0; done < part->len; done += n) {
++		n = min_t(u32, part->len - done, NT_MAX_WRITE);
++		ret = nt_write(ts, part->sram + done, data + part->from + done, n);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int nt_check_part(struct nt_ts *ts, const struct firmware *fw,
++			 const struct nt_part *part, bool check_crc)
++{
++	if (part->from > fw->size || part->len > fw->size - part->from ||
++	    part->sram > NT_SRAM_END || part->len > NT_SRAM_END - part->sram) {
++		dev_err(&ts->spi->dev, "%s: a partition out of bounds\n",
++			ts->fw_name);
++		return -EINVAL;
++	}
++	if (check_crc &&
++	    crc32_be(~0, fw->data + part->from, part->len) != part->crc) {
++		dev_err(&ts->spi->dev, "%s: damaged\n", ts->fw_name);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++/* the files' lengths are less 1; 0 is an entry not in use */
++static u32 nt_part_len(const u8 *p)
++{
++	u32 len = get_unaligned_le32(p);
++
++	return len && len < NT_SRAM_END ? len + 1 : len;
++}
++
++/* the code (i = 0) or the data (i = 1): their entries come first */
++static void nt_main_part(const u8 *d, int i, struct nt_part *part)
++{
++	part->from = get_unaligned_le32(d + 12 * i);
++	part->sram = get_unaligned_le32(d + 12 * i + 4);
++	part->len = nt_part_len(d + 12 * i + 8);
++	part->crc = get_unaligned_le32(d + 0x18 + 4 * i);
++}
++
++static void nt_other_part(const u8 *entry, struct nt_part *part)
++{
++	part->sram = get_unaligned_le32(entry);
++	part->len = nt_part_len(entry + 4);
++	part->from = get_unaligned_le32(entry + 8);
++	part->crc = get_unaligned_le32(entry + 12);
++}
++
++/*
++ * Check every partition of the file; with write set, write them too. The
++ * overlays' table is at the start of the data partition.
++ */
++static int nt_for_parts(struct nt_ts *ts, const struct firmware *fw, bool write)
++{
++	struct nt_part part, data;
++	const u8 *d = fw->data;
++	u32 table_end, pos;
++	int i, overlays, ret;
++
++	if (fw->size < NT_FW_TABLE)
++		return -EINVAL;
++	/* the code follows the table */
++	table_end = get_unaligned_le32(d);
++	if (table_end < NT_FW_TABLE || table_end > NT_FW_TABLE_MAX ||
++	    table_end % NT_FW_ENTRY || table_end > fw->size)
++		return -EINVAL;
++
++	for (i = 0; i < 2; i++) {
++		nt_main_part(d, i, &part);
++		if (!part.len)
++			return -EINVAL;
++		ret = nt_check_part(ts, fw, &part, true);
++		if (!ret && write)
++			ret = nt_write_part(ts, d, &part);
++		if (ret)
++			return ret;
++	}
++	data = part;
++
++	for (pos = NT_FW_TABLE; pos < table_end; pos += NT_FW_ENTRY) {
++		nt_other_part(d + pos, &part);
++		if (!part.len)
++			continue;
++		/* the CRC of the table's own copy covers itself: no check */
++		ret = nt_check_part(ts, fw, &part, part.from != 0);
++		if (!ret && write)
++			ret = nt_write_part(ts, d, &part);
++		if (ret)
++			return ret;
++	}
++
++	overlays = 0;
++	if (d[NT_FW_OVERLAYS] & NT_FW_HAS_OVERLAYS)
++		overlays = d[NT_FW_OVERLAYS] & 0x0f;
++	if (overlays * NT_FW_ENTRY > data.len)
++		return -EINVAL;
++	for (i = 0; i < overlays; i++) {
++		nt_other_part(d + data.from + i * NT_FW_ENTRY, &part);
++		if (!part.len)
++			continue;
++		ret = nt_check_part(ts, fw, &part, true);
++		if (!ret && write)
++			ret = nt_write_part(ts, d, &part);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* tell the boot loader what to check before it starts the firmware */
++static int nt_set_crc(struct nt_ts *ts, const struct nt_part *part, u32 addr,
++		      u32 len, u32 crc)
++{
++	u8 v[4];
++	int ret;
++
++	put_unaligned_le24(part->sram, v);
++	ret = nt_write(ts, addr, v, 3);
++	if (ret)
++		return ret;
++	put_unaligned_le24((part->len - 1) & 0x1ffff, v);
++	ret = nt_write(ts, len, v, 3);
++	if (ret)
++		return ret;
++	put_unaligned_le32(part->crc, v);
++
++	return nt_write(ts, crc, v, 4);
++}
++
++static int nt_wait_state(struct nt_ts *ts, u8 state, int tries)
++{
++	u8 val = 0;
++	int ret;
++
++	while (tries--) {
++		ret = nt_read(ts, NT_STATE, &val, 1);
++		if (ret)
++			return ret;
++		if (val >= state && val <= NT_STATE_MAX)
++			return 0;
++		usleep_range(10000, 11000);
++	}
++
++	dev_err(&ts->spi->dev, "the firmware's state is 0x%02x, not 0x%02x\n",
++		val, state);
++	return -ETIMEDOUT;
++}
++
++static int nt_fw_start(struct nt_ts *ts, const struct firmware *fw)
++{
++	struct nt_part part;
++	int ret;
++	u8 val;
++
++	ret = nt_boot_loader(ts);
++	if (ret)
++		return ret;
++	ret = nt_for_parts(ts, fw, true);
++	if (ret)
++		return ret;
++
++	nt_main_part(fw->data, 0, &part);
++	ret = nt_set_crc(ts, &part, NT_ADDR_CODE, NT_LEN_CODE, NT_CRC_CODE);
++	if (ret)
++		return ret;
++	nt_main_part(fw->data, 1, &part);
++	ret = nt_set_crc(ts, &part, NT_ADDR_DATA, NT_LEN_DATA, NT_CRC_DATA);
++	if (ret)
++		return ret;
++	ret = nt_read(ts, NT_CRC_EN, &val, 1);
++	if (ret)
++		return ret;
++	ret = nt_write8(ts, NT_CRC_EN, val | NT_CRC_EN_BOOT);
++	if (ret)
++		return ret;
++
++	/* the firmware finds the command and tells its state here */
++	ret = nt_write8(ts, NT_STATE, 0);
++	if (ret)
++		return ret;
++	ret = nt_write8(ts, NT_HOST_CMD, NT_CMD_CRC);
++	if (ret)
++		return ret;
++	ret = nt_write8(ts, NT_BOOT_READY, 1);
++	if (ret)
++		return ret;
++	usleep_range(5000, 6000);
++
++	return nt_wait_state(ts, NT_STATE_INIT, 10);
++}
++
++static int nt_power_on(struct nt_ts *ts, const struct firmware *fw)
++{
++	struct device *dev = &ts->spi->dev;
++	u8 info[NT_FW_INFO_LEN];
++	int i, ret;
++
++	if (!ts->identified) {
++		ret = nt_identify(ts);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < 3; i++) {
++		ret = nt_fw_start(ts, fw);
++		if (!ret)
++			break;
++	}
++	if (ret)
++		return ret;
++
++	/* it takes its baseline next: it reports, if not well, before too */
++	nt_wait_state(ts, NT_STATE_BASELINE, 50);
++
++	/* its version, that inverted, two counts of lines, the size (BE) */
++	ret = nt_read(ts, NT_FW_INFO, info, sizeof(info));
++	if (ret)
++		return ret;
++	if ((info[0] ^ info[1]) == 0xff)
++		dev_info(dev, "running %s, version 0x%02x, %ux%u\n",
++			 ts->fw_name, info[0], get_unaligned_be16(info + 4),
++			 get_unaligned_be16(info + 6));
++	else
++		dev_warn(dev, "running %s, which tells no version (%*ph)\n",
++			 ts->fw_name, (int)sizeof(info), info);
++
++	/* the reports are read from offset 0 of this page */
++	return nt_set_page(ts, NT_EVENTS);
++}
++
++static void nt_report(struct nt_ts *ts, const u8 *buf)
++{
++	unsigned int id, status, x, y;
++	int i;
++
++	for (i = 0; i < NT_MAX_POINTS; i++, buf += NT_POINT_LEN) {
++		id = buf[0] >> 3;
++		status = buf[0] & 0x07;
++		if (!id || id > NT_MAX_POINTS)
++			continue;
++		if (status != NT_FINGER_DOWN && status != NT_FINGER_MOVE &&
++		    status != NT_FINGER_GLOVE)
++			continue;
++		x = buf[1] << 4 | buf[3] >> 4;
++		y = buf[2] << 4 | (buf[3] & 0x0f);
++		/* up to the size itself, one more than the last pixel */
++		if (x > ts->prop.max_x + 1 || y > ts->prop.max_y + 1)
++			continue;
++
++		input_mt_slot(ts->input, id - 1);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(ts->input, &ts->prop,
++				       min(x, ts->prop.max_x),
++				       min(y, ts->prop.max_y), true);
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, max(buf[4], 1));
++	}
++
++	/* the fingers not in this report are up */
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++static irqreturn_t nt_irq(int irq, void *dev_id)
++{
++	struct nt_ts *ts = dev_id;
++	u8 buf[NT_REPORT_LEN];
++	u8 sum = 0;
++	int i;
++
++	if (nt_read_offset(ts, 0, buf, sizeof(buf)))
++		return IRQ_HANDLED;
++
++	/* 0xfd or 0xfe: the chip's watchdog reset it, the firmware is gone */
++	for (i = 0; i < NT_POINT_LEN; i++)
++		if (buf[i] != 0xfd && buf[i] != 0xfe)
++			break;
++	if (i == NT_POINT_LEN) {
++		if (++ts->resets == 10) {
++			dev_warn(&ts->spi->dev, "the chip was reset\n");
++			ts->fw_tries = 0;
++			mod_delayed_work(system_percpu_wq, &ts->fw_work, 0);
++		}
++		return IRQ_HANDLED;
++	}
++	ts->resets = 0;
++
++	for (i = 0; i < NT_REPORT_SUM; i++)
++		sum += buf[i];
++	if (sum || buf[0] >> 3 == NT_ID_PAGE)
++		return IRQ_HANDLED;
++
++	nt_report(ts, buf);
++	return IRQ_HANDLED;
++}
++
++static void nt_stop(struct nt_ts *ts)
++{
++	if (!ts->running)
++		return;
++
++	disable_irq(ts->spi->irq);
++	ts->running = false;
++	/* no finger stays down while there are no reports */
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++/* the firmware lives in the root filesystem: try until it is there */
++static void nt_fw_work(struct work_struct *work)
++{
++	struct nt_ts *ts = container_of(work, struct nt_ts, fw_work.work);
++	struct device *dev = &ts->spi->dev;
++	const struct firmware *fw;
++	int ret;
++
++	/* a (re)load: the old firmware is gone or about to be */
++	nt_stop(ts);
++
++	ret = firmware_request_nowarn(&fw, ts->fw_name, dev);
++	if (ret) {
++		if (++ts->fw_tries < 60)
++			schedule_delayed_work(&ts->fw_work, 2 * HZ);
++		else
++			dev_err(dev, "no firmware %s\n", ts->fw_name);
++		return;
++	}
++
++	ret = nt_for_parts(ts, fw, false);
++	if (ret)
++		dev_err(dev, "%s: not a firmware of this chip\n", ts->fw_name);
++	else
++		ret = nt_power_on(ts, fw);
++	release_firmware(fw);
++	if (ret) {
++		dev_err(dev, "failed to start: %d\n", ret);
++		return;
++	}
++
++	ts->resets = 0;
++	ts->running = true;
++	enable_irq(ts->spi->irq);
++}
++
++static int nt_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct nt_ts *ts = container_of(follower, struct nt_ts, follower);
++
++	if (ts->panel_off) {
++		ts->panel_off = false;
++		enable_delayed_work(&ts->fw_work);
++	}
++	/* not here: the panel's driver waits for its followers */
++	ts->fw_tries = 0;
++	mod_delayed_work(system_percpu_wq, &ts->fw_work, 0);
++
++	return 0;
++}
++
++static int nt_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct nt_ts *ts = container_of(follower, struct nt_ts, follower);
++
++	/* disabled, not only cancelled: the interrupt may queue it as well */
++	disable_delayed_work_sync(&ts->fw_work);
++	ts->panel_off = true;
++	nt_stop(ts);
++
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs nt_follower_funcs = {
++	.panel_prepared = nt_panel_prepared,
++	.panel_unpreparing = nt_panel_unpreparing,
++};
++
++/* the panel's driver may come at any time, or never */
++static void nt_follow_work(struct work_struct *work)
++{
++	struct nt_ts *ts = container_of(work, struct nt_ts, follow_work.work);
++	struct device *dev = &ts->spi->dev;
++	int ret;
++
++	ret = drm_panel_add_follower(dev, &ts->follower);
++	if (ret == -EPROBE_DEFER) {
++		schedule_delayed_work(&ts->follow_work, 2 * HZ);
++		return;
++	}
++	if (ret) {
++		dev_err(dev, "cannot follow the panel: %d\n", ret);
++		return;
++	}
++
++	ts->following = true;
++	dev_info(dev, "following the panel\n");
++}
++
++static void nt_unfollow(void *data)
++{
++	struct nt_ts *ts = data;
++
++	cancel_delayed_work_sync(&ts->follow_work);
++	if (ts->following)
++		drm_panel_remove_follower(&ts->follower);
++}
++
++static void nt_shut(void *data)
++{
++	struct nt_ts *ts = data;
++
++	disable_delayed_work_sync(&ts->fw_work);
++	nt_stop(ts);
++}
++
++static int nt_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct nt_ts *ts;
++	int ret;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++	ts->spi = spi;
++	spi_set_drvdata(spi, ts);
++
++	ts->tx = devm_kmalloc(dev, NT_MAX_WRITE + 1, GFP_KERNEL);
++	ts->rx = devm_kmalloc(dev, NT_MAX_READ, GFP_KERNEL);
++	if (!ts->tx || !ts->rx)
++		return -ENOMEM;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	ts->fw_name = "novatek_nt36672c.bin";
++	device_property_read_string(dev, "firmware-name", &ts->fw_name);
++
++	ts->input = devm_input_allocate_device(dev);
++	if (!ts->input)
++		return -ENOMEM;
++	ts->input->name = "Novatek NT36672C";
++	ts->input->id.bustype = BUS_SPI;
++	input_set_capability(ts->input, EV_ABS, ABS_MT_POSITION_X);
++	input_set_capability(ts->input, EV_ABS, ABS_MT_POSITION_Y);
++	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	touchscreen_parse_properties(ts->input, true, &ts->prop);
++	if (!ts->prop.max_x || !ts->prop.max_y)
++		return dev_err_probe(dev, -EINVAL, "no touchscreen size\n");
++
++	ret = input_mt_init_slots(ts->input, NT_MAX_POINTS,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++	ret = input_register_device(ts->input);
++	if (ret)
++		return ret;
++
++	/* on once the firmware runs: the work below, which it may queue */
++	ret = devm_request_threaded_irq(dev, spi->irq, NULL, nt_irq,
++					IRQF_ONESHOT | IRQF_NO_AUTOEN,
++					"nt36672c", ts);
++	if (ret)
++		return ret;
++
++	INIT_DELAYED_WORK(&ts->fw_work, nt_fw_work);
++	ret = devm_add_action_or_reset(dev, nt_shut, ts);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&ts->fw_work, 0);
++
++	if (drm_is_panel_follower(dev)) {
++		ts->follower.funcs = &nt_follower_funcs;
++		INIT_DELAYED_WORK(&ts->follow_work, nt_follow_work);
++		ret = devm_add_action_or_reset(dev, nt_unfollow, ts);
++		if (ret)
++			return ret;
++		schedule_delayed_work(&ts->follow_work, 0);
++	}
++
++	return 0;
++}
++
++static const struct of_device_id nt_of_match[] = {
++	{ .compatible = "novatek,nt36672c-ts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, nt_of_match);
++
++static const struct spi_device_id nt_spi_ids[] = {
++	{ "nt36672c-ts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, nt_spi_ids);
++
++static struct spi_driver nt_driver = {
++	.driver = {
++		.name = "novatek-nt36672c-ts",
++		.of_match_table = nt_of_match,
++	},
++	.id_table = nt_spi_ids,
++	.probe = nt_probe,
++};
++module_spi_driver(nt_driver);
++
++MODULE_DESCRIPTION("Novatek NT36672C touchscreen (SPI, firmware in SRAM)");
++MODULE_LICENSE("GPL");
+-- 
+2.47.3
+

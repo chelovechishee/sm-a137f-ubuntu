@@ -1,0 +1,99 @@
+From 10686138a5f04bebf358d89d4323540ea7682b17 Mon Sep 17 00:00:00 2001
+From: Henrik <145707117+Henner4746@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:38:55 +0000
+Subject: [PATCH 178/182] dt-bindings: display: panel: the Novatek NT36672C
+ panel of the Galaxy A13
+
+Samsung builds the Galaxy A13 (SM-A137F) with one of two panels: BOE's on
+a Himax HX83112F, or CSOT's on a Novatek NT36672C. Describe the latter,
+1080x2408 in video mode on four DSI lanes, wired as the former.
+
+Signed-off-by: Henrik <145707117+Henner4746@users.noreply.github.com>
+---
+ .../display/panel/novatek,nt36672c.yaml       | 74 +++++++++++++++++++
+ 1 file changed, 74 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/display/panel/novatek,nt36672c.yaml
+
+diff --git a/Documentation/devicetree/bindings/display/panel/novatek,nt36672c.yaml b/Documentation/devicetree/bindings/display/panel/novatek,nt36672c.yaml
+new file mode 100644
+index 0000000..cdc8e11
+--- /dev/null
++++ b/Documentation/devicetree/bindings/display/panel/novatek,nt36672c.yaml
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/display/panel/novatek,nt36672c.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Novatek NT36672C-based DSI display panels
++
++maintainers:
++  - Henrik <145707117+Henner4746@users.noreply.github.com>
++
++description:
++  The Novatek NT36672C drives an LCD panel over DSI and senses touch
++  through its own SPI port. The CSOT panel of the Samsung Galaxy A13
++  (SM-A137F) is 1080x2408, in video mode on four lanes.
++
++allOf:
++  - $ref: panel-common.yaml#
++
++properties:
++  compatible:
++    const: samsung,a13ve-csot-nt36672c
++
++  reg:
++    maxItems: 1
++
++  vddi-supply:
++    description: I/O voltage rail (1.8 V)
++
++  vsp-supply:
++    description: Positive source voltage rail
++
++  vsn-supply:
++    description: Negative source voltage rail
++
++required:
++  - compatible
++  - reg
++  - reset-gpios
++  - vddi-supply
++  - vsp-supply
++  - vsn-supply
++  - port
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    dsi {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        panel@0 {
++            compatible = "samsung,a13ve-csot-nt36672c";
++            reg = <0>;
++
++            reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
++            backlight = <&backlight>;
++
++            vddi-supply = <&lcd_vddi>;
++            vsp-supply = <&lcd_vsp>;
++            vsn-supply = <&lcd_vsn>;
++
++            port {
++                panel_in: endpoint {
++                    remote-endpoint = <&dsi0_out>;
++                };
++            };
++        };
++    };
++
++...
+-- 
+2.47.3
+

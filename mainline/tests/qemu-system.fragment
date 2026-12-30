@@ -1,0 +1,7 @@
+# with qemu.fragment, to start the system image: a card with the phone's
+# partition names in place of its eMMC (mmcblk0), for the initramfs
+CONFIG_PCI=y
+CONFIG_PCI_HOST_GENERIC=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_MMC_SDHCI=y
+CONFIG_MMC_SDHCI_PCI=y

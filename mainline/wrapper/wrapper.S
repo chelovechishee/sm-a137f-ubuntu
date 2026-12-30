@@ -16,11 +16,19 @@
  * it has: LK's copy of the efuse (/chosen/atag,devinfo). Our DTB reserves
  * that place; it gets a zero word instead when x0 is no usable DTB.
  *
+ * With DTB_CSOT too, there are two DTBs, one for each panel the phone is
+ * built with: LK's DTB tells which it has (lcd.c). LCD_FORCE=0 (BOE) or 1
+ * (CSOT) does not ask.
+ *
  *   aarch64-linux-gnu-gcc -c -DKERNEL_LOAD=... -DDTB_LOAD=... \
  *     [-DLKDTB_LOAD=... -DLKDTB_SIZE=...] \
- *     -DKERNEL='"Image"' -DDTB='"a13.dtb"' wrapper.S
+ *     -DKERNEL='"Image"' -DDTB='"a13.dtb"' \
+ *     [-DDTB_CSOT='"a13-csot.dtb"' [-DLCD_FORCE=...]] wrapper.S
+ *   aarch64-linux-gnu-ld -T wrapper.lds --defsym WRAPPER_BASE=0x40080000 \
+ *     wrapper.o lcd.o
  */
-	.text
+	/* the first section of the image; _end, stack_end: wrapper.lds */
+	.section .text.wrapper, "ax"
 	.globl	_start
 _start:
 	b	entry			/* code0 */
@@ -84,10 +92,33 @@ entry:
 	cmp	x4, x5
 	b.lo	1b
 
+	/* w19: the panel is the CSOT one (the kernel is not started yet) */
+	mov	w19, wzr
+#ifdef DTB_CSOT
+#ifdef LCD_FORCE
+	mov	w19, #LCD_FORCE
+#else
+	adrp	x4, stack_end
+	add	x4, x4, :lo12:stack_end
+	mov	sp, x4
+	ldr	x0, =LKDTB_LOAD
+	ldr	x1, =LKDTB_SIZE
+	bl	lcd_is_csot
+	mov	w19, w0
+#endif
+#endif
 	adrp	x4, dtb_start
 	add	x4, x4, :lo12:dtb_start
 	adrp	x5, dtb_end
 	add	x5, x5, :lo12:dtb_end
+#ifdef DTB_CSOT
+	cbz	w19, 3f
+	adrp	x4, dtb_csot_start
+	add	x4, x4, :lo12:dtb_csot_start
+	adrp	x5, dtb_csot_end
+	add	x5, x5, :lo12:dtb_csot_end
+3:
+#endif
 	ldr	x6, =DTB_LOAD
 2:	ldp	x7, x8, [x4], #16
 	stp	x7, x8, [x6], #16
@@ -116,4 +147,9 @@ dtb_start:
 	.incbin	DTB
 	.balign	16
 dtb_end:
-_end:
+#ifdef DTB_CSOT
+dtb_csot_start:
+	.incbin	DTB_CSOT
+	.balign	16
+dtb_csot_end:
+#endif

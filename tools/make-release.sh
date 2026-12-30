@@ -77,7 +77,7 @@ dbg() { debugfs -R "$1" "$ROOTFS" 2>&1; }
 exists() { dbg "stat $1" | grep -q '^Inode:'; }
 exists /etc/gnome-initial-setup/vendor.conf || die "$ROOTFS: not an A13_PROFILE=release image"
 for p in /opt/google /root/.ssh/authorized_keys /usr/lib/systemd/system/a13-autologin.service \
-	/usr/sbin/a13-ssh-home /usr/lib/firmware/tsp_himax \
+	/usr/sbin/a13-ssh-home /usr/lib/firmware/tsp_himax /usr/lib/firmware/tsp_novatek \
 	/etc/a13/rescue.conf /var/lib/a13-kernel/stock; do
 	! exists "$p" || die "$ROOTFS: $p must not be in a release image"
 done

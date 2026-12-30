@@ -1,0 +1,70 @@
+From 1ea5acbd082bb3e6856d2b85e1c91108a901f4c2 Mon Sep 17 00:00:00 2001
+From: Henrik <145707117+Henner4746@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:38:56 +0000
+Subject: [PATCH 182/182] arm64: dts: mediatek: the Samsung Galaxy A13 with the
+ CSOT panel
+
+The SM-A137F comes with a BOE panel on a Himax HX83112F, which
+mt6768-samsung-a13ve.dts describes, or with a CSOT one on a Novatek
+NT36672C. Both are wired alike; the second gets a device tree of its own
+that changes the panel and the touchscreen. The boot wrapper picks one by
+the panel ID LK found.
+
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/samsung/a13ve/a13ve_eur_open_w00_r00.dts
+Data-Source: Samsung SM-A137F kernel source (GPL-2.0), arch/arm64/boot/dts/samsung/a13ve/display_lcd_a13ve_common.dtsi
+Signed-off-by: Henrik <145707117+Henner4746@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/mediatek/Makefile         |  1 +
+ .../mediatek/mt6768-samsung-a13ve-csot.dts    | 28 +++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve-csot.dts
+
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index cc5b1d6..4a07a39 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -2,6 +2,7 @@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt2712-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6768-samsung-a13ve.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6768-samsung-a13ve-csot.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
+diff --git a/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve-csot.dts b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve-csot.dts
+new file mode 100644
+index 0000000..8ad718f
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve-csot.dts
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Galaxy A13 (SM-A137F) with the CSOT panel on a Novatek
++ * NT36672C. Samsung builds the phone with one of two panels; this one is
++ * wired like the BOE panel on the Himax HX83112F of
++ * mt6768-samsung-a13ve.dts, and everything else is the same.
++ *
++ * LK tells the two apart: "lcdtype=" on the command line in its own
++ * device tree is the panel's ID, 0x4bf240 here, 0x4b6230 for BOE.
++ */
++
++#include "mt6768-samsung-a13ve.dts"
++
++&panel {
++	compatible = "samsung,a13ve-csot-nt36672c";
++};
++
++&spi4 {
++	touchscreen@0 {
++		compatible = "novatek,nt36672c-ts";
++		spi-max-frequency = <9600000>;
++		spi-cs-setup-delay-ns = <200>;
++		/* Samsung's, as the BOE panel's: not in this repository */
++		firmware-name = "tsp_novatek/nt36672_a13ve_csot.bin";
++		/* its reset line (GPIO 4) stays high, as touch_pins sets it */
++		/delete-property/ reset-gpios;
++	};
++};
+-- 
+2.47.3
+

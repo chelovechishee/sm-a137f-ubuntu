@@ -19,6 +19,7 @@ work on the MT6768 was not copied.
 | 1 | clocks (our driver), eMMC (MSDC0, HS400 at 192 MHz; it steps down to HS200, then High Speed, when a tuning fails), USB device port (MUSB + T-PHY: RNDIS network, ACM console); Ubuntu from userdata (26.04 now, `KERNEL=mainline` of `image/build-rootfs.sh`) | **works** |
 | 2 | pins (our pinctrl driver), the PMIC wrapper and the MT6358: keys (Power, Volume Down; Volume Up on the SoC's keypad), the RTC, powering off, the hardware reset by Power + Volume Down | **works** |
 | 2 | touch (Himax HX83112F on SPI4, our zero-flash driver: firmware loaded at every power-on) | **works** |
+| 2, 3 | the other panel Samsung builds in, CSOT's on a Novatek NT36672C: display and touch, chosen at every start | **works** on one phone; no ear detection |
 | 2 | battery and charger (SM5714: our charger and fuel gauge drivers), the backlight (KTZ8864) | **works** |
 | 3 | display (mediatek-drm: OVL0, RDMA0, DSI0, the BOE panel on the HX83112F), GPU (Mali-G52 on Panfrost), sound (the MT8183's AFE, the MT6358, our AW88230 driver, calls), thermal, CPU frequency scaling and idle, suspend to idle | **works** |
 | 3 | Wi-Fi (mt76's MT7663 over our CONNSYS driver) and Bluetooth (our HCI driver over CONNSYS) | **works**; 5 GHz connects but far weaker than 2.4 GHz |
@@ -86,6 +87,14 @@ First of all the wrapper copies LK's own DTB (which LK passes in x0) to
 efuse (`/chosen/atag,devinfo`), the only one Linux can read on this SoC
 (the thermal calibration, nvmem `lk-devinfo`).
 
+Samsung builds the phone with one of two panels, and the wrapper holds a
+DTB for each: `mt6768-samsung-a13ve.dtb` (BOE, Himax HX83112F) and
+`mt6768-samsung-a13ve-csot.dtb` (CSOT, Novatek NT36672C). LK reads the
+panel's ID and puts it on the command line in its own DTB
+(`lcdtype=0x4b6230` or `0x4bf240`); `wrapper/lcd.c` looks for it there and
+the wrapper copies that DTB. Without a readable `lcdtype=` it is the BOE
+one, as before. `LCD=boe` or `LCD=csot` of `make-boot.sh` does not ask.
+
 ### Debugging
 
 The console also goes to ramoops at 0x4d010000, where Samsung's kernel
@@ -109,8 +118,9 @@ CONNSYS, 0147-0151 the SPM's system sleep, 0152-0157 the accelerometer's
 events (lift to wake), 0158-0161 the rear camera's focus motor, 0162-0163
 the eMMC in HS400, 0164 the frame that woke the system, 0165-0168 the
 RTC's power-on alarm, 0169-0174 USB OTG, 0175 where the device trees'
-data come from. Every patch that carries values from Samsung's GPL
-source or from the stock boot log names them in `Data-Source:` lines.
+data come from, 0178-0182 the CSOT panel and its touchscreen, 0183
+Wi-Fi's broadcast frames. Every patch that carries values from Samsung's
+GPL source or from the stock boot log names them in `Data-Source:` lines.
 
 | # | Patch |
 |---|---|
@@ -289,6 +299,12 @@ source or from the stock boot log names them in `Data-Source:` lines.
 | 0173 | usb: typec: add the SM5714's Type-C port (CC only) |
 | 0174 | arm64: dts: mediatek: a13ve: USB OTG |
 | 0175 | arm64: dts: mediatek: mt6768, a13ve: say where the hardware data come from |
+| 0178 | dt-bindings: display: panel: the Novatek NT36672C panel of the Galaxy A13 |
+| 0179 | dt-bindings: input: touchscreen: add the Novatek NT36672C |
+| 0180 | Input: add the Novatek NT36672C touchscreen |
+| 0181 | drm/panel: add the Novatek NT36672C panel of the Galaxy A13 |
+| 0182 | arm64: dts: mediatek: the Samsung Galaxy A13 with the CSOT panel |
+| 0183 | wifi: mt76: mt7615: mt6768: let broadcast frames in |
 
 ## Notes
 
@@ -341,6 +357,15 @@ source or from the stock boot log names them in `Data-Source:` lines.
   stands in for one, as under Android, while the panel is on. A call's screen-off must therefore blank by
   the backlight only: with the panel powered down the firmware is gone
   and no "far" comes.
+- **Touch on the CSOT panel.** `drivers/input/touchscreen/novatek_nt36672c.c`:
+  the NT36672C has no flash either; its boot loader takes the firmware's
+  partitions into the SRAM and checks code and data (CRC-32, most
+  significant bit first) before it starts them. Reports are read from
+  offset 0 of the event buffer's page: ten points of six bytes, a sum of
+  zero over 65 bytes. Not done: ear detection, gestures. Written from
+  Samsung's driver; works on one phone (firmware version 0x04).
+- **Tests** of the CSOT parts, of Wi-Fi and of the system image, on a PC
+  and on the phone, and what they gave: [tests/README.md](tests/README.md).
 - **Pins.** `drivers/pinctrl/mediatek/pinctrl-mt6768.c` on MediaTek's
   "paris" code; `tools/gen-pinctrl-mt6768.py` makes its pin table and
   `mt6768-pinfunc.h` from Samsung's pin data.
@@ -479,7 +504,11 @@ source or from the stock boot log names them in `Data-Source:` lines.
   configures its MCU over BTIF (STP, WMT). Wi-Fi is mt76's MT7663 driver
   with the MT6768 glue and the firmware's legacy command set; its MAC
   sends a frame at one rate, fixed in the TXD, for all its tries, so a
-  frame that failed goes once more at the most reliable rate. Bluetooth is
+  frame that failed goes once more at the most reliable rate. Group frames
+  come as 802.11, not 802.3: mac80211 drops the latter, as they have no
+  station (0183). Channels are 20 MHz wide only: with 40 and 80 MHz the
+  firmware stops sending for good after bursts of frames
+  (`a13-wifi-mainline.service.d/20-a13-20mhz.conf`). Bluetooth is
   `btmtkconnsys.c`. Firmware, calibration and the BT NVRAM come from the
   phone at run time (Samsung's vendor partition, `firmware_class.path`),
   never from this repository. For now the Wi-Fi and Bluetooth devices are

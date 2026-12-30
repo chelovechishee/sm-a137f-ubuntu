@@ -3,26 +3,33 @@
 """The touchscreen's firmware, taken from this phone's own stock software.
 
   tools/a13-touch-fw SOURCE --rootfs out/rootfs.img
-  tools/a13-touch-fw SOURCE [-o FILE]
+  tools/a13-touch-fw SOURCE [-o DIR]
 
-The HX83112F has no flash: our driver loads its firmware at every panel
-power-on (tsp_himax/hx83112f_boe_a13ve.bin). The firmware is Samsung's and
-is never shipped with this project. Samsung's kernel carries it built in,
-so it is taken from the stock kernel at install time. SOURCE is one of:
+The touchscreen's chip has no flash: our driver loads its firmware at
+every panel power-on. Samsung builds the phone with one of two panels,
+each with a chip and a firmware of its own:
+
+- BOE, Himax HX83112F: tsp_himax/hx83112f_boe_a13ve.bin
+- CSOT, Novatek NT36672C: tsp_novatek/nt36672_a13ve_csot.bin
+
+The firmware is Samsung's and is never shipped with this project.
+Samsung's kernel carries both built in, so both are taken from the stock
+kernel at install time: the phone uses the one of its panel. SOURCE is
+one of:
 
 - the phone's stock boot image (boot.img, as the backup before the first
   flash saved it; the same file as STOCK_BOOT of mainline/make-boot.sh);
 - boot.img.lz4, or the AP_*.tar.md5 of the stock firmware Samsung's update
   server gives for this model (README.md, "The stock firmware").
 
---rootfs writes it into the root file system image before that goes onto
-the phone, as /usr/lib/firmware/tsp_himax/hx83112f_boe_a13ve.bin (root's,
-mode 644), with debugfs from e2fsprogs: no root needed; the image must be
-the user's own file and not mounted. -o writes the file itself (default
-without --rootfs: hx83112f_boe_a13ve.bin in the current directory), for a
-phone that runs already: copy it to that path there.
+--rootfs writes them into the root file system image before that goes
+onto the phone, under /usr/lib/firmware (root's, mode 644), with debugfs
+from e2fsprogs: no root needed; the image must be the user's own file and
+not mounted. -o writes them below a directory (default without --rootfs:
+the current one), for a phone that runs already: copy them to
+/usr/lib/firmware there.
 
-How it is found: a firmware file built into a Linux kernel has an entry
+How they are found: a firmware file built into a Linux kernel has an entry
 {name, data, size} in the kernel's .builtin_fw table. The stock kernel is
 relocatable and keeps the entry's two pointers as R_AARCH64_RELATIVE
 relocations, so the file is found by its name: the relocation that points
@@ -47,11 +54,14 @@ import tarfile
 import tempfile
 import zlib
 
-NAME = "tsp_himax/hx83112f_boe_a13ve.bin"
-DEST = "/usr/lib/firmware/" + NAME
-# the file our driver was tested with on this phone; another stock build
+DEST = "/usr/lib/firmware/"
+HIMAX = "tsp_himax/hx83112f_boe_a13ve.bin"
+NOVATEK = "tsp_novatek/nt36672_a13ve_csot.bin"
+# the files our drivers were tested with on a phone; another stock build
 # may carry another version
-TESTED_SHA256 = "66c9b85c025aa88328213765ea1cb61dd675926e071ee11ee857ca6a083b9ab2"
+TESTED_SHA256 = {
+    HIMAX: "66c9b85c025aa88328213765ea1cb61dd675926e071ee11ee857ca6a083b9ab2",
+}
 R_AARCH64_RELATIVE = 1027
 LZ4_MAGIC = b"\x04\x22\x4d\x18"
 
@@ -169,58 +179,91 @@ def builtin_firmware(img, name):
     return img[data:data + size]
 
 
-def check(fw):
-    # what himax_hx83112f.c checks before it uses the file
-    if len(fw) < 0x100 or fw[0x0e] != 0x87:
-        die("what was found is not an HX83112F firmware")
+def crc32_be(data):
+    """CRC-32 as the NT36672C computes it (Linux's crc32_be(~0, ...))."""
+    crc = 0xffffffff
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
+    return crc
+
+
+def check(name, fw):
+    # what the chip's driver checks before it uses the file
+    if name == HIMAX:
+        ok = len(fw) >= 0x100 and fw[0x0e] == 0x87
+    else:
+        ok = len(fw) >= 0x100
+        for i in range(2):      # the code and the data
+            start, _, size = struct.unpack_from("<III", fw, 12 * i) if ok else (0, 0, 0)
+            crc, = struct.unpack_from("<I", fw, 0x18 + 4 * i) if ok else (0,)
+            ok = ok and 0 < size and start + size < len(fw) and \
+                crc32_be(fw[start:start + size + 1]) == crc
+    if not ok:
+        die(f"what was found as {name} is not a firmware of that chip")
     return hashlib.sha256(fw).hexdigest()
 
 
-def into_rootfs(fw, image):
+def into_rootfs(files, image):
     if not shutil.which("debugfs"):
         die("debugfs (e2fsprogs) is needed for --rootfs")
     with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(image))) as d:
         src = os.path.join(d, "fw")
         back = os.path.join(d, "back")
-        with open(src, "wb") as f:
-            f.write(fw)
-        cmds = io.StringIO()
-        path = ""
-        for part in os.path.dirname(DEST).strip("/").split("/"):
-            path += "/" + part
-            cmds.write(f"mkdir {path}\n")  # an error if it exists: harmless
-        cmds.write(f"rm {DEST}\nwrite {src} {DEST}\n")
-        cmds.write(f"sif {DEST} mode 0100644\nsif {DEST} uid 0\nsif {DEST} gid 0\n")
-        r = subprocess.run(["debugfs", "-w", "-f", "-", image], input=cmds.getvalue(),
+        for name, fw in files.items():
+            dest = DEST + name
+            with open(src, "wb") as f:
+                f.write(fw)
+            cmds = io.StringIO()
+            path = ""
+            for part in os.path.dirname(dest).strip("/").split("/"):
+                path += "/" + part
+                cmds.write(f"mkdir {path}\n")  # an error if it exists: harmless
+            cmds.write(f"rm {dest}\nwrite {src} {dest}\n")
+            cmds.write(f"sif {dest} mode 0100644\nsif {dest} uid 0\nsif {dest} gid 0\n")
+            r = subprocess.run(["debugfs", "-w", "-f", "-", image], input=cmds.getvalue(),
+                               capture_output=True, text=True)
+            if r.returncode:
+                die(f"debugfs: {r.stderr.strip()}")
+            if os.path.exists(back):
+                os.unlink(back)
+            subprocess.run(["debugfs", "-R", f"dump {dest} {back}", image],
                            capture_output=True, text=True)
-        if r.returncode:
-            die(f"debugfs: {r.stderr.strip()}")
-        subprocess.run(["debugfs", "-R", f"dump {DEST} {back}", image],
-                       capture_output=True, text=True)
-        if not os.path.exists(back) or open(back, "rb").read() != fw:
-            die(f"{DEST} in {image} is not the file written")
+            if not os.path.exists(back) or open(back, "rb").read() != fw:
+                die(f"{dest} in {image} is not the file written")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("source", help="the stock boot.img, boot.img.lz4 or AP_*.tar.md5")
-    ap.add_argument("-o", "--out", help="write the firmware to this file")
-    ap.add_argument("--rootfs", help="write it into this root file system image")
+    ap.add_argument("-o", "--out", metavar="DIR", help="write the files below this directory")
+    ap.add_argument("--rootfs", help="write them into this root file system image")
     a = ap.parse_args()
 
-    fw = builtin_firmware(kernel(boot_image(a.source)), NAME)
-    sha = check(fw)
-    note = "the version tested with this port" if sha == TESTED_SHA256 else \
-        "not the version tested with this port: touch should still work, report it if not"
-    print(f"{NAME}: {len(fw)} bytes, sha256 {sha} ({note})")
+    img = kernel(boot_image(a.source))
+    files = {}
+    for name in (HIMAX, NOVATEK):
+        if name.encode() + b"\0" not in img:
+            print(f"{name}: not in this stock kernel; a phone with that panel has no touch")
+            continue
+        fw = files[name] = builtin_firmware(img, name)
+        sha = check(name, fw)
+        note = "the version tested with this port" if sha == TESTED_SHA256.get(name) else \
+            "not a version tested with this port: touch should still work, report it if not"
+        print(f"{name}: {len(fw)} bytes, sha256 {sha} ({note})")
+    if not files:
+        die("the stock kernel has no touchscreen firmware built in")
     if a.rootfs:
-        into_rootfs(fw, a.rootfs)
+        into_rootfs(files, a.rootfs)
         print(f"written to {DEST} in {a.rootfs}")
     if a.out or not a.rootfs:
-        out = a.out or os.path.basename(NAME)
-        with open(out, "wb") as f:
-            f.write(fw)
-        print(f"written to {out}")
+        for name, fw in files.items():
+            out = os.path.join(a.out or ".", name)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as f:
+                f.write(fw)
+            print(f"written to {out}")
 
 
 if __name__ == "__main__":

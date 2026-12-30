@@ -1,0 +1,10 @@
+# test-csot-qemu.sh: what the made-up chip needs (irq_sim comes with
+# gpio-sim), and the checks a phone's kernel has no time for
+CONFIG_GPIO_SIM=y
+CONFIG_PROVE_LOCKING=y
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_KASAN=y
+CONFIG_DEBUG_OBJECTS=y
+CONFIG_DEBUG_OBJECTS_WORK=y
+CONFIG_DEBUG_OBJECTS_TIMERS=y
+CONFIG_WQ_WATCHDOG=y

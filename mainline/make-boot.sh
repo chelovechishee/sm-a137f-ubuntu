@@ -34,6 +34,13 @@
 # PARTS=DIR (PART=boot): also boot-kernel.gz and boot-ramdisk.cpio.gz in
 # DIR, the parts of a release (mainline/assemble-boot.sh).
 #
+# LCD: auto (default), the phone's panel read from LK's device tree at
+# every start (mainline/wrapper/lcd.c); boe or csot, that panel's DTB
+# whatever LK says.
+#
+# CMDLINE_EXTRA: more kernel parameters, such as
+# initcall_blacklist=mtk_drm_init (the screen as LK left it: simpledrm).
+#
 # DEBUG=1: the development command line (every kernel message on the
 # screen and in ramoops, an oops leaves the phone running for a look).
 # By default the daily one: quieter, and an oops reboots the phone.
@@ -95,11 +102,19 @@ else
 	# after two boots in a row that never got up; its message still shows
 	BOOTARGS="console=tty0 quiet splash vt.global_cursor_default=0 oops=panic panic=10 $BOOTARGS"
 fi
+BOOTARGS="$BOOTARGS${CMDLINE_EXTRA:+ $CMDLINE_EXTRA}"
+case ${LCD:=auto} in
+	auto) LCD_FORCE=() ;;
+	boe) LCD_FORCE=(-DLCD_FORCE=0) ;;
+	csot) LCD_FORCE=(-DLCD_FORCE=1) ;;
+	*) echo "LCD: auto, boe or csot"; exit 1 ;;
+esac
 
 IMAGE=$K/arch/arm64/boot/Image
 DTB=$K/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve.dtb
-for v in IMAGE DTB BUSYBOX STOCK_BOOT STOCK_RECOVERY; do
-	h=$v; case $v in IMAGE|DTB) h=KERNEL_SRC ;; esac
+DTB_CSOT=$K/arch/arm64/boot/dts/mediatek/mt6768-samsung-a13ve-csot.dtb
+for v in IMAGE DTB DTB_CSOT BUSYBOX STOCK_BOOT STOCK_RECOVERY; do
+	h=$v; case $v in IMAGE|DTB|DTB_CSOT) h=KERNEL_SRC ;; esac
 	[ -f "${!v}" ] || { echo "no $v: ${!v} (set $h=...)"; exit 1; }
 done
 file -L "$BUSYBOX" | grep -q 'ARM aarch64.*statically linked' || { echo "$BUSYBOX is not a static arm64 binary"; exit 1; }
@@ -140,17 +155,20 @@ find "$W/rd/www/cgi-bin" -type f -exec chmod 755 {} + 2>/dev/null || true
 (cd "$W/rd" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet | gzip -9n) > "$W/ramdisk.cpio.gz"
 RDSIZE=$(stat -c %s "$W/ramdisk.cpio.gz")
 
-# our DTB: the command line and the ramdisk where LK leaves it. The
+# our DTBs: the command line and the ramdisk where LK leaves it. The
 # command line names this build (a13.build=: the first 16 hex digits of
-# the SHA-256 of the kernel, our DTB, the ramdisk and the command line):
+# the SHA-256 of the kernel, our DTBs, the ramdisk and the command line):
 # boot/initramfs counts failed boots per build, and a13-boot-image tells
 # by it which partition's image runs (BOOT, or RECOVERY's last good one)
-BUILD_ID=$(cat "$IMAGE" "$DTB" "$W/ramdisk.cpio.gz" <(printf '%s' "$BOOTARGS") | sha256sum | cut -c1-16)
+BUILD_ID=$(cat "$IMAGE" "$DTB" "$DTB_CSOT" "$W/ramdisk.cpio.gz" <(printf '%s' "$BOOTARGS${LCD#auto}") | sha256sum | cut -c1-16)
 BOOTARGS="$BOOTARGS a13.build=$BUILD_ID"
 cp "$DTB" "$W/a13.dtb"
-fdtput -t s "$W/a13.dtb" /chosen bootargs "$BOOTARGS"
-fdtput -t x "$W/a13.dtb" /chosen linux,initrd-start 0x0 $(printf '%#x' $RAMDISK)
-fdtput -t x "$W/a13.dtb" /chosen linux,initrd-end 0x0 $(printf '%#x' $((RAMDISK + RDSIZE)))
+cp "$DTB_CSOT" "$W/a13-csot.dtb"
+for d in "$W/a13.dtb" "$W/a13-csot.dtb"; do
+	fdtput -t s "$d" /chosen bootargs "$BOOTARGS"
+	fdtput -t x "$d" /chosen linux,initrd-start 0x0 $(printf '%#x' $RAMDISK)
+	fdtput -t x "$d" /chosen linux,initrd-end 0x0 $(printf '%#x' $((RAMDISK + RDSIZE)))
+done
 
 # the wrapper around the kernel and the DTB; it must keep LK's DTB, whose
 # efuse copy the thermal calibration needs (nvmem lk-devinfo)
@@ -160,8 +178,15 @@ cp "$IMAGE" "$W/Image"
 	-DKERNEL_LOAD=$KERNEL_LOAD -DDTB_LOAD=$DTB_LOAD \
 	-DLKDTB_LOAD=$LKDTB_LOAD -DLKDTB_SIZE=$LKDTB_SIZE \
 	-DKERNEL='"Image"' -DDTB='"a13.dtb"' \
+	-DDTB_CSOT='"a13-csot.dtb"' "${LCD_FORCE[@]}" \
 	"$M/wrapper/wrapper.S"
-"${CC}ld" -Ttext=$WRAPPER_BASE -o "$W/wrapper.elf" "$W/wrapper.o"
+# it runs with the MMU off: no unaligned access, no FPU
+"${CC}gcc" -c -o "$W/lcd.o" -Os -Wall -Werror -ffreestanding -fno-pic \
+	-fno-stack-protector -fno-asynchronous-unwind-tables \
+	-fno-tree-loop-distribute-patterns -mstrict-align \
+	-mgeneral-regs-only -mcmodel=small "$M/wrapper/lcd.c"
+"${CC}ld" -T "$M/wrapper/wrapper.lds" --defsym WRAPPER_BASE=$WRAPPER_BASE \
+	-o "$W/wrapper.elf" "$W/wrapper.o" "$W/lcd.o"
 "${CC}objcopy" -O binary "$W/wrapper.elf" "$W/wrapper.bin"
 gzip -9n < "$W/wrapper.bin" > "$W/wrapper.gz"
 KSIZE=$(stat -c %s "$W/wrapper.bin")
