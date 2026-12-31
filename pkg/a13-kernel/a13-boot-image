@@ -34,7 +34,8 @@ Environment (tests and the image build; never needed on the phone):
   A13_BOOT_DEFAULT  the settings file (default /etc/default/a13-kernel)
   A13_BOOT_LOCK_WAIT  seconds to wait for another a13-boot-image (default 600)
   A13_BOOT_REBOOT_FLAG  the file that says a restart is wanted (default
-                    /run/reboot-required; a deferred install writes it)
+                    /run/reboot-required; install writes it, below)
+  A13_BOOT_BOOT_ID  a file read instead of /proc/sys/kernel/random/boot_id
 
 BOOT is written only while RECOVERY holds an image of ours that has come
 up on this phone (confirmed by mark-ok): the way back with Volume Up +
@@ -43,6 +44,14 @@ a boot, and RECOVERY still Samsung's) install writes nothing, records the
 version as deferred and exits 3; the next mark-ok that confirms the
 running kernel installs it (RECOVERY first, then BOOT).
 A13_KERNEL_RECOVERY=no writes BOOT without a way back.
+
+install asks for a restart (the flag file above) when it has written BOOT,
+and when BOOT already holds the version but another kernel runs: an update
+not restarted into yet. BOOT holding the running kernel asks for nothing.
+
+mark-ok gives BOOT the running kernel of RECOVERY back when BOOT's did not
+start. An image written to BOOT in this same boot has not been tried yet:
+that one stays (an install in the first two minutes of a boot).
 
 install, build, rollback and mark-ok hold an exclusive lock on STATE/lock
 for their whole run: apt's postinst (install) and a13-boot-up.service
@@ -340,6 +349,32 @@ def running_banner():
         return None
 
 
+def boot_id():
+    """This boot's random identity (None when it cannot be read)."""
+    try:
+        with open(os.environ.get('A13_BOOT_BOOT_ID', '/proc/sys/kernel/random/boot_id')) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def ask_restart():
+    """Ubuntu's sign that a restart is wanted, readable by everyone."""
+    flag = os.environ.get('A13_BOOT_REBOOT_FLAG', '/run/reboot-required')
+    mask = os.umask(0o022)
+    try:
+        with open(flag, 'a'):
+            pass
+        with open(flag + '.pkgs', 'a+') as f:
+            f.seek(0)
+            if 'a13-kernel' not in f.read().split():
+                f.write('a13-kernel\n')
+    except OSError as e:
+        log('no restart asked for (%s): restart by hand' % e)
+    finally:
+        os.umask(mask)
+
+
 def boot_is_up():
     """This boot came up (boot/initramfs's count cleared by a13-boot-ok)."""
     return not os.path.exists(os.environ.get('A13_BOOT_ATTEMPT', '/.boot-attempt'))
@@ -552,6 +587,9 @@ def cmd_install(version):
         st['current'] = version
         st['images'].setdefault(version, {'sha256': sha(img), 'file': keep_file('boot-%s.img' % version, img)})
         state_save(st)
+        if not runs(cur):
+            log('another kernel runs: %s starts with the next restart' % version)
+            ask_restart()
         return 0
     # 1. the image BOOT holds now, kept as a file (the way back)
     cur_ver = next((v for v, i in st['images'].items() if i['sha256'] == sha(cur)), None)
@@ -630,11 +668,13 @@ def cmd_install(version):
         st['current'] = version
         st['previous'] = cur_ver
         st['written'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        st['written_boot'] = boot_id()
         st.pop('deferred', None)
         prune(st)
         state_save(st)
         log('BOOT holds %s from the next start; %s kept for a13-boot-image rollback'
             % (version, cur_ver))
+        ask_restart()
         return 0
     log('BOOT did not read back: writing %s back' % cur_ver)
     st.pop('pending', None)
@@ -704,6 +744,11 @@ def cmd_mark_ok():
         # one in BOOT did not come up. BOOT gets the running image back
         # (without the recovery DTBO), so that a plain restart starts it too
         cur = st.get('current')
+        new = st.get('pending')
+        if boot_img is not None and st['images'].get(new, {}).get('sha256') == sha(boot_img) \
+                and st.get('written_boot') and st['written_boot'] == boot_id():
+            log('BOOT got %s in this boot, not started yet: left alone' % new)
+            return 0
         boot_ok = boot_img is not None and any(
             i['sha256'] == sha(boot_img) and v in st.get('confirmed', [])
             for v, i in st['images'].items())
@@ -751,19 +796,7 @@ def install_deferred(st):
         log('the deferred %s waits: A13_KERNEL_FLASH=no' % v)
         return 0
     log('installing the deferred %s' % v)
-    cmd_install(v)
-    if 'deferred' not in state_load():
-        flag = os.environ.get('A13_BOOT_REBOOT_FLAG', '/run/reboot-required')
-        try:
-            with open(flag, 'a'):
-                pass
-            with open(flag + '.pkgs', 'a+') as f:
-                f.seek(0)
-                if 'a13-kernel' not in f.read().split():
-                    f.write('a13-kernel\n')
-        except OSError:
-            pass
-    return 0
+    return cmd_install(v)
 
 
 def cmd_status():

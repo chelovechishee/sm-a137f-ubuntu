@@ -94,6 +94,7 @@ import {PT_PER_MM} from './device.js';
 import * as Frames from './frames.js';
 import * as Timings from './timings.js';
 import {tick} from './haptics.js';
+import {whenRevoked} from './touchGrabs.js';
 
 // real millimetres of the glass in points: the device's own (device.js;
 // the phone's panel: 1080x2408 pixels on 68.6x152.9 mm, at scale 2)
@@ -2009,7 +2010,13 @@ class PullDown {
             velocity: new Velocity(),
         };
         catcher.connect('event', (actor, ev) => this._event(ev));
-        this._pull.grab = global.stage.grab(catcher);
+        const grab = this._pull.grab = global.stage.grab(catcher);
+        // (another grab over it, the ear's cover: the finger's end will not
+        // come here, touchGrabs.js)
+        whenRevoked(grab, () => {
+            if (this._pull?.grab === grab)
+                this._end(false, true);
+        });
         // (GNOME's open has set the spring going: a faint bubble only, the
         // finger decides the rest)
         bp._a13Tracking = true;
@@ -2061,8 +2068,9 @@ class PullDown {
         pull.past = past;
     }
 
-    // released: open or fold back; dropped: as it was
-    _end(released) {
+    // released: open or fold back; dropped: as it was; `undone`: another
+    // grab took the finger, the menu closed again
+    _end(released, undone = false) {
         const pull = this._pull;
         if (!pull)
             return;
@@ -2072,6 +2080,11 @@ class PullDown {
         pull.grab?.dismiss();
         pull.catcher.destroy();
         pull.bp._a13Tracking = false;
+        if (undone) {
+            if (pull.menu.isOpen)
+                pull.menu.close(BoxPointer.PopupAnimation.FULL);
+            return;
+        }
         // a tap (or the touch taken away): open
         if (!pull.tracking) {
             if (pull.menu.isOpen)

@@ -17,11 +17,7 @@ if [ "$1" = configure ]; then
 		rc=0
 		/usr/sbin/a13-boot-image install @VERSION@ || rc=$?
 		case $rc in
-		0)
-			if [ -d /run/systemd/system ]; then
-				touch /run/reboot-required
-				grep -qsx a13-kernel /run/reboot-required.pkgs || echo a13-kernel >> /run/reboot-required.pkgs
-			fi ;;
+		0) ;;	# it asked for a restart itself, if one is needed
 		3)	# no way back in RECOVERY yet: written by the next mark-ok
 			echo "a13-kernel: @VERSION@ staged; BOOT is written once the running kernel is confirmed" ;;
 		*)	exit "$rc" ;;

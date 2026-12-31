@@ -46,6 +46,14 @@ function note(text) {
     console.log(`a13-phone: proximity: ${text}`);
 }
 
+function attempt(what, fn) {
+    try {
+        fn();
+    } catch (e) {
+        console.error(`a13-phone: proximity: ${what}: ${e.message}\n${e.stack}`);
+    }
+}
+
 // the ear detection's switch, or null (no such device: the twin without its
 // stand-in, an older kernel)
 function earSwitch() {
@@ -167,7 +175,8 @@ export class EarScreen {
         if (near === this._near)
             return;
         this._near = near;
-        note(near ? 'near: the screen black' : 'far: the screen back');
+        note(`${near ? 'near: the screen black' : 'far: the screen back'} ` +
+            `(action mode ${Main.actionMode}, modals ${Main.modalCount})`);
         if (near) {
             this._cover = new St.Widget({
                 name: 'a13-ear-cover',
@@ -182,16 +191,23 @@ export class EarScreen {
             this._cover.connect('event', () => Clutter.EVENT_STOP);
             Main.layoutManager.uiGroup.add_child(this._cover);
             Main.layoutManager.uiGroup.set_child_above_sibling(this._cover, null);
-            this._grab = Main.pushModal(this._cover, {actionMode: Shell.ActionMode.SYSTEM_MODAL});
-            this._dim(true);
+            // (a finger's drag under way is undone by this grab: GNOME's
+            // swipes by themselves, what holds a grab by touchGrabs.js)
+            attempt('the grab', () => (this._grab = Main.pushModal(this._cover,
+                {actionMode: Shell.ActionMode.SYSTEM_MODAL})));
+            attempt('the backlight', () => this._dim(true));
             this._inhibit(true);
         } else {
-            if (this._grab)
-                Main.popModal(this._grab);
+            // (each step whatever becomes of the others: a cover or a dark
+            // screen left behind would be the end of the phone's use)
+            const grab = this._grab;
+            const cover = this._cover;
             this._grab = null;
-            this._cover?.destroy();
             this._cover = null;
-            this._dim(false);
+            if (grab)
+                attempt('the grab\'s end', () => Main.popModal(grab));
+            attempt('the cover\'s end', () => cover?.destroy());
+            attempt('the backlight', () => this._dim(false));
             this._inhibit(false);
         }
     }

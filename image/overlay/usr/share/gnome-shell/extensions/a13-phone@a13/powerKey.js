@@ -56,6 +56,11 @@ const LONG_PRESS_MS = 800;
 const AFTER_PANEL_ON_MS = 300;
 const AFTER_RESUME_MAX_MS = 1500;
 
+// the journal: each press that reaches the Shell, at most this many lines
+// a minute (12-18: logind saw 9 presses that did nothing here; whether
+// mutter handed them on is the question)
+const ARRIVALS_A_MINUTE = 12;
+
 const POWER_SAVE_ON = 0;
 const POWER_SAVE_OFF = 3;
 
@@ -123,12 +128,17 @@ export class PowerKey {
 
         global.display.connectObject(
             'accelerator-activated', (_display, action) => {
-                if (action === this._action)
-                    this._press();
+                if (action !== this._action)
+                    return;
+                this._noteArrival('press');
+                this._press();
             },
             'accelerator-deactivated', (_display, action) => {
-                if (action === this._action)
-                    this._release();
+                if (action !== this._action)
+                    return;
+                if (!this._down)
+                    this._noteArrival('release without a press');
+                this._release();
             }, this);
 
         // mutter emits accelerator-deactivated on the release only with
@@ -163,6 +173,19 @@ export class PowerKey {
         if (this._propertiesId)
             this._displayConfig.disconnect(this._propertiesId);
         this._displayConfig = null;
+    }
+
+    // one line a press that arrived, with what the Shell was doing (its
+    // action mode, modal grabs, the overview's state)
+    _noteArrival(what) {
+        const t = now();
+        if (!this._arrivals || t - this._arrivals.since > 60000)
+            this._arrivals = {since: t, lines: 0};
+        if (this._arrivals.lines++ >= ARRIVALS_A_MINUTE)
+            return;
+        const overview = Main.overview;
+        note(`${what} arrived (action mode ${Main.actionMode}, modals ${Main.modalCount}, ` +
+            `overview ${overview._shownState ?? '-'}${overview.visible ? ' visible' : ''})`);
     }
 
     _syncPowerSave() {

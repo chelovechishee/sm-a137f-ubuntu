@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:18:15 +0300
+Subject: [PATCH] wifi: mt76: mt7615: mt6768: tell what TX is held by the chip
+
+The A13's transmit stalls (85 in the logs of 12-16 to 12-23) all show the
+same thing from the host's side: every frame that is missing sits in the
+chip (the DMA scheduler's pages in use equal the tokens held, up to its
+limit), and no TX-free event comes. They are of two kinds. On 5 GHz
+(80 MHz wide), 74 of the 85, reception goes on in most; a snapshot of
+12-19 even has 62 data frames held while other frames of the same
+connection still came back. On 2.4 GHz, 11, reception stops as well, often
+some 212 ms after the last TX-free event, with power save on. The line of
+the watchdog does not say which frames are held, nor what the firmware
+said last.
+
+So, once a frame has been held for 2 s (by the age of its own token, not
+of the last TX-free event), one line, and one more a second later: per
+LMAC queue the frames held and the longest held one's entry, TID, rate,
+width and tries; the PLE's station queues; the arbiter; the MCU's last
+event and the age of its last sleepy notice; the channel's busy, TX and RX
+times over the second between the lines. A line tells when a hold is over
+without a restart. At most 20 holds in ten minutes are told.
+
+Diagnostics only: nothing about TX changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../net/wireless/mediatek/mt76/mt7615/mac.c   |   3 +
+ .../net/wireless/mediatek/mt76/mt7615/mcu.c   |   6 +
+ .../mediatek/mt76/mt7615/mcu_legacy.c         | 146 ++++++++++++++++++
+ .../wireless/mediatek/mt76/mt7615/mt7615.h    |  10 ++
+ 4 files changed, 165 insertions(+)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mac.c b/drivers/net/wireless/mediatek/mt76/mt7615/mac.c
+index 6f3a7fdc4..da26b85d0 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mac.c
+@@ -1583,6 +1583,9 @@ mt7615_mac_tx_free_token(struct mt7615_dev *dev, u16 token)
+ 	struct mt76_txwi_cache *txwi;
+ 
+ 	trace_mac_tx_free(dev, token);
++	/* before the ID can be taken again */
++	if (dev->soc && token < MT7615_TOKEN_SIZE)
++		WRITE_ONCE(dev->soc->dp.token_jif[token], 0);
+ 	txwi = mt76_token_put(mdev, token);
+ 	if (!txwi)
+ 		return;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7615/mcu.c
+index 125d49771..f07ae7e53 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mcu.c
+@@ -623,6 +623,12 @@ void mt7615_mcu_rx_event(struct mt7615_dev *dev, struct sk_buff *skb)
+ {
+ 	struct mt7615_mcu_rxd *rxd = (struct mt7615_mcu_rxd *)skb->data;
+ 
++	if (dev->soc) {
++		dev->soc->dp.eid = rxd->eid;
++		if (rxd->eid == MCU_EVENT_LP_INFO)
++			WRITE_ONCE(dev->soc->dp.sleepy_jif, jiffies ?: 1);
++	}
++
+ 	if (rxd->ext_eid == MCU_EXT_EVENT_THERMAL_PROTECT ||
+ 	    rxd->ext_eid == MCU_EXT_EVENT_FW_LOG_2_HOST ||
+ 	    rxd->ext_eid == MCU_EXT_EVENT_ASSERT_DUMP ||
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+index 8fb6c66c3..be5692487 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+@@ -2593,6 +2593,150 @@ static void mt7615_legacy_rx_kick(struct mt7615_dev *dev, int i)
+ 	mt76_connac_irq_enable(&dev->mt76, MT_INT_RX_DONE(i));
+ }
+ 
++/*
++ * A frame the chip has held for 2 s and more (its token not back), whatever
++ * comes back of other frames meanwhile: what is held, told once at 2 s,
++ * 1 s later with the channel's times of that second, and once it is over.
++ * For finding what TX waits for; nothing is changed.
++ *
++ * Per LMAC queue (0 BK, 1 BE, 2 VI, 3 VO, 16 ALTX): the tokens held and
++ * the longest held frame's WTBL entry, TID, rate (as its TXD has it), width
++ * (0 20 MHz, 1 40, 2 80) and tries. PLE: per AC, the stations (a bit each,
++ * entries 0-31) with frames queued.
++ */
++#define LEGACY_HELD_MS			2000
++#define LEGACY_HELD_QUEUES		32
++
++struct mt7615_legacy_held {
++	u32 count[LEGACY_HELD_QUEUES];
++	u32 age[LEGACY_HELD_QUEUES];
++	__le32 txd[LEGACY_HELD_QUEUES][8];
++	u32 oldest;
++};
++
++static void mt7615_legacy_held_read(struct mt7615_dev *dev,
++				    struct mt7615_legacy_held *h)
++{
++	struct mt7615_legacy_dp *dp = &dev->soc->dp;
++	struct mt76_txwi_cache *t;
++	u32 now = jiffies, jif, age, q;
++	const __le32 *txd;
++	int id;
++
++	spin_lock_bh(&dev->mt76.token_lock);
++	idr_for_each_entry(&dev->mt76.token, t, id) {
++		if (id >= MT7615_TOKEN_SIZE)
++			break;
++		/* 0: just taken, its time and TXD not written yet */
++		jif = READ_ONCE(dp->token_jif[id]);
++		if (!jif)
++			continue;
++		age = (s32)(now - jif) < 0 ? 0 : jiffies_to_msecs(now - jif);
++		txd = (const __le32 *)mt76_get_txwi_ptr(&dev->mt76, t);
++		q = le32_get_bits(txd[0], MT_TXD0_Q_IDX);
++		if (!h->count[q]++ || age > h->age[q]) {
++			h->age[q] = age;
++			memcpy(h->txd[q], txd, sizeof(h->txd[q]));
++		}
++		h->oldest = max(h->oldest, age);
++	}
++	spin_unlock_bh(&dev->mt76.token_lock);
++}
++
++static void mt7615_legacy_held_line(struct mt7615_dev *dev,
++				    const struct mt7615_legacy_held *h)
++{
++	struct mt7615_legacy_dp *dp = &dev->soc->dp;
++	struct mt76_channel_state *state = dev->mphy.chan_state;
++	unsigned long now = jiffies;
++	u64 cc[4] = {};
++	bool first = dp->held_step == 1;
++	char buf[384];
++	int i, n = 0;
++
++	buf[0] = 0;
++	for (i = 0; i < LEGACY_HELD_QUEUES; i++) {
++		const __le32 *txd = h->txd[i];
++
++		if (!h->count[i])
++			continue;
++		n += scnprintf(buf + n, sizeof(buf) - n,
++			       "; queue %d: %u, longest %u ms (entry %u, TID %u, %u bytes, rate %s %03x, width %u, %u tries)",
++			       i, h->count[i], h->age[i],
++			       le32_get_bits(txd[1], MT_TXD1_WLAN_IDX),
++			       le32_get_bits(txd[1], MT_TXD1_TID),
++			       le32_get_bits(txd[0], MT_TXD0_TX_BYTES),
++			       le32_to_cpu(txd[2]) & MT_TXD2_FIX_RATE ?
++			       "fixed" : "WTBL's",
++			       le32_get_bits(txd[6], MT_TXD6_TX_RATE),
++			       le32_get_bits(txd[6], MT_TXD6_BW),
++			       le32_get_bits(txd[3], MT_TXD3_REM_TX_COUNT));
++	}
++
++	if (state) {
++		cc[0] = state->cc_active;
++		cc[1] = state->cc_busy;
++		cc[2] = state->cc_tx;
++		cc[3] = state->cc_rx;
++	}
++	/* a first line has none before it: zeros */
++	for (i = 0; i < ARRAY_SIZE(cc); i++) {
++		u64 last = first ? cc[i] : dp->held_cc[i];
++
++		dp->held_cc[i] = cc[i];
++		cc[i] -= last;
++	}
++
++	dev_warn(dev->mt76.dev,
++		 "TX held: TX-free %d ms ago%s; PLE queued %08x %08x %08x %08x, ARB SCR %08x; MCU's last event %02x, sleepy %d ms ago; RX %d ms ago; channel since the last line, us: %llu, busy %llu, TX %llu, RX %llu\n",
++		 mt7615_legacy_age(now, READ_ONCE(dp->tx_free_jif)), buf,
++		 ~mt76_rr(dev, MT_PLE_AC_QEMPTY(0, 0)),
++		 ~mt76_rr(dev, MT_PLE_AC_QEMPTY(1, 0)),
++		 ~mt76_rr(dev, MT_PLE_AC_QEMPTY(2, 0)),
++		 ~mt76_rr(dev, MT_PLE_AC_QEMPTY(3, 0)),
++		 mt76_rr(dev, MT_ARB_SCR), dp->eid,
++		 mt7615_legacy_age(now, READ_ONCE(dp->sleepy_jif)),
++		 mt7615_legacy_age(now, READ_ONCE(dp->rx_jif[0])),
++		 cc[0], cc[1], cc[2], cc[3]);
++}
++
++/* From the watchdog, once a second */
++static void mt7615_legacy_held_check(struct mt7615_dev *dev)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 600 * HZ, 20);
++	struct mt7615_legacy_dp *dp = &dev->soc->dp;
++	struct mt7615_legacy_held *h;
++
++	if (!atomic_read(&dp->tokens) && !dp->held_step)
++		return;
++
++	h = kzalloc(sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return;
++	mt7615_legacy_held_read(dev, h);
++
++	if (h->oldest < LEGACY_HELD_MS) {
++		if (dp->held_step)
++			dev_info(dev->mt76.dev,
++				 "TX held: over, seen for %u ms at most\n",
++				 dp->held_max);
++		dp->held_step = 0;
++		dp->held_max = 0;
++		goto out;
++	}
++
++	dp->held_max = dp->held_step ? max(dp->held_max, h->oldest) : h->oldest;
++	/* one ratelimited pair of lines per hold */
++	if (!dp->held_step && !__ratelimit(&rs))
++		goto out;
++	if (dp->held_step < 2) {
++		dp->held_step++;
++		mt7615_legacy_held_line(dev, h);
++	}
++out:
++	kfree(h);
++}
++
+ static void mt7615_legacy_wd_disconnect(void *data, u8 *mac,
+ 					struct ieee80211_vif *vif)
+ {
+@@ -2672,6 +2816,8 @@ void mt7615_legacy_watchdog(struct mt7615_phy *phy)
+ 			WRITE_ONCE(dp->tx_pending_jif, now);
+ 		dp->tx_dma_jif[0] = now;
+ 		dp->tx_dma_jif[1] = now;
++	} else {
++		mt7615_legacy_held_check(dev);
+ 	}
+ 
+ 	pending = READ_ONCE(dp->tx_pending_jif);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+index bac54d6f5..c2ec0dfe6 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+@@ -329,6 +329,14 @@ struct mt7615_legacy_dp {
+ 	unsigned long rx_tail_jif[2];
+ 	bool rx_kicked[2];
+ 	bool fired;			/* restart asked for and not refused */
++	/* when each token was taken, 0 while free; a frame held long (LEGACY_HELD_*) */
++	u32 token_jif[MT7615_TOKEN_SIZE];
++	u8 held_step;
++	u32 held_max;			/* the longest hold of this time, ms */
++	u64 held_cc[4];			/* the channel's times, one line before */
++	/* the MCU's last event, and its last sleepy notice */
++	u8 eid;
++	unsigned long sleepy_jif;
+ };
+ 
+ /* TX statuses at one rate (the TXS's rate value), for debugfs mt6768_tx */
+@@ -872,6 +880,8 @@ static inline void mt7615_legacy_dp_token(struct mt7615_dev *dev, int id)
+ 		return;
+ 	}
+ 
++	if (id < MT7615_TOKEN_SIZE)
++		WRITE_ONCE(dp->token_jif[id], (u32)jiffies ?: 1);
+ 	dp->tokens_taken++;
+ 	n = atomic_inc_return(&dp->tokens);
+ 	if (n > dp->tokens_max)
+-- 
+2.53.0
+

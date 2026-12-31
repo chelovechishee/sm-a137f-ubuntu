@@ -9,10 +9,70 @@ and `tools/make-release.sh` take the version from the newest heading here.
 The development before the first release is not listed here; its record
 stays with the maintainer.
 
+## 1.0.2 — steady Wi-Fi at 5 GHz, no more stuck overview
+
+Fixes to Wi-Fi, the phone shell and the kernel package. Tested on the
+maintainer's phone, but for the drag in a call and the overview held half
+shown by a long swipe: those two were reproduced, and their fixes tested,
+only on the PC (a headless GNOME Shell with a virtual touchscreen), and so
+was a kernel update right after a start.
+Three release candidates (`1.0.2~rc1` to `1.0.2~rc3`) were never
+published; their changes are in this list.
+
+Calls and the overview
+
+- In a call, a window dragged in the overview while the ear darkened the
+  screen no longer stays small where the finger left it. Until now the
+  phone then took no touch, no volume key and no power key until a forced
+  restart. The drag is now undone as soon as the screen goes dark; the
+  same goes for a slider, the screenshot's frame and the pulled-down
+  menus, and for a system dialog or the lock screen coming up under a
+  drag.
+- The overview no longer stays half shown after a home swipe held for a
+  long time while a window came to the front: until now swipes and the
+  power key could do nothing for minutes. If its state goes wrong in
+  another way, it is put right after a second.
+- The overview no longer stops halfway between two views after a swipe
+  down on its background begun while it was still moving; it stayed there
+  until the next tap or swipe. This fault was there since 1.0.0.
+
+Wi-Fi
+
+- Wi-Fi at 5 GHz no longer stops sending every minute or so: the phone
+  now uses 20 MHz channels only. In the wide ones (80 MHz) the chip stops
+  with frames in its queues; one phone near its router, the same traffic:
+  144 stops in 70 minutes at 80 MHz, none in 55 minutes at 20 MHz. The top
+  speed is lower than a wide channel's would be. To try the wide channels
+  again: `A13_WIFI_HT_OFF=1` in `/etc/default/a13-wifi`, then a restart.
+- When Wi-Fi stops sending all the same, the driver's watchdog restarts
+  the Wi-Fi chip, at most three times in ten minutes. After a refused
+  fourth restart the watchdog stayed off, for hours at times, and Wi-Fi
+  could stay stuck. Now the phone connects again instead, and the watchdog
+  goes on (123 times in the test above); also after a restart that was
+  lost because the phone went to sleep.
+- The kernel's log now says which frames the chip holds when sending
+  stops for 2 seconds.
+
+Updates
+
+- The kernel package asks for a restart only when one is needed: when it
+  has written a new kernel, or when the installed one has not been started
+  yet. Until now it asked after every install, also when the phone already
+  ran that kernel.
+- A kernel update installed in the first two minutes after a start is no
+  longer undone: the check that confirms the running kernel took the new
+  one, not started yet, for one that had failed, and wrote the old one
+  back.
+
+For developers
+
+- `tools/pc-phone-logs.sh` goes on after a fetch of the phone's logs that
+  was cut short; until now every later fetch failed.
+
 ## 1.0.1 — the loudspeaker at its full level, a smoother unlock
 
 Fixes to the sound and the lock screen. Two release candidates
-(1.0.1~rc1, 1.0.1~rc2) were tested on the maintainer's phone and never
+(`1.0.1~rc1`, `1.0.1~rc2`) were tested on the maintainer's phone and never
 published; their changes are in this list.
 
 Sound

@@ -221,7 +221,9 @@ the same Ubuntu packages.
   `screenOff.js`: a woken lock screen stays lit 10 s (the picture
   squeezed into a line as the screen goes off is written, and switched
   off); `proximity.js`: a black cover
-  that takes no touches while a call is at the ear; `callKeys.js`: a
+  that takes no touches while a call is at the ear; `touchGrabs.js`: a
+  drag whose finger another grab took (that cover, a system dialog, the
+  lock) is undone, not left waiting for good; `callKeys.js`: a
   volume key silences a ringing call; `android.js`: Android apps through
   Waydroid's windows fill the screen between the bars, keep their size and
   portrait, use only Android's own keyboard, and switch activities without

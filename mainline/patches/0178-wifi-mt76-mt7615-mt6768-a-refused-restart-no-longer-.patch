@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:17:18 +0300
+Subject: [PATCH] wifi: mt76: mt7615: mt6768: a refused restart no longer ends
+ the watchdog
+
+The data path's watchdog asks CONNSYS for a restart once per device
+("fired"). CONNSYS grants three in ten minutes and refuses the next one;
+"fired" stayed set all the same, so the stall was left alone, and so was
+every later one of that device. On the A13 (12-16 to 12-23) that happened
+6 times in 85 stalls: the watchdog was then off until the device was next
+made again, 1.3 to 23.6 hours later, and the stalled connection stayed as
+it was for 23 s to 52 min.
+
+What did bring the traffic back in those cases, on the same device and
+without a restart, was a new connection (a roam to the other band, or
+a13-wifi-watchdog's "nmcli"): with the station removed the frames held for
+it come back (12-19, one device: 73 tokens held on the stuck connection,
+0 on the next).
+
+So a refused restart now gives the connection up (connection loss to
+mac80211; userspace connects again), and the watchdog goes on, its
+counts started afresh. The connection is left alone if it is the scan or
+the firmware's commands that fail: a new one needs both, and the old one
+may still carry traffic. A stall that comes back at once is found again
+after 10 s at the earliest, and CONNSYS grants restarts again once its ten
+minutes are over.
+
+The same hole is behind a restart that was granted and never came: CONNSYS
+drops one asked for just before a system sleep, or during one, and keeps
+the device. If the device is still here a minute after it asked, the
+watchdog goes on too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../mediatek/mt76/mt7615/mcu_legacy.c         | 52 ++++++++++++++++++-
+ .../wireless/mediatek/mt76/mt7615/mt7615.h    |  2 +-
+ 2 files changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+index c4887a79b..8fb6c66c3 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mcu_legacy.c
+@@ -2440,7 +2440,7 @@ void mt7615_mcu_legacy_power_off(struct mt7615_dev *dev)
+ /*
+  * The data path's watchdog, from mac_work, once a second. What it finds,
+  * each with one line of the data path's state, then (MT7615_SOC_WATCHDOG
+- * _RESTART) the device restarted by the SoC, once per device:
++ * _RESTART) the device restarted by the SoC:
+  * - TX tokens held, and no TX-free event for 10 s since one was taken
+  *   (the MAC's events come on RX ring 0);
+  * - a TX ring (0, all frames; or the MCU's) with descriptors queued and
+@@ -2450,11 +2450,18 @@ void mt7615_mcu_legacy_power_off(struct mt7615_dev *dev)
+  * - a hardware scan without its done event for 30 s: aborted to mac80211
+  *   first, whatever the watchdog's setting;
+  * - the firmware's commands timing out twice in a row.
++ * If the SoC refuses the restart (too many already), the connection is
++ * given up instead: mac80211 removes the station, the frames it held come
++ * back, and userspace connects again. Not so if it is the scan or the
++ * firmware's commands that fail: a new connection needs both. Either way
++ * the watchdog goes on counting from there; also when a restart was granted
++ * and this device is still here a minute later (a system sleep dropped it).
+  */
+ #define LEGACY_WD_PERIOD		HZ
+ #define LEGACY_WD_STALL			(10 * HZ)
+ #define LEGACY_WD_KICK			(5 * HZ)
+ #define LEGACY_WD_SCAN			(30 * HZ)
++#define LEGACY_WD_RESTART		(60 * HZ)
+ 
+ static int mt7615_legacy_age(unsigned long now, unsigned long jif)
+ {
+@@ -2586,6 +2593,40 @@ static void mt7615_legacy_rx_kick(struct mt7615_dev *dev, int i)
+ 	mt76_connac_irq_enable(&dev->mt76, MT_INT_RX_DONE(i));
+ }
+ 
++static void mt7615_legacy_wd_disconnect(void *data, u8 *mac,
++					struct ieee80211_vif *vif)
++{
++	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
++		ieee80211_connection_loss(vif);
++}
++
++/* No restart to be had: the watchdog armed again, a new connection if asked */
++static void mt7615_legacy_wd_refused(struct mt7615_phy *phy, bool reconnect)
++{
++	struct mt7615_dev *dev = phy->dev;
++	struct mt7615_legacy_dp *dp = &dev->soc->dp;
++	unsigned long now = jiffies;
++	int i;
++
++	dev_warn(dev->mt76.dev, "watchdog: no restart now: %s\n",
++		 reconnect ? "connecting again" : "going on");
++	if (reconnect)
++		ieee80211_iterate_active_interfaces_atomic(phy->mt76->hw,
++							   IEEE80211_IFACE_ITER_NORMAL,
++							   mt7615_legacy_wd_disconnect,
++							   NULL);
++
++	/* the next frame handed over starts the count again */
++	WRITE_ONCE(dp->tx_pending_jif, 0);
++	for (i = 0; i < 2; i++) {
++		dp->tx_dma_jif[i] = now;
++		dp->rx_tail_jif[i] = now;
++		dp->rx_kicked[i] = false;
++	}
++	dp->mcu_timeouts = 0;
++	dp->fired = false;
++}
++
+ void mt7615_legacy_watchdog(struct mt7615_phy *phy)
+ {
+ 	struct mt7615_dev *dev = phy->dev;
+@@ -2596,6 +2637,11 @@ void mt7615_legacy_watchdog(struct mt7615_phy *phy)
+ 	char buf[48];
+ 	int i, rx;
+ 
++	/* wd_jif stands still since it fired */
++	if (dp->fired && soc->watchdog & MT7615_SOC_WATCHDOG_RESTART &&
++	    time_after(now, dp->wd_jif + LEGACY_WD_RESTART))
++		dp->fired = false;
++
+ 	if (!soc->watchdog || dp->fired ||
+ 	    time_before(now, dp->wd_jif + LEGACY_WD_PERIOD) ||
+ 	    !test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state) ||
+@@ -2668,7 +2714,9 @@ void mt7615_legacy_watchdog(struct mt7615_phy *phy)
+ 	}
+ 
+ 	dev_warn(dev->mt76.dev, "watchdog: restart asked for\n");
+-	soc->restart(soc->priv, dev->mt76.dev);
++	if (soc->restart(soc->priv, dev->mt76.dev))
++		mt7615_legacy_wd_refused(phy, strcmp(what, "scan") &&
++					 !dp->mcu_timeouts);
+ }
+ 
+ static int mt7615_legacy_dp_show(struct seq_file *s, void *data)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+index 6a7abcb26..bac54d6f5 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/mt7615.h
+@@ -328,7 +328,7 @@ struct mt7615_legacy_dp {
+ 	u32 rx_tail[2];
+ 	unsigned long rx_tail_jif[2];
+ 	bool rx_kicked[2];
+-	bool fired;			/* restart asked for, once per device */
++	bool fired;			/* restart asked for and not refused */
+ };
+ 
+ /* TX statuses at one rate (the TXS's rate value), for debugfs mt6768_tx */
+-- 
+2.53.0
+

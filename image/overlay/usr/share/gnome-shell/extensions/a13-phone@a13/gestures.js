@@ -44,7 +44,12 @@
 //   an edge swipe never starts; the bar's empty parts now do the same);
 // - in the overview one finger moves between the workspaces (GNOME: three
 //   fingers); a touch that starts on a window keeps dragging the window;
-// - in the first sessions a hint tells about the swipes.
+// - in the first sessions a hint tells about the swipes;
+// - the overview's state is kept whole around the home swipe
+//   (overviewGuard.js): someone else's show() or hide() under the finger
+//   is finished before the gesture goes on, a state left broken is mended
+//   (a watch while it moves), and the journal says who called what under
+//   a long or troubled swipe.
 //
 // The tablet (device.js; tablet council 1, #6): a 32-point strip (6 mm);
 // the swipe home starts anywhere along the bottom edge between the bar's
@@ -66,8 +71,10 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as BoxPointer from 'resource:///org/gnome/shell/ui/boxpointer.js';
 import * as OverviewControls from 'resource:///org/gnome/shell/ui/overviewControls.js';
 import * as SwipeTracker from 'resource:///org/gnome/shell/ui/swipeTracker.js';
+import {InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import * as Frames from './frames.js';
+import * as Guard from './overviewGuard.js';
 import {mm} from './unfold.js';
 import {TABLET, pick} from './device.js';
 import {tick} from './haptics.js';
@@ -100,6 +107,7 @@ const SIDE_MM = MARK_MM + 6;
 const HANDLE_SHIFT_MM = 6;    // the handle follows a quarter of the finger
 const PRESS_MS = 80;          // the handle's reaction to a touch
 const RELEASE_MS = 200;
+const STEP_MIN_MS = 100;      // a step back's end, at least (as GNOME's)
 const PRESS_SCALE = [1.25, 1.6];
 const NUDGE_MS = 400;
 const NUDGES = 3;
@@ -109,6 +117,22 @@ const NUDGE_STATE = 'a13-phone-nudges';
 const HINT_SHOWN_S = 6;
 const HINT_STATE = 'a13-phone-hint3-sessions';
 const HINT_GAP = 12;             // bubble to its target, points
+// the overview's state kept whole (overviewGuard.js): a check every
+// WATCH_MS while it moves, a wrong state mended after HEAL_MS
+const WATCH_MS = 500;
+const HEAL_MS = 1000;
+const HEALS = 3;                // at most this many mends a minute
+// the journal: a home swipe held this long is a line; the overview's own
+// calls under a swipe at most this many lines a swipe; switches of the
+// workspace: more than SWITCHES in SWITCH_WINDOW_MS are a line each (at
+// most SWITCH_LINES a window), the first with its callers
+const LONG_SWIPE_MS = 5000;
+const SWIPE_LINES = 6;
+const SWITCHES = 5;
+const SWITCH_WINDOW_MS = 10000;
+const SWITCH_LINES = 10;
+
+const now = () => GLib.get_monotonic_time() / 1000;
 
 // [text, what the arrow points at] (the tablet: the swipe up starts
 // anywhere along the edge, and a screen may hold several apps)
@@ -283,11 +307,17 @@ export class Gestures {
             'showing', () => {
                 this._syncWorkspaceSwipe();
                 this._syncSafeArea();
+                this._watch();
             },
+            'shown', () => this._watch(),
+            'hiding', () => this._watch(),
             'hidden', () => {
                 this._syncWorkspaceSwipe();
                 this._syncSafeArea();
+                this._watch();
             }, this);
+        this._noteOverviewCalls();
+        this._noteSwitches();
         this._placeHandle();
         this._sync();
         this._maybeHint();
@@ -319,6 +349,8 @@ export class Gestures {
         global.workspace_manager.disconnectObject(this);
         Main.sessionMode.disconnectObject(this);
         Main.overview.disconnectObject(this);
+        global.window_manager.disconnectObject(this);
+        this._injections.clear();
         this._tracker.destroy();
         this._tracker = null;
         this._appTracker.destroy();
@@ -327,6 +359,12 @@ export class Gestures {
         if (this._settleId)
             GLib.source_remove(this._settleId);
         this._settleId = 0;
+        if (this._watchId)
+            GLib.source_remove(this._watchId);
+        this._watchId = 0;
+        if (this._longSwipeId)
+            GLib.source_remove(this._longSwipeId);
+        this._longSwipeId = 0;
         if (this._nudgeId)
             GLib.source_remove(this._nudgeId);
         this._nudgeId = 0;
@@ -480,7 +518,23 @@ export class Gestures {
                 return;
             if (this._downOnly)
                 progress = Math.min(progress, this._startProgress);
-            Main.overview._gestureUpdate(tracker, progress);
+            this._finishForeignEase('update');
+            const overview = Main.overview;
+            if (overview._shownState === 'SHOWING' && !overview._shown) {
+                // a hide() while the swipe opened it (GNOME's hide waits
+                // for the opening's end, _showDone): it stays asked for
+                // the release; GNOME's update would throw "from SHOWING
+                // to SHOWING" here
+                if (!this._hideKept) {
+                    this._hideKept = true;
+                    this._swipeNoted = true;
+                    console.log('a13-phone: overview: a hide under the swipe, kept for its end: ' +
+                        `${Guard.describe()}`);
+                }
+                overview._overview.controls.gestureProgress(progress);
+            } else {
+                this._ownCall(() => overview._gestureUpdate(tracker, progress));
+            }
             this._lastProgress = progress;
             this._handle.opacity = 255 * Math.clamp(1 - progress, 0, 1);
             // a tick when a release here would land on another state than
@@ -493,23 +547,103 @@ export class Gestures {
         this._tracker.connect('end', (tracker, duration, endProgress) => {
             if (!this._swiping)
                 return;
-            this._swiping = false;
-            if (this._downOnly)
-                endProgress = Math.min(endProgress, this._startProgress);
-            // the tablet: let go past a whole way (50 mm) from the app,
-            // the app grid
-            else if (TABLET && this._startProgress < 0.5 && this._lastProgress >= 1 &&
-                     endProgress >= 1)
-                endProgress = OverviewControls.ControlsState.APP_GRID;
-            Main.overview._gestureEnd(tracker, duration, endProgress);
-            this._settleLater(endProgress === 0 ? 'HIDING' : 'SHOWING');
-            Frames.end(this._frameLabel);
-            this._handle.ease({
-                opacity: 255,
-                duration,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-            });
+            // (whatever the overview does, the swipe is over: the handle
+            // and the frame meter come back)
+            try {
+                if (this._downOnly) {
+                    // (not the start's own value: under an ease it lies
+                    // between two states, and the overview, at rest there,
+                    // has no box for its workspaces: every allocation threw)
+                    endProgress = Math.min(endProgress, this._restProgress);
+                    // a finger above the start moved nothing: the tracker's
+                    // time (0 at a snap point) is not for the way left
+                    if (this._lastProgress === this._startProgress &&
+                        endProgress !== this._lastProgress)
+                        duration = Math.max(duration, STEP_MIN_MS);
+                }
+                // the tablet: let go past a whole way (50 mm) from the app,
+                // the app grid
+                else if (TABLET && this._startProgress < 0.5 && this._lastProgress >= 1 &&
+                         endProgress >= 1)
+                    endProgress = OverviewControls.ControlsState.APP_GRID;
+                this._finishForeignEase('release');
+                this._swiping = false;
+                this._endGesture(tracker, duration, endProgress);
+            } finally {
+                this._swiping = false;
+                this._swipeEnded(duration, endProgress);
+                Frames.end(this._frameLabel);
+                this._handle.ease({
+                    opacity: 255,
+                    duration,
+                    mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                });
+                this._watch();
+            }
         });
+    }
+
+    // calls of GNOME's overview from here, not someone else's
+    _ownCall(fn) {
+        this._inOwnCall = true;
+        try {
+            return fn();
+        } finally {
+            this._inOwnCall = false;
+        }
+    }
+
+    // Under the swipe the state has no ease of GNOME's (the gesture's begin
+    // took it away): one there is someone else's show() or hide() during
+    // the swipe, whose end would come at the release from a state it no
+    // longer fits (the 12-18 throw, overviewGuard.js). It is finished
+    // here, the gesture going on from the HIDDEN or SHOWN it leaves.
+    _finishForeignEase(where) {
+        if (!Guard.stateAdjustment()?.get_transition('value'))
+            return;
+        const before = Guard.describe();
+        const eased = this._ownCall(() => Guard.finishEase(true));
+        console.log(`a13-phone: overview: ${eased} ease finished under the swipe (${where}): ` +
+            `${before} -> ${Guard.describe()}`);
+        this._swipeNoted = true;
+        const trouble = Guard.trouble(true);
+        if (trouble)
+            this._ownCall(() => Guard.reset(`${trouble}, under the swipe`, true));
+        // (GNOME's show starts its ease at HIDDEN: the state goes on from
+        // the finger's place; hidden, the next update shows it there)
+        else if (Main.overview._shownState !== 'HIDDEN')
+            Guard.stateAdjustment().value = this._lastProgress;
+    }
+
+    _endGesture(tracker, duration, endProgress) {
+        const overview = Main.overview;
+        // hidden under the finger (a finished hide above, a reset): the
+        // finger's place shows it again, as the next update would have;
+        // a swipe let go at the start has nothing to end then
+        if (overview._shownState === 'HIDDEN' && !overview._shown) {
+            if (endProgress === 0 || this._lastProgress <= 0) {
+                const adjustment = Guard.stateAdjustment();
+                overview._overview.controls.prepareToLeaveOverview();
+                adjustment.gestureInProgress = false;
+                adjustment.value = OverviewControls.ControlsState.HIDDEN;
+                return;
+            }
+            this._ownCall(() => overview._gestureUpdate(tracker, this._lastProgress));
+        }
+        try {
+            this._ownCall(() => overview._gestureEnd(tracker, duration, endProgress));
+        } catch (e) {
+            console.warn(`a13-phone: overview: the swipe's end threw: ${e.message}`);
+            Guard.reset('the swipe\'s end threw');
+            return;
+        }
+        // (a throw in an ease's callback is only logged: the state tells)
+        const trouble = Guard.trouble(false);
+        if (trouble) {
+            Guard.reset(`${trouble}, after the swipe's end`);
+            return;
+        }
+        this._settleLater(endProgress === 0 ? 'HIDING' : 'SHOWING');
     }
 
     // GNOME ends the overview's gesture with an ease of its state whose
@@ -521,7 +655,9 @@ export class Gestures {
     // overview shown transition from SHOWING to SHOWING". Here the
     // opening (or closing) is finished when the ease stops short, unless
     // a new swipe has taken the state over (its own end finishes it).
+    // (the watch below mends what this does not)
     _settleLater(expected) {
+        this._watch();
         const adjustment = Main.overview._overview?.controls?._stateAdjustment;
         const transition = adjustment?.get_transition('value');
         if (!transition)
@@ -560,6 +696,10 @@ export class Gestures {
             }
             return;
         }
+        // a state left broken (overviewGuard.js) would break the gesture
+        const trouble = Guard.trouble(false);
+        if (trouble)
+            Guard.reset(`${trouble}, at a swipe's begin`);
         this._downOnly = !this._edgeStart;
         if (this._downOnly && !Main.overview.visible)
             return;
@@ -587,6 +727,11 @@ export class Gestures {
             this._frameLabel = 'app grid open (gesture)';
         Frames.discard('handle press');
         Frames.begin(this._frameLabel);
+        // the state it rests in or was on its way to (as GNOME's own cancel
+        // takes it): a step back ends there at most
+        const ease = adjustment?.get_transition('value');
+        this._restProgress = Math.round(ease
+            ? ease.get_interval().peek_final_value() : adjustment?.value ?? 0);
         Main.overview._gestureBegin(tracker);
         this._startProgress = adjustment?.value ?? 0;
         this._lastProgress = this._startProgress;
@@ -594,6 +739,160 @@ export class Gestures {
         // GNOME's whole height is too long a way for one thumb
         tracker.distance = Math.min(mm(HOME_MM), global.screen_height * HOME_MAX_SHARE);
         this._swiping = true;
+        this._swipeBegan();
+    }
+
+    // the journal: a swipe held long, or one under which the overview was
+    // called by someone else, gets its lines (begin, end); others none
+    _swipeBegan() {
+        this._swipeStart = now();
+        this._swipeNoted = false;
+        this._hideKept = false;
+        this._swipeLines = 0;
+        if (this._longSwipeId)
+            GLib.source_remove(this._longSwipeId);
+        this._longSwipeId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LONG_SWIPE_MS, () => {
+            this._longSwipeId = 0;
+            if (this._swiping) {
+                this._swipeNoted = true;
+                console.log(`a13-phone: overview: home swipe held ${LONG_SWIPE_MS} ms ` +
+                    `(${this._frameLabel}, from ${this._startProgress.toFixed(2)}, ` +
+                    `now ${this._lastProgress.toFixed(2)}): ${Guard.describe()}`);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        this._watch();
+    }
+
+    _swipeEnded(duration, endProgress) {
+        if (this._longSwipeId)
+            GLib.source_remove(this._longSwipeId);
+        this._longSwipeId = 0;
+        const held = Math.round(now() - this._swipeStart);
+        if (!this._swipeNoted && held < LONG_SWIPE_MS)
+            return;
+        console.log(`a13-phone: overview: home swipe ended after ${held} ms ` +
+            `(${this._frameLabel}, from ${this._startProgress?.toFixed(2)}, ` +
+            `last ${this._lastProgress?.toFixed(2)}, to ${endProgress} in ${Math.round(duration)} ms): ` +
+            `${Guard.describe()}`);
+    }
+
+    // GNOME's show(), hide() and their ends called by someone else under
+    // the swipe: who (a short stack), in the journal
+    _noteOverviewCalls() {
+        this._injections = new InjectionManager();
+        const self = this;
+        const proto = Object.getPrototypeOf(Main.overview);
+        for (const name of ['show', 'hide', '_showDone', '_hideDone']) {
+            this._injections.overrideMethod(proto, name, original => function (...args) {
+                if (self._swiping && !self._inOwnCall && self._swipeLines < SWIPE_LINES) {
+                    self._swipeLines++;
+                    self._swipeNoted = true;
+                    console.log(`a13-phone: overview: ${name}() under the home swipe ` +
+                        `(${Math.round(now() - self._swipeStart)} ms in): ${Guard.describe()}; ` +
+                        `from ${Guard.shortStack(2, 5)}`);
+                }
+                return original.apply(this, args);
+            });
+        }
+    }
+
+    // a run of workspace switches (12-18: two minutes of them with the
+    // overview broken): a line each, the first with its callers; one under
+    // the swipe, or with the overview moving or broken, a line too
+    _noteSwitches() {
+        this._switches = [];
+        this._switchLines = 0;
+        global.window_manager.connectObject('switch-workspace', (_wm, from, to) => {
+            const t = now();
+            this._switches = this._switches.filter(at => t - at < SWITCH_WINDOW_MS);
+            this._switches.push(t);
+            if (this._switches.length === 1) {
+                this._switchLines = 0;
+                this._switchStacked = false;
+            }
+            const run = this._switches.length > SWITCHES;
+            const odd = this._swiping || Guard.moving() || Guard.trouble(this._swiping);
+            if ((!run && !odd) || this._switchLines >= SWITCH_LINES)
+                return;
+            this._switchLines++;
+            let stack = '';
+            if (run && !this._switchStacked) {
+                this._switchStacked = true;
+                stack = `; from ${Guard.shortStack(2, 6)}`;
+            }
+            console.log(`a13-phone: overview: switch-workspace ${from}->${to} of ` +
+                `${global.workspace_manager.n_workspaces} (${this._switches.length} in ` +
+                `${SWITCH_WINDOW_MS / 1000} s${this._swiping ? ', under the home swipe' : ''}): ` +
+                `${Guard.describe()}${stack}`);
+        }, this);
+    }
+
+    // The watch: while the overview's state moves, a look every WATCH_MS;
+    // a state that stays wrong for HEAL_MS (overviewGuard.js) is mended:
+    // an opening or a closing that nothing will end is ended (GNOME's
+    // _showDone, _hideDone), anything else goes back to hidden. It stops
+    // once the state rests whole.
+    _watch() {
+        if (this._watchId)
+            return;
+        this._troubleSince = 0;
+        this._watchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WATCH_MS, () => {
+            const trouble = Guard.trouble(this._swiping);
+            if (!trouble) {
+                this._troubleSince = 0;
+                if (this._swiping || Guard.moving())
+                    return GLib.SOURCE_CONTINUE;
+                this._watchId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            const t = now();
+            if (trouble !== this._trouble || !this._troubleSince) {
+                this._trouble = trouble;
+                this._troubleSince = t;
+                return GLib.SOURCE_CONTINUE;
+            }
+            if (t - this._troubleSince < HEAL_MS)
+                return GLib.SOURCE_CONTINUE;
+            this._troubleSince = 0;
+            // (a state no mend holds: no loop of them)
+            this._heals = (this._heals ?? []).filter(at => t - at < 60000);
+            if (this._heals.length >= HEALS) {
+                console.warn(`a13-phone: overview: ${trouble}, still, after ${HEALS} mends: ` +
+                    `left alone for a minute: ${Guard.describe()}`);
+                this._watchId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            this._heals.push(t);
+            this._heal(trouble);
+            return GLib.SOURCE_CONTINUE;
+        });
+        GLib.Source.set_name_by_id(this._watchId, '[a13-phone] overview watch');
+    }
+
+    _heal(trouble) {
+        const overview = Main.overview;
+        const adjustment = Guard.stateAdjustment();
+        const before = Guard.describe();
+        if (adjustment.gestureInProgress && !this._swiping && trouble === 'a gesture with no swipe')
+            adjustment.gestureInProgress = false;
+        if (!adjustment.get_transition('value') && !adjustment.gestureInProgress &&
+            overview._visible && overview._animationInProgress) {
+            try {
+                if (overview._shownState === 'SHOWING' && overview._shown)
+                    overview._showDone();
+                else if (overview._shownState === 'HIDING' && !overview._shown)
+                    overview._hideDone();
+            } catch (e) {
+                console.warn(`a13-phone: overview: ending it threw: ${e.message}`);
+            }
+        }
+        if (Guard.trouble(this._swiping)) {
+            Guard.reset(`${trouble} for ${HEAL_MS} ms`, this._swiping);
+            return;
+        }
+        console.log(`a13-phone: overview: ${trouble} for ${HEAL_MS} ms, ended: ${before} -> ` +
+            `${Guard.describe()}`);
     }
 
     // GNOME's workspace slide (WorkspaceAnimation's own gesture handlers)
@@ -744,8 +1043,20 @@ export class Gestures {
     // the handle's tap: a step home at once
     _home() {
         this._hideHint();
+        this._watch();
         if (!Main.overview.visible) {
-            Main.overview.show();
+            // not visible, and yet not quite hidden: GNOME's show() would
+            // throw (or do nothing), from the state it is in
+            const overview = Main.overview;
+            if (overview._shownState !== 'HIDDEN' || overview._shown ||
+                overview.animationInProgress)
+                Guard.reset('a tap on the handle, the overview not visible');
+            try {
+                overview.show();
+            } catch (e) {
+                console.warn(`a13-phone: overview: show() threw: ${e.message}`);
+                Guard.reset('show() threw');
+            }
             return;
         }
         // the dash's apps button switches the shown overview to the grid

@@ -98,18 +98,32 @@ else
 	[ -n "$w" ] && echo "$w" > "$L/.wifi"
 fi
 
-# the journal since the last run (the first run: the last 3 days)
+# the journal since the last run (the first run, or a cursor that is not a
+# whole one: the last 3 days)
+CURSOR_RE='^s=[0-9a-f]{32};i=[0-9a-f]+;b=[0-9a-f]{32};m=[0-9a-f]+;t=[0-9a-f]+;x=[0-9a-f]+$'
 cursor=$(cat "$L/.cursor" 2>/dev/null)
-if [ -n "$cursor" ]; then
+if [ -n "$cursor" ] && grep -Eq "$CURSOR_RE" <<< "$cursor"; then
 	since="--after-cursor='$cursor'"
 else
+	[ -n "$cursor" ] && echo "pc-phone-logs: .cursor is not a whole cursor; the last 3 days again" >&2
 	since="--since=-3d"
 fi
 stamp=$(date +%Y%m%d-%H%M%S)
 chunk="$L/journal/$stamp.export.zst"
-ph 600 "$SSH" "journalctl -o export $since" | zstd -q -3 -o "$chunk.part" || true
-# (an empty or broken fetch leaves the cursor where it was)
-last=$(zstd -dc "$chunk.part" 2>/dev/null | grep -a '^__CURSOR=' | tail -1 | cut -d= -f2-)
+ph 600 "$SSH" "journalctl -o export $since" | zstd -q -3 -o "$chunk.part"
+fetch=${PIPESTATUS[0]}
+# The next run goes on after the last entry that surely came whole. A fetch
+# cut short (the link dropped, the timeout) may end inside an entry, even
+# inside its __CURSOR= line: then the last whole cursor but one, so the
+# entry that may be cut comes again next time. An empty fetch leaves the
+# cursor where it was.
+cursors=$(zstd -dc "$chunk.part" 2>/dev/null | grep -a '^__CURSOR=' | cut -d= -f2- | grep -E "$CURSOR_RE")
+if [ "$fetch" -eq 0 ]; then
+	last=$(tail -1 <<< "$cursors")
+else
+	last=$(tail -2 <<< "$cursors" | head -1)
+	[ "$(grep -c . <<< "$cursors")" -ge 2 ] || last=
+fi
 if [ -z "$last" ]; then
 	rm -f "$chunk.part"
 else

@@ -91,6 +91,7 @@ import {Notifications} from './notifications.js';
 import {PhoneBus} from './phoneBus.js';
 import {PhoneKeyboard, KeyboardRoom, PopupGrabs} from './keyboard.js';
 import {TouchPointer} from './pointer.js';
+import {TouchGrabs} from './touchGrabs.js';
 import {LockNotes} from './lockNotes.js';
 import {PowerKey} from './powerKey.js';
 import {Previews} from './previews.js';
@@ -247,6 +248,12 @@ export default class A13Phone extends Extension {
         this._redPowerOff();
         if (!GLib.file_test(A13_POWERKEY, GLib.FileTest.EXISTS))
             this._powerKey = new PowerKey();
+        // (a failure leaves the rest working)
+        try {
+            this._touchGrabs = new TouchGrabs();
+        } catch (e) {
+            console.error(`a13-phone: touch grabs: ${e.message}\n${e.stack}`);
+        }
         this._gestures = new Gestures();
         this._previews = new Previews();
         this._curtain = new Curtain();
@@ -367,6 +374,8 @@ export default class A13Phone extends Extension {
         this._darkStyle = null;
         this._gestures?.destroy();
         this._gestures = null;
+        this._touchGrabs?.destroy();
+        this._touchGrabs = null;
         this._previews?.destroy();
         this._previews = null;
         this._powerKey?.destroy();

@@ -89,7 +89,7 @@ to Extras.
 Mobile data and MMS (calls and SMS only), VoLTE (calls go over 2G/3G),
 the fingerprint sensor, the Wi-Fi hotspot, FM radio, hardware video
 encoding. GPS: the receiver starts and sees satellites, but a position fix
-is not yet reliable. 5 GHz Wi-Fi is weaker than 2.4 GHz. Call audio uses
+is not yet reliable. Wi-Fi uses 20 MHz channels only. Call audio uses
 the modem's default tuning (Samsung's per-phone tuning file cannot be
 taken from a stock firmware).
 

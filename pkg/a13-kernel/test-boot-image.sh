@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # a13-boot-image against fake partitions (files, or block devices: loop
 # devices on the twin): install, read-back faults, the restore, rollback,
-# mark-ok, RECOVERY rules, no BOOT without a way back in RECOVERY, the lock. Needs two a13-kernel payloads and the images the
-# fake partitions start with; nothing of the phone's.
+# mark-ok, RECOVERY rules, no BOOT without a way back in RECOVERY, the lock,
+# the postinst's request for a restart. Needs two a13-kernel payloads and the
+# images the fake partitions start with; nothing of the phone's. ABI and
+# POSTINST: another a13-boot-image and postinst than those next to this file.
 #
 #   STOCKREC=STOCK_RECOVERY.img test-boot-image.sh LIB V1 V2 BOOT.img RECOVERY.img [DEVDIR]
 #     LIB: a directory with V1/ and V2/ (usr/lib/a13-kernel of two packages)
@@ -66,7 +68,17 @@ T=$(mktemp -d)
 DEV=${6:-$T/dev}
 ABI=${ABI:-$(dirname "$0")/a13-boot-image}
 export A13_BOOT_DEFAULT=$T/no-default A13_BOOT_DEVDIR=$DEV A13_BOOT_STATE=$T/state A13_BOOT_LIB=$LIB A13_BOOT_TARGET=1 \
+	A13_BOOT_REBOOT_FLAG=$T/run/reboot-required A13_BOOT_BOOT_ID=$T/boot_id \
 	A13_BOOT_PROC_VERSION=$T/version A13_BOOT_PROC_CMDLINE=$T/cmdline A13_BOOT_ATTEMPT=$T/attempt
+POSTINST=${POSTINST:-$(dirname "$0")/postinst}
+mkdir -p "$T/run/systemd/system" "$T/bin"
+printf '#!/bin/sh\n' > "$T/bin/systemctl"; chmod 755 "$T/bin/systemctl"
+asked() { [ -e "$T/run/reboot-required" ] && grep -qx a13-kernel "$T/run/reboot-required.pkgs"; }
+forget() { rm -f "$T"/run/reboot-required*; }
+not_asked() { [ ! -e "$T/run/reboot-required" ] && [ ! -e "$T/run/reboot-required.pkgs" ]; }
+nboot=0
+reboot_() { nboot=$((nboot + 1)); echo "boot-$nboot" > "$T/boot_id"; forget; }
+reboot_
 fails=0
 ok() { echo "PASS $*"; }
 bad() { echo "FAIL $*"; fails=$((fails + 1)); }
@@ -85,6 +97,11 @@ running() {  # running IMAGE-FILE: /proc/version and /proc/cmdline of a boot of 
 	python3 -c "import importlib.machinery as m,sys;a=m.SourceFileLoader('a','$ABI').load_module();d=open(sys.argv[1],'rb').read();print(a.banner(d))" "$1" > "$T/version"
 	i=$(python3 -c "import importlib.machinery as m,sys;a=m.SourceFileLoader('a','$ABI').load_module();d=open(sys.argv[1],'rb').read();print(a.image_id(d) or '')" "$1")
 	echo "console=tty0 quiet${i:+ a13.build=$i}" > "$T/cmdline"
+}
+postinst() {  # postinst VERSION: the package's own, its paths in $T
+	sed -e "s|@VERSION@|$1|g" -e "s|/usr/sbin/a13-boot-image|$(realpath "$ABI")|g" \
+		-e "s|/run/|$T/run/|g" -e "s|/etc/default/|$T/etc-default/|g" "$POSTINST" > "$T/postinst"
+	PATH=$T/bin:$PATH sh "$T/postinst" configure > "$T/log" 2>&1; rc=$?; sed 's/^/    /' "$T/log"; return $rc
 }
 abi() { "$ABI" "$@" > "$T/log" 2>&1; rc=$?; sed 's/^/    /' "$T/log"; return $rc; }
 
@@ -163,7 +180,7 @@ echo "== 13. the new kernel does not start: Volume Up + Power starts RECOVERY's,
 abi rollback "$V1" >/dev/null; running "$T/v1.img"; abi mark-ok >/dev/null
 abi install "$V2" && grep -qF -e "RECOVERY ($V1)" -e "RECOVERY already holds $V1" "$T/log" && ok "RECOVERY = $V1 before $V2 goes to BOOT" || bad "RECOVERY not $V1"
 dd if="$DEV/recovery" of="$T/rec.img" bs=1M count=32 status=none
-running "$T/rec.img"
+running "$T/rec.img"; reboot_
 abi mark-ok && grep -q 'BOOT holds it again' "$T/log" && ok "mark-ok from RECOVERY: rollback" || bad "no rollback from RECOVERY"
 [ "$(psha boot)" = "$(fsha "$T/v1.img")" ] && ok "BOOT = $V1, byte for byte as built" || bad "BOOT != $V1"
 python3 -c "import json;s=json.load(open('$T/state/state.json'));assert s['current']=='$V1' and '$V2' in s['failed'] and 'pending' not in s" &&
@@ -210,6 +227,46 @@ python3 -c "import json;s=json.load(open('$S16/state.json'));assert 'deferred' n
 echo "== 17. BOOT holds a kernel not yet started, RECOVERY the confirmed one: the next update goes on"
 A13_BOOT_STATE=$S16 abi install "$V1" && grep -q "the way back: RECOVERY holds $V1" "$T/log" && ok "rc 0, the way back found" || bad "install over a pending kernel"
 [ "$(psha boot)" = "$(fsha "$T/v1.img")" ] && ok "BOOT = $V1" || bad "BOOT != $V1"
+
+echo "== 18. the postinst asks for a restart only when one is needed"
+S18=$T/state18; export A13_BOOT_STATE=$S18
+put "$T/v1.img" boot; put "$REC0" recovery; running "$T/v1.img"; reboot_
+abi mark-ok >/dev/null
+postinst "$V1" && grep -q 'already holds' "$T/log" && not_asked && ok "$V1 again, running and in BOOT: no restart asked for" || bad "a needless restart asked for"
+postinst "$V2" && [ "$(psha boot)" = "$(fsha "$T/v2.img")" ] && asked && ok "an update to $V2, BOOT written: asked for" || bad "update: no restart asked for"
+[ $(($(stat -c 0%a "$T/run/reboot-required.pkgs") & 4)) = 4 ] && ok "readable by everyone" || bad "mode of reboot-required.pkgs"
+postinst "$V2" && grep -q 'already holds' "$T/log" && asked && ok "$V2 again before the restart: the request stays" || bad "the request lost"
+forget
+postinst "$V2" && asked && ok "the same with the request gone: asked for anew" || bad "not asked for, $V1 still runs"
+[ "$(grep -cx a13-kernel "$T/run/reboot-required.pkgs")" = 1 ] && ok "a13-kernel named once" || bad "named more than once"
+running "$T/v2.img"; reboot_; abi mark-ok >/dev/null
+postinst "$V2" && not_asked && ok "$V2 again after the restart: nothing asked" || bad "a needless restart asked for after the update"
+forget; ( export A13_KERNEL_FLASH=no; postinst "$V1" ) && not_asked && ok "A13_KERNEL_FLASH=no: nothing asked" || bad "asked with FLASH=no"
+forget; ( unset A13_BOOT_TARGET; postinst "$V1" ) && not_asked && ok "not the phone: nothing asked" || bad "asked off the phone"
+forget; A13_BOOT_FAULT=readback-always postinst "$V1"; rc=$?
+[ $rc = 1 ] && not_asked && ok "BOOT did not take it, the old image back: rc 1, nothing asked" || bad "failed install: rc $rc"
+
+echo "== 19. a deferred install asks only once BOOT is written"
+export A13_BOOT_STATE=$T/state19
+put "$T/v1.img" boot; put "$STOCKREC" recovery; running "$T/v1.img"; reboot_; touch "$T/attempt"
+postinst "$V2" && grep -q staged "$T/log" && not_asked && ok "deferred: rc 0, nothing asked" || bad "deferred install"
+rm -f "$T/attempt"
+abi mark-ok && [ "$(psha boot)" = "$(fsha "$T/v2.img")" ] && asked && ok "mark-ok wrote BOOT and asked" || bad "mark-ok: not written or not asked"
+
+echo "== 20. an install in the first two minutes of a boot is not undone by that boot's mark-ok"
+export A13_BOOT_STATE=$T/state20
+put "$T/v1.img" boot; put "$REC0" recovery; running "$T/v1.img"; reboot_; abi mark-ok >/dev/null
+reboot_; touch "$T/attempt"
+postinst "$V2" && [ "$(psha boot)" = "$(fsha "$T/v2.img")" ] && ok "$V1 confirmed earlier: BOOT = $V2 at once" || bad "install"
+rm -f "$T/attempt"
+abi mark-ok && [ "$(psha boot)" = "$(fsha "$T/v2.img")" ] && ok "mark-ok left $V2 in BOOT" || bad "mark-ok wrote $V1 back over $V2"
+python3 -c "import json;s=json.load(open('$A13_BOOT_STATE/state.json'));assert s['current']==s['pending']=='$V2' and '$V2' not in s.get('failed',[])" &&
+	ok "state: $V2 pending, not failed" || bad "state: $V2 taken for failed"
+asked && ok "the request stays" || bad "the request lost"
+reboot_   # $V2 does not start; Volume Up + Power starts $V1 from RECOVERY
+abi mark-ok && grep -q 'BOOT holds it again' "$T/log" && [ "$(psha boot)" = "$(fsha "$T/v1.img")" ] &&
+	ok "the next boot, from RECOVERY: $V2 did not start, BOOT = $V1" || bad "no way back after a boot from RECOVERY"
+export A13_BOOT_STATE=$T/state
 
 echo "== 12. BOOT without an image is never written"
 if [ -b "$DEV/boot" ]; then dd if=/dev/zero of="$DEV/boot" bs=1M count=1 conv=fsync status=none; else truncate -s 0 "$DEV/boot"; truncate -s 32M "$DEV/boot"; fi

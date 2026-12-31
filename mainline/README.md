@@ -109,7 +109,8 @@ CONNSYS, 0147-0151 the SPM's system sleep, 0152-0157 the accelerometer's
 events (lift to wake), 0158-0161 the rear camera's focus motor, 0162-0163
 the eMMC in HS400, 0164 the frame that woke the system, 0165-0168 the
 RTC's power-on alarm, 0169-0174 USB OTG, 0175 where the device trees'
-data come from. Every patch that carries values from Samsung's GPL
+data come from, 0176-0177 Wi-Fi asleep again, 0178-0179 Wi-Fi's transmit
+stalls. Every patch that carries values from Samsung's GPL
 source or from the stock boot log names them in `Data-Source:` lines.
 
 | # | Patch |
@@ -289,6 +290,10 @@ source or from the stock boot log names them in `Data-Source:` lines.
 | 0173 | usb: typec: add the SM5714's Type-C port (CC only) |
 | 0174 | arm64: dts: mediatek: a13ve: USB OTG |
 | 0175 | arm64: dts: mediatek: mt6768, a13ve: say where the hardware data come from |
+| 0176 | wifi: mt76: mt7615: mt6768: sleepy notices given back whatever their sequence number |
+| 0177 | wifi: mt76: mt7615: mt6768: the device the firmware's while asleep (testing) |
+| 0178 | wifi: mt76: mt7615: mt6768: a refused restart no longer ends the watchdog |
+| 0179 | wifi: mt76: mt7615: mt6768: tell what TX is held by the chip |
 
 ## Notes
 
