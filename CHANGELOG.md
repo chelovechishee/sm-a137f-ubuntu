@@ -9,6 +9,38 @@ and `tools/make-release.sh` take the version from the newest heading here.
 The development before the first release is not listed here; its record
 stays with the maintainer.
 
+## 1.0.3 — the phone no longer refuses to charge
+
+An urgent update with one fix, in the kernel: it starts with the next
+restart. Nothing else changes. One release candidate (`1.0.3~rc2`) was
+tested on the maintainer's phone and never published.
+
+Charging
+
+- The phone could stop charging altogether. Every transfer on one of the
+  kernel's internal buses switched 5 V out of the USB port on and off for a
+  few milliseconds, and on the maintainer's phone the charging chip was
+  once left in the mode that gives power out instead of taking it. The bus
+  now leaves the port alone, and the charger's driver reads the chip's mode
+  back and writes it again when the chip did not take it. All versions up
+  to 1.0.2 have this fault.
+
+If your phone does not charge now
+
+- It does not see the charger, so it does not install updates by itself
+  either (they wait for the charger). Take the cable out, turn the torch on
+  and off, and put the cable back in: that made the maintainer's phone
+  charge again.
+- Then install this update at once, in a terminal, and restart the phone:
+  `sudo apt update && sudo apt full-upgrade`
+
+Updates
+
+- After this version there will be two branches of updates: stable, which
+  every phone stays on by itself, and experimental, for those who want to
+  try new functions early. Nothing changes unless you choose it (README.md,
+  "Updates").
+
 ## 1.0.2 — steady Wi-Fi at 5 GHz, no more stuck overview
 
 Fixes to Wi-Fi, the phone shell and the kernel package. Tested on the

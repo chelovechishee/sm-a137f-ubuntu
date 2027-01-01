@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chelovechishee <261262090+chelovechishee@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:32:05 +0300
+Subject: [PATCH] i2c: mt65xx: take only the bus's own "vbus" supply
+
+The driver switches its optional "vbus" supply on and off around every
+transfer. The regulator core looks for the name in the node's child nodes
+too if the node itself has none, and on the Galaxy A13 (SM-A137F) there is
+one: the SM5714's Type-C node on i2c0 has the port's VBUS out (the
+charger's OTG boost) as "vbus-supply".
+
+So every transfer on that bus put 5.1 V on the USB port for 5 ms or more:
+six times at each start, three times at each interrupt of the Type-C part,
+with a computer or charger on the cable as well. The phone shows
+"11007000.i2c-vbus" as a consumer of usb-otg-vbus, and the counts in its
+log are those of the transfers. This came with "arm64: dts: mediatek:
+a13ve: USB OTG". After one start the charger was left in its OTG mode and
+did not charge; the next patch is about that.
+
+Ask for the supply only if the bus's node names it, as the binding has it.
+A node with "vbus-supply" gets the same as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/i2c/busses/i2c-mt65xx.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 307925fb7..2eb809927 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1415,11 +1415,14 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 	i2c->adap.quirks = i2c->dev_comp->quirks;
+ 	i2c->adap.timeout = 2 * HZ;
+ 	i2c->adap.retries = 1;
+-	i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
+-	if (IS_ERR(i2c->adap.bus_regulator)) {
+-		if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
+-			i2c->adap.bus_regulator = NULL;
+-		else
++	/*
++	 * The bus's own supply only: the regulator core also looks for the
++	 * name in the child nodes, where "vbus" is a Type-C port's VBUS out.
++	 * Taken from there, every transfer would put 5 V on the USB port.
++	 */
++	if (of_property_present(pdev->dev.of_node, "vbus-supply")) {
++		i2c->adap.bus_regulator = devm_regulator_get(&pdev->dev, "vbus");
++		if (IS_ERR(i2c->adap.bus_regulator))
+ 			return PTR_ERR(i2c->adap.bus_regulator);
+ 	}
+ 
+-- 
+2.53.0
+

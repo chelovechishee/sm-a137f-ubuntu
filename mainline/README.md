@@ -110,7 +110,8 @@ events (lift to wake), 0158-0161 the rear camera's focus motor, 0162-0163
 the eMMC in HS400, 0164 the frame that woke the system, 0165-0168 the
 RTC's power-on alarm, 0169-0174 USB OTG, 0175 where the device trees'
 data come from, 0176-0177 Wi-Fi asleep again, 0178-0179 Wi-Fi's transmit
-stalls. Every patch that carries values from Samsung's GPL
+stalls, 0180-0181 no 5 V pulses on the USB port, the charger's mode
+made sure of. Every patch that carries values from Samsung's GPL
 source or from the stock boot log names them in `Data-Source:` lines.
 
 | # | Patch |
@@ -294,6 +295,8 @@ source or from the stock boot log names them in `Data-Source:` lines.
 | 0177 | wifi: mt76: mt7615: mt6768: the device the firmware's while asleep (testing) |
 | 0178 | wifi: mt76: mt7615: mt6768: a refused restart no longer ends the watchdog |
 | 0179 | wifi: mt76: mt7615: mt6768: tell what TX is held by the chip |
+| 0180 | i2c: mt65xx: take only the bus's own "vbus" supply |
+| 0181 | power: supply: sm5714_charger: make sure of the charger's mode |
 
 ## Notes
 
