@@ -14,6 +14,13 @@ Author: [chelovechishee](https://github.com/chelovechishee), co-author: Claude (
 > other firmware something may not work. Mobile data does not work yet.
 > You do this at your own risk.
 
+**More people use this port now, and every phone is a little different.**
+Something does not work, or could work better? Please do not hesitate to
+[open an issue](https://github.com/chelovechishee/sm-a137f-ubuntu/issues/new), even
+for a small thing or a question, and send a pull request if you have a fix
+or an improvement: [Problems and suggestions](#problems-and-suggestions). I follow the
+notifications and read them all.
+
 ## Quick install
 
 On a Linux PC, with the phone's bootloader unlocked ([Before you
@@ -442,9 +449,23 @@ What the version numbers mean and how updates are made:
   their own in Download mode and read `userdata` with it; the closed
   rescue system only stops it being read over the cable without that.
 
+## Problems and suggestions
+
+- **A problem or a question:** [open an
+  issue](https://github.com/chelovechishee/sm-a137f-ubuntu/issues/new). It need not
+  be perfect: a short note about a small fault helps too. Without a fix at
+  hand an issue is the right place, not a pull request.
+- **An idea:** an issue as well, so that we can talk it over before you put
+  work into it.
+- **A fix or an improvement you have made:** a [pull
+  request](https://github.com/chelovechishee/sm-a137f-ubuntu/pulls), one change in
+  each, saying what it is for and on which device you tried it. The base
+  system stays plain Ubuntu, so an addition that not everybody needs is
+  best made optional.
+
 ### Reporting a problem
 
-Open an issue with the firmware build number, what you did and what the
+In the issue, give the firmware build number, what you did and what the
 phone showed. For a phone that does not start Ubuntu: a photo of the
 rescue screen.
 
